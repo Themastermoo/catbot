@@ -49,6 +49,23 @@ pub fn size_words(size: u64) -> String {
     }
 }
 
+/// A picture on the system clipboard, as PNG: for a paste the page couldn't see (the Linux app's
+/// web view doesn't pass a copied screenshot on to the page). Elsewhere the page sees them itself.
+/// GTK answers through a callback, so the app's own loop keeps running while it reads.
+#[cfg(all(feature = "desktop", target_os = "linux"))]
+pub async fn clipboard_picture() -> Option<Vec<u8>> {
+    let (tx, rx) = futures_channel::oneshot::channel();
+    gtk::Clipboard::get(&gtk::gdk::SELECTION_CLIPBOARD).request_image(move |_, picture| {
+        let _ = tx.send(picture.and_then(|p| p.save_to_bufferv("png", &[]).ok()));
+    });
+    rx.await.ok().flatten()
+}
+
+#[cfg(not(all(feature = "desktop", target_os = "linux")))]
+pub async fn clipboard_picture() -> Option<Vec<u8>> {
+    None
+}
+
 /// Uploads a picked file for a bot; the attachment the server made of it.
 pub async fn upload(bot_id: &str, name: &str, mime: &str, bytes: Vec<u8>) -> Result<Attached, String> {
     let answer = crate::api::upload(&format!("/api/bots/{bot_id}/attachments"), name, mime, bytes).await?;

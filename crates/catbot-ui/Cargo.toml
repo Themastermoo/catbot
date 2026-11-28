@@ -38,6 +38,10 @@ zbus = { version = "6", optional = true, default-features = false, features = ["
 # The window's own web view, to let voice use the microphone (it's off by default there). The
 # same version the window already uses, through wry.
 webkit2gtk = { version = "=2.0.1", optional = true, features = ["v2_38"] }
+# Reading a picture off the clipboard when the web view can't (a pasted screenshot). The GTK
+# the window is already built on.
+gtk = { version = "0.18", optional = true }
+futures-channel = { version = "0.3", optional = true }
 
 # The phone app runs its own Catbot inside it (stage 26): the same server, as a library.
 [target.'cfg(target_os = "android")'.dependencies]
@@ -53,5 +57,5 @@ windows-sys = { version = "0.61", optional = true, features = ["Win32_Foundation
 [features]
 default = ["web"]
 web = ["dioxus/web"]
-desktop = ["dioxus/desktop", "dep:notify-rust", "dep:zbus", "dep:webkit2gtk", "dep:windows-sys"]
+desktop = ["dioxus/desktop", "dep:notify-rust", "dep:zbus", "dep:webkit2gtk", "dep:gtk", "dep:futures-channel", "dep:windows-sys"]
 mobile = ["dioxus/mobile"]

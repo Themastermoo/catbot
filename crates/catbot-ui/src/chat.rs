@@ -718,9 +718,17 @@ fn Composer(bot: Bot, working: bool, pending: Vec<Pending>, after: Option<String
         use base64::Engine;
         let mut pasted = document::eval(PASTE_PICTURES);
         while let Ok(file) = pasted.recv::<Value>().await {
-            let (Some(name), Some(mime), Some(data)) = (file["name"].as_str(), file["mime"].as_str(), file["data"].as_str()) else { continue };
-            let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(data) else { continue };
-            let (name, mime, key, bot_id) = (name.to_string(), mime.to_string(), live::send_id(), paste_bot.peek().clone());
+            let (name, mime, bytes) = if file["system"] == true {
+                // The page got no picture, though one may be on the clipboard: the Linux app's
+                // web view doesn't pass a copied screenshot on (Moo, 2026-11-28). Read it there.
+                let Some(png) = crate::attach::clipboard_picture().await else { continue };
+                ("Pasted picture.png".to_string(), "image/png".to_string(), png)
+            } else {
+                let (Some(name), Some(mime), Some(data)) = (file["name"].as_str(), file["mime"].as_str(), file["data"].as_str()) else { continue };
+                let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(data) else { continue };
+                (name.to_string(), mime.to_string(), bytes)
+            };
+            let (key, bot_id) = (live::send_id(), paste_bot.peek().clone());
             tray.write().push(Tray { key: key.clone(), name: name.clone(), state: TrayState::Uploading });
             spawn(async move {
                 let result = crate::attach::upload(&bot_id, &name, &mime, bytes).await;
@@ -1170,15 +1178,24 @@ fn set_box(text: &str) {
 /// `{ name, mime, data }` (base64). Text pastes as ever.
 const PASTE_PICTURES: &str = r#"
 if (window.__catbotPaste) document.removeEventListener("paste", window.__catbotPaste, true);
+if (window.__catbotPasteKey) document.removeEventListener("keydown", window.__catbotPasteKey, true);
+let waiting = null;
+const fromSystem = () => { waiting = null; dioxus.send({ system: true }); };
 window.__catbotPaste = async (e) => {
     if (!e.target || e.target.id !== "composer-box") return;
+    if (waiting) { clearTimeout(waiting); waiting = null; }
     const items = [...((e.clipboardData && e.clipboardData.items) || [])].filter((i) => i.kind === "file" && i.type.startsWith("image/"));
-    if (!items.length) return;
+    const files = items.map((i) => i.getAsFile()).filter(Boolean);
+    if (!files.length) {
+        // No picture came through. If no words did either, the picture may still be on the
+        // clipboard where this web view can't see it: ask the app to look.
+        const words = e.clipboardData ? e.clipboardData.getData("text/plain") : "";
+        if (!words) { e.preventDefault(); fromSystem(); }
+        return;
+    }
     e.preventDefault();
     let n = 0;
-    for (const item of items) {
-        const file = item.getAsFile();
-        if (!file) continue;
+    for (const file of files) {
         const bytes = new Uint8Array(await file.arrayBuffer());
         let bin = "";
         for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
@@ -1188,7 +1205,16 @@ window.__catbotPaste = async (e) => {
         dioxus.send({ name: named ? file.name : `Pasted picture${n > 1 ? " " + n : ""}.${ext}`, mime: file.type, data: btoa(bin) });
     }
 };
+// Ctrl+V with only a picture on the clipboard may bring no paste event at all: if none comes
+// soon after the keys, ask the app to look.
+window.__catbotPasteKey = (e) => {
+    if (!e.target || e.target.id !== "composer-box") return;
+    if (!(e.ctrlKey || e.metaKey) || e.altKey || e.key.toLowerCase() !== "v") return;
+    if (waiting) clearTimeout(waiting);
+    waiting = setTimeout(fromSystem, 250);
+};
 document.addEventListener("paste", window.__catbotPaste, true);
+document.addEventListener("keydown", window.__catbotPasteKey, true);
 await new Promise(() => {});
 "#;
 
