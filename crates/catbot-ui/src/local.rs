@@ -119,7 +119,30 @@ fn spawn(program: &PathBuf) -> std::io::Result<Child> {
     command.spawn()
 }
 
-fn log_file() -> std::io::Result<std::fs::File> {
+/// Writes every panic (what, where, and the backtrace) to `app-panic.log` in Catbot's data
+/// folder, newest last, as well as to the terminal as before.
+pub fn keep_panics() {
+    let before = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        before(info);
+        let what = info.payload().downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| info.payload().downcast_ref::<String>().cloned()).unwrap_or_else(|| "(no message)".into());
+        let place = info.location().map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column())).unwrap_or_default();
+        let trace = std::backtrace::Backtrace::force_capture();
+        let Ok(dir) = data_dir() else { return };
+        let path = dir.join("app-panic.log");
+        // Kept small: the last ~200 KB.
+        if std::fs::metadata(&path).is_ok_and(|m| m.len() > 200_000) {
+            let _ = std::fs::remove_file(&path);
+        }
+        if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+            use std::io::Write;
+            let when = chrono::Local::now().format("%Y-%m-%d %H:%M:%S");
+            let _ = writeln!(file, "=== {when} Catbot {} panicked at {place}\n{what}\n{trace}\n", env!("CARGO_PKG_VERSION"));
+        }
+    }));
+}
+
+fn data_dir() -> std::io::Result<PathBuf> {
     // Catbot's data folder (the server's `store::default_home`).
     let dir = if let Some(home) = std::env::var_os("CATBOT_HOME") {
         PathBuf::from(home)
@@ -130,5 +153,9 @@ fn log_file() -> std::io::Result<std::fs::File> {
         data.unwrap_or_else(|| std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(std::env::temp_dir).join(".local").join("share")).join("catbot")
     };
     std::fs::create_dir_all(&dir)?;
-    std::fs::OpenOptions::new().create(true).append(true).open(dir.join("server.log"))
+    Ok(dir)
+}
+
+fn log_file() -> std::io::Result<std::fs::File> {
+    std::fs::OpenOptions::new().create(true).append(true).open(data_dir()?.join("server.log"))
 }

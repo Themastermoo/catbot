@@ -87,6 +87,9 @@ const ICON_SMALL: Asset = asset!("/assets/icon/catbot-32.png");
 fn main() {
     #[cfg(feature = "desktop")]
     {
+        // The window only says "Encountered panic: Any { .. }": the message itself goes to a
+        // terminal nobody sees. Keep it in Catbot's data folder too, as app-panic.log.
+        local::keep_panics();
         // The desktop pets' own program (`pet_window`), started when the window closes.
         if std::env::args().any(|a| a == "--pets") {
             pet_window::launch();
