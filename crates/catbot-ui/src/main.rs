@@ -199,7 +199,10 @@ fn App(place: link::Place, on_unpaired: EventHandler<()>) -> Element {
     let mut state = use_context_provider(|| Signal::new(live::State::default()));
     let rev = use_context_provider(live::Revisions::new);
     let mut live_turns = use_context_provider(live::LiveTurns::new);
-    use_context_provider(|| model_menu::provide_known(rev));
+    // `provide_known` is a hook itself (it keeps a signal and two effects), so it runs here and
+    // only what it made is handed down: a hook inside `use_context_provider`'s setup panics.
+    let known = model_menu::provide_known(rev);
+    use_context_provider(|| known);
     use_context_provider(|| Signal::new(drafts::load()));
     let mut selected = use_signal(|| None::<String>);
     let settings_open = use_signal(|| false);
