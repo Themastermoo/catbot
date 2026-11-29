@@ -294,6 +294,11 @@ pub fn apply_frame(mut state: Signal<State>, mut rev: Revisions, mut live_turns:
         }
         Some("bot") => {
             let wire = &frame["bot"];
+            // Its desktop pet asks for the news only now, rather than every few seconds.
+            #[cfg(feature = "desktop")]
+            if let Some(id) = wire["id"].as_str() {
+                crate::pet_window::bot_changed(id);
+            }
             if wire["catbot"] != true {
                 return After::Nothing;
             }

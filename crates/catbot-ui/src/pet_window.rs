@@ -43,9 +43,26 @@ const TASKBAR: f64 = 48.0;
 /// Walking speed, in logical pixels a second: the art's stride (33 of its 96 units a 0.8 s step)
 /// at its drawn size, so the paws don't slide.
 const WALK: f64 = 26.0;
-/// How often the pet moves, and how often it asks after its bot.
+/// How often the pet moves, and how long it goes at most without asking after its bot (it asks
+/// whenever the main window hears its bot changed: `bot_changed`).
 const TICK: Duration = Duration::from_millis(33);
-const ASK_EVERY: Duration = Duration::from_secs(4);
+const ASK_EVERY: Duration = Duration::from_secs(60);
+
+/// Word to the pets that a bot changed (started, finished, is at something else, has a reply),
+/// from the main window's live "bot" frames: a pet asks after its bot then, not on a timer.
+static NEWS: std::sync::OnceLock<tokio::sync::broadcast::Sender<String>> = std::sync::OnceLock::new();
+
+fn news() -> &'static tokio::sync::broadcast::Sender<String> {
+    NEWS.get_or_init(|| tokio::sync::broadcast::channel(64).0)
+}
+
+/// Tells the pets that this bot changed.
+pub fn bot_changed(bot_id: &str) {
+    // No pets, no listeners: nothing to do.
+    if news().receiver_count() > 0 {
+        let _ = news().send(bot_id.to_string());
+    }
+}
 
 /// The styles the pet windows need (the same files as the app's).
 const STYLES: Asset = asset!("/assets/tailwind.css");
@@ -437,6 +454,7 @@ fn Pet(pet: PetInfo, index: usize) -> Element {
     use_future(move || {
         let bot_id = bot_id.clone();
         async move {
+            let mut heard = news().subscribe();
             loop {
                 // Only its last few messages: the pet needs the latest reply, not 50 of them.
                 if let Ok(answer) = api::get(&format!("/api/bots/{bot_id}?messages=12")).await {
@@ -462,7 +480,19 @@ fn Pet(pet: PetInfo, index: usize) -> Element {
                         last.set(reply);
                     }
                 }
-                crate::events::pause(ASK_EVERY.as_millis() as u32).await;
+                // Until its bot changes, or a minute at most (in case the main window missed it).
+                let changed = async {
+                    loop {
+                        match heard.recv().await {
+                            Ok(id) if id == bot_id => break,
+                            Ok(_) => continue,
+                            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => break,
+                            Err(tokio::sync::broadcast::error::RecvError::Closed) => std::future::pending::<()>().await,
+                        }
+                    }
+                };
+                let at_most = crate::events::pause(ASK_EVERY.as_millis() as u32);
+                futures_util::future::select(std::pin::pin!(changed), std::pin::pin!(at_most)).await;
             }
         }
     });
@@ -1088,6 +1118,18 @@ fn PetSprite(color: String, pose: String, name: String, #[props(default)] dog: b
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pets_hear_when_their_bot_changes() {
+        // No pets listening: nothing is sent.
+        bot_changed("nobody-listens");
+        let mut heard = news().subscribe();
+        bot_changed("kiwi");
+        bot_changed("scout");
+        assert_eq!(heard.try_recv().unwrap(), "kiwi");
+        assert_eq!(heard.try_recv().unwrap(), "scout");
+        assert!(heard.try_recv().is_err());
+    }
 
     #[test]
     fn the_long_nap_comes_after_a_long_quiet() {
