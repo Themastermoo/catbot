@@ -168,7 +168,10 @@ impl LiveTurns {
         if let Some(sig) = self.0.peek().get(thread).copied() {
             return sig;
         }
-        let sig = Signal::new(None);
+        // Owned by the app, not by whichever component asked first: a signal is dropped with
+        // its owner, and this one is kept in the map and handed to later chats. Owned by a chat
+        // that closed, the next read panicked (Moo's window on opening, 2026-11-28).
+        let sig = Signal::new_in_scope(None, ScopeId::ROOT);
         self.0.write().insert(thread.to_string(), sig);
         sig
     }
