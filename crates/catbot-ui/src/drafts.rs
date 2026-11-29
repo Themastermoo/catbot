@@ -85,7 +85,8 @@ pub fn keep(mut drafts: Signal<Drafts>, thread: &str, draft: Draft) {
         }
         return;
     }
-    spawn(async move {
+    // Not tied to the chat being typed in: closing it within the wait still saves the draft.
+    dioxus::dioxus_core::spawn_forever(async move {
         crate::events::pause(400).await;
         if SAVE_GEN.load(Ordering::SeqCst) != seq {
             return;

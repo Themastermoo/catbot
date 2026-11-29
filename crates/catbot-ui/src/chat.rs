@@ -552,14 +552,15 @@ fn LiveTurn(
     #[props(default)] bot_color: Option<String>,
     #[props(default)] speakers: Option<crate::bots::ChannelInfo>,
 ) -> Element {
-    let Some(live) = live_signal() else { return rsx! {} };
-    let size = live.text.len() + live.steps.len() * 1000;
+    // The hook comes before the early return, so every render calls the same hooks.
+    let size = live_signal.read().as_ref().map_or(0, |live| live.text.len() + live.steps.len() * 1000);
     use_effect(use_reactive!(|size| {
         let _ = size;
         if *following.peek() {
             scroll_chat_to_end();
         }
     }));
+    let Some(live) = live_signal() else { return rsx! {} };
     let who = live.bot_id.clone().filter(|_| room);
     // The working pill's cat wears the colour of the bot at work (or of the chat's own bot).
     let tint = {
@@ -743,7 +744,10 @@ fn Composer(bot: Bot, working: bool, pending: Vec<Pending>, after: Option<String
     });
 
     use_drop(|| {
-        document::eval(r#"if (window.__catbotPaste) { document.removeEventListener("paste", window.__catbotPaste, true); delete window.__catbotPaste; }"#);
+        document::eval(
+            r#"if (window.__catbotPaste) { document.removeEventListener("paste", window.__catbotPaste, true); delete window.__catbotPaste; }
+            if (window.__catbotPasteKey) { document.removeEventListener("keydown", window.__catbotPasteKey, true); delete window.__catbotPasteKey; }"#,
+        );
     });
 
     let send_bot = bot.clone();
@@ -1496,7 +1500,9 @@ fn Row(
     let full_time = full_date(message.at);
     // Your own messages wear the bot's colour (their default; Settings › Appearance turns it off).
     let looks = use_context::<Signal<crate::looks::Looks>>();
-    let colour = bot_color.or_else(|| use_context::<Signal<State>>().peek().bots.iter().find(|b| b.id == bot_id).map(|b| b.color.clone()));
+    // Looked up every render (a hook is never called only sometimes), read only when needed.
+    let all_bots = use_context::<Signal<State>>();
+    let colour = bot_color.or_else(|| all_bots.peek().bots.iter().find(|b| b.id == bot_id).map(|b| b.color.clone()));
     // In simple mode theirs is one even fill (no sheen), with white ink on every colour.
     let (own_class, own_style) = match colour.filter(|_| looks.read().color_mine) {
         Some(c) => ("text-ink antialiased user-bubble-colored".to_string(), format!("background-color: var(--identity-{c}); --color-bubble-user: var(--identity-{c}); --color-ink: #ffffff; --color-ink-secondary: rgb(255 255 255 / 0.82); --color-ink-tertiary: rgb(255 255 255 / 0.7)")),

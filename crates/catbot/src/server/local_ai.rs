@@ -212,7 +212,9 @@ pub fn fit(need: f64, gpu: Option<f64>, ram: Option<f64>) -> &'static str {
 /// Downloads under way: model → (bytes done, bytes in all, what Ollama says, the problem).
 type Pull = (u64, u64, String, Option<String>);
 static PULLS: Mutex<Option<HashMap<String, Pull>>> = Mutex::new(None);
-static TASKS: Mutex<Option<HashMap<String, (u64, tokio::task::JoinHandle<()>)>>> = Mutex::new(None);
+/// A download's task: the token it was started with, and the task itself.
+type PullTask = (u64, tokio::task::JoinHandle<()>);
+static TASKS: Mutex<Option<HashMap<String, PullTask>>> = Mutex::new(None);
 static PULL_SEQ: AtomicU64 = AtomicU64::new(1);
 
 fn pulls() -> HashMap<String, Pull> {
