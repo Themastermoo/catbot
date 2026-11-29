@@ -151,6 +151,9 @@ fn window_in_front() -> bool {
 /// Chats whose notification was clicked: (bot, chat).
 #[cfg(all(feature = "desktop", not(target_os = "android")))]
 static CLICKED: std::sync::Mutex<Vec<(String, String)>> = std::sync::Mutex::new(Vec::new());
+/// Wakes `follow_clicks` when a click lands in CLICKED: nothing checks it on a timer.
+#[cfg(all(feature = "desktop", not(target_os = "android")))]
+static CLICK: tokio::sync::Notify = tokio::sync::Notify::const_new();
 
 #[cfg(all(feature = "desktop", not(target_os = "android")))]
 fn show(title: &str, body: &str, bot: String, thread: String, picture: Option<String>) {
@@ -167,6 +170,7 @@ fn show(title: &str, body: &str, bot: String, thread: String, picture: Option<St
                 && let Ok(mut clicked) = CLICKED.lock()
             {
                 clicked.push((bot, thread));
+                CLICK.notify_one();
             }
         });
     });
@@ -180,7 +184,7 @@ fn show(_title: &str, _body: &str, _bot: String, _thread: String, _picture: Opti
 pub async fn follow_clicks(state: Signal<State>, ui: Ui) {
     #[cfg(all(feature = "desktop", not(target_os = "android")))]
     loop {
-        crate::events::pause(300).await;
+        CLICK.notified().await;
         let clicked: Vec<(String, String)> = CLICKED.lock().map(|mut c| c.drain(..).collect()).unwrap_or_default();
         if let Some((bot, thread)) = clicked.into_iter().last() {
             crate::chats::open(state, ui, &bot, &thread);

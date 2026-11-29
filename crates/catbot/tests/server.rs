@@ -2817,6 +2817,17 @@ async fn skills_come_from_the_library_and_a_bot_can_offer_one() {
     until(&mut events, "done", |f| runtime(f, "turn.completed")).await;
     let placed = s._dir.path().join("home/bots/scout/.claude/skills/bed-plan");
     assert!(placed.join("SKILL.md").is_file() && placed.join(".catbot-skill").is_file());
+    // Another turn leaves it as it is rather than writing it again (QA, 2026-11-29); a change
+    // made to it in Scout's folder is still put back as the library has it.
+    let written = std::fs::metadata(placed.join(".catbot-skill")).unwrap().modified().unwrap();
+    s.call("POST", &format!("/api/bots/{scout}/messages"), Some(json!({ "text": "/bed-plan the south beds" }))).await;
+    until(&mut events, "done again", |f| runtime(f, "turn.completed")).await;
+    assert_eq!(std::fs::metadata(placed.join(".catbot-skill")).unwrap().modified().unwrap(), written, "left as it was");
+    let library_copy = std::fs::read_to_string(placed.join("SKILL.md")).unwrap();
+    std::fs::write(placed.join("SKILL.md"), "changed here").unwrap();
+    s.call("POST", &format!("/api/bots/{scout}/messages"), Some(json!({ "text": "/bed-plan the east beds" }))).await;
+    until(&mut events, "done a third time", |f| runtime(f, "turn.completed")).await;
+    assert_eq!(std::fs::read_to_string(placed.join("SKILL.md")).unwrap(), library_copy, "put back");
 
     // Scout offers one; approved, it's in the library and Scout uses it; the old one is taken off.
     s.call("PATCH", &format!("/api/bots/{scout}"), Some(json!({ "skills": [] }))).await;

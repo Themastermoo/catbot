@@ -23,6 +23,8 @@ use dioxus::prelude::*;
 const APP_DOOR: &str = "127.0.0.1:8787";
 /// Set when a second app asked for the window.
 static SHOW: AtomicBool = AtomicBool::new(false);
+/// Wakes the window's waiter when SHOW is set: nothing checks it on a timer.
+static SHOW_ASKED: tokio::sync::Notify = tokio::sync::Notify::const_new();
 
 /// Whether this app keeps to the tray: when it runs its own Catbot.
 pub fn wanted() -> bool {
@@ -58,6 +60,7 @@ pub fn listen() {
             let _ = BufReader::new(door.take(16)).read_line(&mut line);
             if line.trim() == "show" {
                 SHOW.store(true, Ordering::Relaxed);
+                SHOW_ASKED.notify_one();
             }
         }
     });
@@ -108,7 +111,7 @@ pub fn use_tray() {
         let show = show.clone();
         async move {
             loop {
-                crate::events::pause(400).await;
+                SHOW_ASKED.notified().await;
                 if SHOW.swap(false, Ordering::Relaxed) {
                     show();
                 }

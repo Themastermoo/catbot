@@ -111,6 +111,32 @@ fn copy_dir(from: &Path, to: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Every file under a folder with what's in it, by path inside it (the marker left out).
+fn files_in(dir: &Path) -> Option<std::collections::BTreeMap<std::path::PathBuf, Vec<u8>>> {
+    fn walk(root: &Path, dir: &Path, into: &mut std::collections::BTreeMap<std::path::PathBuf, Vec<u8>>) -> std::io::Result<()> {
+        for entry in std::fs::read_dir(dir)? {
+            let entry = entry?;
+            let kind = entry.file_type()?;
+            if kind.is_dir() {
+                walk(root, &entry.path(), into)?;
+            } else if kind.is_file() && entry.file_name() != PLACED {
+                let path = entry.path();
+                into.insert(path.strip_prefix(root).unwrap_or(&path).to_path_buf(), std::fs::read(&path)?);
+            }
+        }
+        Ok(())
+    }
+    let mut files = std::collections::BTreeMap::new();
+    walk(dir, dir, &mut files).ok()?;
+    Some(files)
+}
+
+/// Whether a placed skill is already just as it is in the library: then it's left as it is,
+/// rather than taken away and written again before every turn (QA, 2026-11-29).
+fn already_placed(from: &Path, to: &Path) -> bool {
+    to.join(PLACED).is_file() && matches!((files_in(from), files_in(to)), (Some(a), Some(b)) if a == b)
+}
+
 /// Before a turn: the bot's skills in `<folder>/.claude/skills/`, fresh from the library, and
 /// any Catbot put there before that the bot no longer uses taken away. Returns what the bot is
 /// told about them (nothing for Claude, which finds them itself).
@@ -130,6 +156,10 @@ pub fn place(app: &App, bot: &Bot, folder: &Path) -> String {
         let to = target.join(name);
         // A skill of the bot's own making with the same name is the bot's: left alone.
         if to.exists() && !to.join(PLACED).is_file() {
+            continue;
+        }
+        if already_placed(&library_dir.join(name), &to) {
+            placed.push(name.clone());
             continue;
         }
         let _ = std::fs::remove_dir_all(&to);

@@ -438,7 +438,8 @@ fn Pet(pet: PetInfo, index: usize) -> Element {
         let bot_id = bot_id.clone();
         async move {
             loop {
-                if let Ok(answer) = api::get(&format!("/api/bots/{bot_id}")).await {
+                // Only its last few messages: the pet needs the latest reply, not 50 of them.
+                if let Ok(answer) = api::get(&format!("/api/bots/{bot_id}?messages=12")).await {
                     let bot = &answer["bot"];
                     let now = match bot["activity"].as_str().unwrap_or("idle") {
                         "working" => "working",

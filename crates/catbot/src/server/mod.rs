@@ -986,7 +986,9 @@ async fn bot_route(app: &Arc<App>, id: &str, rest: &[String], req: Request) -> A
     let bot = app.try_store(|store| store.bot_by_id(id)).map_err(fail)?.ok_or((StatusCode::NOT_FOUND, "no such bot".into()))?;
     match (method, rest.iter().map(String::as_str).collect::<Vec<_>>().as_slice()) {
         (Method::GET, []) => {
-            let wire = app.try_store(|store| app.wire_bot(store, &bot, Some(50))).map_err(fail)?;
+            // `?messages=N` as the other bot routes take it (a pet asks for its last few).
+            let limit = query_param(&req, "messages").and_then(|n| n.parse().ok()).unwrap_or(50usize).min(500);
+            let wire = app.try_store(|store| app.wire_bot(store, &bot, Some(limit))).map_err(fail)?;
             Ok((StatusCode::OK, json!({ "bot": wire })))
         }
         (Method::PATCH, []) => patch_bot(app, bot, json_body(req).await?),

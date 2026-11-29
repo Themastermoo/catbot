@@ -92,7 +92,12 @@ pub const MASCOT_LIFE: &str = r#"
     // data-cats-rest; here a blink in progress opens and a glance comes back to centre.
     const root = document.documentElement;
     const resting = () => root.hasAttribute("data-cats-rest");
+    // The 250 ms tick runs only while the cats are awake: resting, nothing wakes the page for them.
+    let ticking = 0;
+    const startTicking = () => { if (!ticking) ticking = setInterval(tick, 250); };
+    const stopTicking = () => { if (ticking) { clearInterval(ticking); ticking = 0; } };
     const rest = () => {
+        stopTicking();
         if (resting()) return;
         root.setAttribute("data-cats-rest", "");
         for (const cat of cats) {
@@ -104,6 +109,7 @@ pub const MASCOT_LIFE: &str = r#"
     const wake = () => {
         if (document.hidden || !document.hasFocus()) return;
         root.removeAttribute("data-cats-rest");
+        startTicking();
         // A blink or a glance that came due while resting waits a moment rather than all at once.
         const now = performance.now();
         for (const cat of cats) {
@@ -161,7 +167,7 @@ pub const MASCOT_LIFE: &str = r#"
             }
         }
     };
-    setInterval(tick, 250);
+    if (!resting()) startTicking();
 
     // Following the pointer.
     let cat = null, frame = 0, x = 0, y = 0, under = null;

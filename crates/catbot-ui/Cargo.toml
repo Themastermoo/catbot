@@ -27,7 +27,7 @@ gloo-timers = { version = "0.3", features = ["futures"] }
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "http2", "rustls-tls"] }
-tokio = { version = "1", features = ["time"] }
+tokio = { version = "1", features = ["time", "sync"] }
 # Desktop notifications (Linux and Windows apps only).
 notify-rust = { version = "4", optional = true }
 
