@@ -5927,3 +5927,25 @@ async fn a_burst_runs_its_parts_in_their_own_chats_and_merges_them() {
     let gone = until(&mut events, "cancelled", |f| is_burst(f, &thread, "cancelled")).await;
     assert!(gone["message"]["burst"]["parts"].as_array().unwrap().iter().all(|p| p["thread"].is_null()), "{gone}");
 }
+
+#[tokio::test]
+async fn streamed_text_goes_out_in_batches() {
+    let s = setup().await;
+    let mut events = s.events().await;
+    until(&mut events, "hello", |f| f["kind"] == "hello").await;
+    let (_, made) = s.call("POST", "/api/bots", Some(json!({ "name": "Scout", "soul": "" }))).await;
+    let bot = made["bot"]["id"].as_str().unwrap().to_string();
+    // A character at a time, a few milliseconds apart: out in batches, whole and in order.
+    let words = "Batches of streamed text, fifty milliseconds apart, in order.";
+    s.call("POST", &format!("/api/bots/{bot}/messages"), Some(json!({ "text": format!("stream: {words}") }))).await;
+    let mut deltas = Vec::new();
+    loop {
+        let frame = until(&mut events, "a delta or the end", |f| runtime(f, "content.delta") || runtime(f, "turn.completed")).await;
+        if runtime(&frame, "turn.completed") {
+            break;
+        }
+        deltas.push(frame["event"]["delta"].as_str().unwrap().to_string());
+    }
+    assert_eq!(deltas.concat(), words);
+    assert!(deltas.len() > 1 && deltas.len() < words.len() / 4, "{} frames for {} pieces", deltas.len(), words.len());
+}

@@ -586,16 +586,63 @@ async fn drive(
 
     let mut tools: HashMap<String, usize> = HashMap::new();
     let mut gap = false; // a text block ended; the next one starts a new paragraph
+    // Streamed text goes out in batches, one frame at most every BATCH (QA, 2026-11-29): a long
+    // reply came as hundreds of tiny frames, each sent to every window and drawn there. Anything
+    // else that happens sends what's waiting first, so the order stays as it was.
+    let mut waiting: Option<Streamed> = None;
+    let send_waiting = |waiting: &mut Option<Streamed>| {
+        if let Some(Streamed { thinking, text, .. }) = waiting.take() {
+            if thinking {
+                emit(json!({ "type": "content.delta", "streamKind": "reasoning_text", "delta": text, "itemId": format!("{item_id}-thinking") }));
+            } else {
+                emit(json!({ "type": "content.delta", "streamKind": "assistant_text", "delta": text, "itemId": item_id }));
+            }
+        }
+    };
     loop {
+        let due = waiting.as_ref().map(|w| w.since + BATCH);
         let event = tokio::select! {
             event = running.events.recv() => event,
             _ = cancel.notified() => {
+                send_waiting(&mut waiting);
                 running.stop().await;
                 result.stopped = true;
                 break;
             }
+            _ = async move {
+                match due {
+                    Some(due) => tokio::time::sleep_until(due).await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                send_waiting(&mut waiting);
+                continue;
+            }
         };
         let Some(event) = event else { break };
+        // Streamed text joins what's waiting; anything else sends it first.
+        let streamed = match &event {
+            Event::TextDelta { text } => {
+                let delta = if gap { format!("\n\n{text}") } else { text.clone() };
+                gap = false;
+                Some((false, delta))
+            }
+            Event::ThinkingDelta { text } => Some((true, text.clone())),
+            _ => None,
+        };
+        if let Some((thinking, delta)) = streamed {
+            if waiting.as_ref().is_some_and(|w| w.thinking != thinking) {
+                send_waiting(&mut waiting);
+            }
+            let now = tokio::time::Instant::now();
+            let batch = waiting.get_or_insert_with(|| Streamed { thinking, text: String::new(), since: now });
+            batch.text.push_str(&delta);
+            if now >= batch.since + BATCH {
+                send_waiting(&mut waiting);
+            }
+            continue;
+        }
+        send_waiting(&mut waiting);
         match event {
             Event::Started { session_id, model } => {
                 if model.is_some() {
@@ -603,14 +650,8 @@ async fn drive(
                 }
                 emit(json!({ "type": "session.started", "sessionId": session_id, "model": model }));
             }
-            Event::TextDelta { text } => {
-                let delta = if gap { format!("\n\n{text}") } else { text };
-                gap = false;
-                emit(json!({ "type": "content.delta", "streamKind": "assistant_text", "delta": delta, "itemId": item_id }));
-            }
-            Event::ThinkingDelta { text } => {
-                emit(json!({ "type": "content.delta", "streamKind": "reasoning_text", "delta": text, "itemId": format!("{item_id}-thinking") }));
-            }
+            // Taken in batches above.
+            Event::TextDelta { .. } | Event::ThinkingDelta { .. } => {}
             Event::Text { text } => {
                 if !result.reply.is_empty() {
                     result.reply.push_str("\n\n");
@@ -696,7 +737,18 @@ async fn drive(
             }
         }
     }
+    send_waiting(&mut waiting);
     result
+}
+
+/// How often a turn's streamed text goes out at most.
+const BATCH: std::time::Duration = std::time::Duration::from_millis(50);
+
+/// Streamed text waiting to go out, and since when.
+struct Streamed {
+    thinking: bool,
+    text: String,
+    since: tokio::time::Instant,
 }
 
 /// Starts a turn on a chat API: its key and model, the conversation so far (the API keeps

@@ -212,9 +212,18 @@ if prompt.startswith("Name the conversation"):
         import time
         time.sleep(2)
     reply = '"Plans for the garden."'
-for piece in (reply[:3], reply[3:]):
+# "stream: words" streams them a character at a time, a few milliseconds apart, as a real
+# reply comes (for Catbot's batching of streamed text).
+pieces, pause = (reply[:3], reply[3:]), 0
+if first_line.startswith("stream: "):
+    reply = first_line[len("stream: "):].strip()
+    pieces, pause = list(reply), 0.004
+for piece in pieces:
     out({"type": "stream_event", "parent_tool_use_id": None,
          "event": {"type": "content_block_delta", "delta": {"type": "text_delta", "text": piece}}})
+    if pause:
+        import time
+        time.sleep(pause)
 out({"type": "assistant", "message": {"content": [{"type": "text", "text": reply}]}})
 out({"type": "result", "is_error": False, "result": reply, "session_id": session, "total_cost_usd": 0.0012,
      "usage": {"input_tokens": 10 + len(prompt) // 4, "output_tokens": 5 + len(reply) // 4, "cache_read_input_tokens": 1000,
