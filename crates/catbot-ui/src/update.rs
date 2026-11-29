@@ -30,6 +30,8 @@ pub enum Show {
     Downloading(String, u8),
     /// Installs once the bots finish.
     Waiting(String),
+    /// Installing now (on Linux, once the person types their password).
+    Installing(String),
     /// Installed; Catbot restarts into it.
     Installed(String),
     Problem(String),
@@ -64,6 +66,9 @@ pub fn show(info: &Value) -> Show {
     let ready = text(&update["ready"]["version"]);
     if update["waiting"] == true {
         return Show::Waiting(ready);
+    }
+    if update["installingNow"] == true {
+        return Show::Installing(ready);
     }
     if let Some(to) = update["installing"]["to"].as_str().filter(|to| *to != text(&info["version"])) {
         return Show::Installed(to.to_string());
@@ -184,7 +189,7 @@ pub fn UpdateBanner(changed: ReadSignal<u64>) -> Element {
     // app showing home's), so it's also asked now and then: often while something's under way.
     use_future(move || async move {
         loop {
-            let active = matches!(show(&info.peek()), Show::Downloading(..) | Show::Waiting(_) | Show::Installed(_));
+            let active = matches!(show(&info.peek()), Show::Downloading(..) | Show::Waiting(_) | Show::Installing(_) | Show::Installed(_));
             crate::events::pause(if active { 3_000 } else { 120_000 }).await;
             if let Some(answer) = read().await {
                 info.set(answer);
@@ -229,6 +234,7 @@ pub fn UpdateBanner(changed: ReadSignal<u64>) -> Element {
         Show::Ready(v) => (format!("Catbot {v} is downloaded and ready to install."), None),
         Show::Downloading(v, pct) => (format!("Getting Catbot {v}… {pct}%"), None),
         Show::Waiting(v) => (format!("Catbot {v} installs as soon as the bots finish what they're doing."), None),
+        Show::Installing(v) => (format!("Installing Catbot {v}… Your computer may ask for your password."), None),
         Show::Installed(v) => (format!("Catbot {v} is installed, and Catbot restarts into it. If it doesn't, close Catbot and open it again."), None),
         Show::Problem(p) => (format!("The update didn't work: {p}"), None),
         Show::Failed(v, why) => (format!("Catbot {v} didn't start ({why}), so this is the version before it again."), None),
@@ -389,6 +395,9 @@ mod tests {
         let mut waiting = offer.clone();
         waiting["update"] = json!({ "waiting": true, "ready": { "version": "0.3.0" } });
         assert_eq!(show(&waiting), Show::Waiting("0.3.0".into()));
+        let mut now = offer.clone();
+        now["update"] = json!({ "installingNow": true, "ready": { "version": "0.3.0" } });
+        assert_eq!(show(&now), Show::Installing("0.3.0".into()));
         let mut installed = offer.clone();
         installed["update"]["installing"] = json!({ "from": "0.2.0", "to": "0.3.0" });
         assert_eq!(show(&installed), Show::Installed("0.3.0".into()), "not offered again while restarting");

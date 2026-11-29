@@ -27,7 +27,8 @@
 //!
 //! Routes, beside `version.rs`'s:
 //! * `POST /api/version/download`  fetch the offered release for this device, check it
-//! * `POST /api/version/install`   install it when no bot is working; `{ waiting }` until then
+//! * `POST /api/version/install`   install it when no bot is working (`{ waiting }` until then);
+//!   answers at once, `{ installingNow }` while it runs
 //! * `POST /api/version/back`      `{ to, useSnapshot }` go back to a kept version
 //!
 //! Frames: `{ kind: "update", update }` as it changes, with `restart: true` when the app should
@@ -139,6 +140,8 @@ struct Now {
     downloading: Option<(String, u64, u64)>,
     /// Waiting for the bots to finish before installing.
     waiting: bool,
+    /// Installing now (on Linux this waits for the person's password).
+    installing_now: bool,
     error: Option<String>,
 }
 
@@ -459,8 +462,16 @@ async fn install(app: &std::sync::Arc<App>) -> Answer {
         tell(app, json!({}));
         return Ok((StatusCode::ACCEPTED, wire(app)));
     }
-    finish_install(app).await;
-    Ok((StatusCode::OK, wire(app)))
+    // Answered at once, the install going on behind: on Linux it waits for the person's password,
+    // longer than the app waits for an answer (it said "Catbot didn't answer" meanwhile). A second
+    // press while it's under way starts nothing.
+    if std::mem::replace(&mut app.updates.now().installing_now, true) {
+        return Ok((StatusCode::ACCEPTED, wire(app)));
+    }
+    tell(app, json!({}));
+    let behind = app.clone();
+    tokio::spawn(async move { finish_install(&behind).await });
+    Ok((StatusCode::ACCEPTED, wire(app)))
 }
 
 /// Takes the copy of the data, makes the new version current, and asks the app to restart.
@@ -470,6 +481,7 @@ async fn finish_install(app: &std::sync::Arc<App>) {
     let result = tokio::task::spawn_blocking(move || switch_to_new(&app_blocking))
         .await
         .unwrap_or_else(|e| Err(format!("installer task stopped: {e}")));
+    app.updates.now().installing_now = false;
     match result {
         Ok(extra) => tell(app, extra),
         Err(err) => {
@@ -1020,6 +1032,7 @@ pub fn wire(app: &App) -> Value {
         "canSwap": place.platform != Platform::Home && (place.platform != Platform::Windows || place.dir.is_some()),
         "downloading": now.downloading.as_ref().map(|(v, got, of)| json!({ "version": v, "got": got, "of": of })),
         "waiting": now.waiting,
+        "installingNow": now.installing_now,
         "error": now.error,
         "ready": settings["ready"],
         "kept": list,

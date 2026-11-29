@@ -794,7 +794,7 @@ pub struct Access {
 
 /// The address and key for an engine, given what Settings holds for it.
 pub fn access(engine: &Engine, saved: Option<&crate::store::EngineKey>) -> Option<Access> {
-    let url = saved.and_then(|s| s.url.clone()).filter(|u| !u.trim().is_empty()).unwrap_or_else(|| engine.url.to_string());
+    let url = saved.and_then(|s| s.url.clone()).filter(|u| !u.trim().is_empty()).unwrap_or_else(|| default_url(engine));
     let url = url.trim().trim_end_matches('/').to_string();
     let from_env = (!engine.key_env.is_empty()).then(|| std::env::var(engine.key_env).ok()).flatten().filter(|k| !k.trim().is_empty());
     let (key, key_from) = match (saved.map(|s| s.key.clone()).filter(|k| !k.is_empty()), from_env) {
@@ -806,6 +806,16 @@ pub fn access(engine: &Engine, saved: Option<&crate::store::EngineKey>) -> Optio
         return None;
     }
     Some(Access { url, key, key_from })
+}
+
+/// Where an AI answers when nothing's saved. `CATBOT_LOCAL_AI_URL` stands in for this computer's
+/// own AIs (Ollama, LM Studio): the click test (`scripts/qa/click-test.sh`) points them somewhere
+/// harmless, so a stray click never reaches the person's real ones.
+fn default_url(engine: &Engine) -> String {
+    match std::env::var("CATBOT_LOCAL_AI_URL") {
+        Ok(stand_in) if !stand_in.trim().is_empty() && engine.url.starts_with("http://127.0.0.1") => stand_in,
+        _ => engine.url.to_string(),
+    }
 }
 
 /// The last four characters of a key, for showing which one is saved.

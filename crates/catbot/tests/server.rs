@@ -5703,8 +5703,9 @@ async fn an_update_is_downloaded_checked_installed_and_can_go_back() {
     assert_eq!(read_versions()["kept"]["9.0.0"]["store"], store + 1);
 
     // Installing: a copy of the chats, the new one current and being tried, and a restart.
-    let (status, _) = s.call("POST", "/api/version/install", None).await;
-    assert_eq!(status, 200);
+    // Answered at once: on Linux the install waits for a password (QA pass, 2026-11-28).
+    let (status, answer) = s.call("POST", "/api/version/install", None).await;
+    assert_eq!(status, 202, "{answer}");
     until(&mut events, "restart", |f| f["kind"] == "update" && f["restart"] == true).await;
     let kept = read_versions();
     assert_eq!((kept["current"].as_str(), kept["previous"].as_str(), kept["trying"]["version"].as_str()), (Some("9.0.0"), Some(here), Some("9.0.0")), "{kept}");
