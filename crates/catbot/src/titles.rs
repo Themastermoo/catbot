@@ -73,7 +73,7 @@ pub fn clean(reply: &str) -> Option<String> {
 /// Asks Claude for a name for a chat that begins with `text`. `cwd` should be an empty
 /// folder of Catbot's own: the call has no tools to speak of and needs no project.
 pub async fn generate(cli: Vec<String>, cwd: PathBuf, model: String, text: &str) -> Option<String> {
-    let reply = one_shot(cli, cwd, model, prompt(text), "You only name conversations. Never use tools; answer with the title alone.").await?;
+    let reply = one_shot(cli, cwd, model, prompt(text), "You only name conversations. Never use tools; answer with the title alone.", PATIENCE).await?;
     clean(&reply)
 }
 
@@ -111,12 +111,42 @@ pub fn clean_suggestion(raw: &str) -> Option<String> {
 
 /// Asks Claude for a suggested next message after `reply` to `ask`.
 pub async fn suggest(cli: Vec<String>, cwd: PathBuf, model: String, ask: &str, reply: &str) -> Option<String> {
-    let said = one_shot(cli, cwd, model, suggestion_prompt(ask, reply), "You only suggest what the person might say next. Never use tools; answer with the line alone.").await?;
+    let said = one_shot(cli, cwd, model, suggestion_prompt(ask, reply), "You only suggest what the person might say next. Never use tools; answer with the line alone.", PATIENCE).await?;
     clean_suggestion(&said)
 }
 
+/// What the small model is asked when Catbot compacts a chat for an AI that can't do it itself
+/// (stage 34.5): a summary to stand in for everything up to now. `earlier` is the last summary,
+/// if the chat was compacted before.
+pub fn summary_prompt(earlier: Option<&str>, conversation: &str) -> String {
+    let earlier = earlier.map(|e| format!("<earlier-summary>\n{}\n</earlier-summary>\n\n", e.trim())).unwrap_or_default();
+    format!(
+        "Summarize the conversation below so the assistant can carry on from your summary instead of the whole conversation.\n\
+         Keep what it needs to go on: what the person wants and has decided, facts and names, files and paths, what was done, \
+         what is still open, and where things stand. Leave out greetings and anything settled that won't matter again.\n\
+         Write plain notes in the conversation's language, at most about 500 words. If there is an earlier summary, fold it in.\n\n\
+         {earlier}<conversation>\n{}\n</conversation>",
+        conversation.trim()
+    )
+}
+
+/// Asks the small model for a summary of a chat to compact it (stage 34.5).
+pub async fn summarize(cli: Vec<String>, cwd: PathBuf, model: String, earlier: Option<&str>, conversation: &str) -> Option<String> {
+    let said = one_shot(
+        cli,
+        cwd,
+        model,
+        summary_prompt(earlier, conversation),
+        "You only summarize conversations. Never use tools; answer with the summary alone.",
+        Duration::from_secs(180),
+    )
+    .await?;
+    let said = said.trim();
+    (!said.is_empty()).then(|| said.to_string())
+}
+
 /// One quick call on a small model with no tools, in an empty folder of Catbot's own.
-async fn one_shot(cli: Vec<String>, cwd: PathBuf, model: String, prompt: String, system: &str) -> Option<String> {
+async fn one_shot(cli: Vec<String>, cwd: PathBuf, model: String, prompt: String, system: &str, patience: Duration) -> Option<String> {
     std::fs::create_dir_all(&cwd).ok()?;
     let turn = Turn {
         prompt,
@@ -133,7 +163,7 @@ async fn one_shot(cli: Vec<String>, cwd: PathBuf, model: String, prompt: String,
         catbot_tools: None,
         effort: None,
     };
-    tokio::time::timeout(PATIENCE, async move {
+    tokio::time::timeout(patience, async move {
         let mut running = claude::start(&turn).await.ok()?;
         let mut text = String::new();
         while let Some(event) = running.events.recv().await {

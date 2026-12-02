@@ -212,6 +212,14 @@ if prompt.startswith("Name the conversation"):
         import time
         time.sleep(2)
     reply = '"Plans for the garden."'
+# Compacting (stage 34.5): Claude Code's own /compact, and Catbot's summary by the small model
+# (it names how many lines it was given, and the last one).
+if prompt.strip() == "/compact":
+    reply = "Compacted."
+if prompt.startswith("Summarize the conversation below"):
+    talk = prompt.split("<conversation>\n", 1)[-1].split("\n</conversation>", 1)[0]
+    said = [l for l in talk.split("\n\n") if l.strip()]
+    reply = f"Notes: {len(said)} lines, ending with {said[-1] if said else 'nothing'}" + (" (with the earlier summary)" if "<earlier-summary>" in prompt else "")
 # "fake-slow" anywhere takes three seconds over its answer (a run still working, stage 34.3).
 if "fake-slow" in prompt:
     import time
@@ -252,8 +260,10 @@ for piece in pieces:
     if pause:
         import time
         time.sleep(pause)
-out({"type": "assistant", "message": {"content": [{"type": "text", "text": reply}]}})
+out({"type": "assistant", "parent_tool_use_id": None, "message": {"content": [{"type": "text", "text": reply}],
+     "usage": {"input_tokens": 10, "cache_read_input_tokens": 1000 + len(prompt), "cache_creation_input_tokens": 200}}})
 out({"type": "result", "is_error": False, "result": reply, "session_id": session, "total_cost_usd": 0.0012,
+     "modelUsage": {"claude-fake": {"contextWindow": 200000}},
      "usage": {"input_tokens": 10 + len(prompt) // 4, "output_tokens": 5 + len(reply) // 4, "cache_read_input_tokens": 1000,
                "cache_creation_input_tokens": 200},
      "duration_ms": 850, "stop_reason": "end_turn", "permission_denials": denials})

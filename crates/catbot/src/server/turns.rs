@@ -242,6 +242,17 @@ pub async fn run_through(app: &Arc<App>, bot: &Bot, conversation: Conversation, 
     Ok(reply)
 }
 
+/// A chat kept busy for something other than a turn (compacting it, stage 34.5): messages sent
+/// meanwhile wait, as they do for a turn, until this is dropped.
+pub struct Held {
+    _guard: TurnGuard,
+}
+
+pub fn hold(app: &Arc<App>, thread: &str, bot_id: &str) -> Result<Held, &'static str> {
+    register(app, thread, bot_id)?;
+    Ok(Held { _guard: TurnGuard::new(app.clone(), thread.to_string()) })
+}
+
 /// Marks a conversation busy with a new turn: its id and its stop signal.
 fn register(app: &App, thread: &str, bot_id: &str) -> Result<(String, Arc<Notify>), &'static str> {
     let turn_id = uuid::Uuid::new_v4().to_string();
@@ -267,6 +278,9 @@ struct Result_ {
     outcome: Option<Outcome>,
     errors: Vec<String>,
     stopped: bool,
+    /// How full the model's context was on its latest call, and how much it holds, as the AI
+    /// said (stage 34.5).
+    context: (Option<u64>, Option<u64>),
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -499,6 +513,10 @@ async fn run(
     if let Some(outcome) = &result.outcome {
         let model = result.model.clone().or_else(|| bot.model.clone()).unwrap_or_default();
         super::usage::record(app, bot, thread, &bot.engine, &model, outcome.tokens, outcome.cost_usd);
+        // How full the chat's context is now, for `/context` (stage 34.5); not a guest's.
+        if !guest {
+            super::context::note(app, thread, bot, &model, result.context.0, result.context.1);
+        }
     }
     if result.stopped {
         save_and_send(app, thread, Role::Note, "Stopped.", None);
@@ -723,6 +741,10 @@ async fn drive(
             }
             Event::Notice { text } => {
                 save_and_send(app, thread, Role::Note, &text, None);
+            }
+            Event::Context { tokens, window } => {
+                result.context.0 = tokens.or(result.context.0);
+                result.context.1 = window.or(result.context.1);
             }
             Event::Error { message } => {
                 emit(json!({ "type": "runtime.error", "message": message }));
@@ -1008,9 +1030,12 @@ fn names(app: &App) -> std::collections::HashMap<String, String> {
 fn lines(app: &App, thread: &str, messages: Vec<crate::store::Message>, bot: &Bot) -> Vec<(bool, String)> {
     let names = names(app);
     let owner = owner_of(app, thread, bot);
-    messages
+    // After Catbot compacted the chat (stage 34.5), its summary stands in for what came before.
+    let (summary, messages) = super::context::since_summary(app, thread, messages);
+    let summary = summary.map(|s| (true, super::context::summary_line(&s)));
+    summary
         .into_iter()
-        .filter_map(|m| {
+        .chain(messages.into_iter().filter_map(|m| {
             let speaker = m.detail.as_ref().and_then(|d| d["botId"].as_str()).map(str::to_string).unwrap_or_else(|| owner.clone());
             match m.role {
                 Role::Person => Some((true, super::attachments::person_text(&m))),
@@ -1019,7 +1044,7 @@ fn lines(app: &App, thread: &str, messages: Vec<crate::store::Message>, bot: &Bo
                 Role::Bot => Some((false, m.body)),
                 _ => None,
             }
-        })
+        }))
         .collect()
 }
 
@@ -1047,6 +1072,7 @@ fn owner_of(app: &App, thread: &str, bot: &Bot) -> String {
 /// person's messages and the bot's replies, or nothing for a new chat.
 fn so_far(app: &App, thread: &str, before: i64, bot: &Bot) -> String {
     let page = app.with_store(|store| store.page(thread, Some(before), 30).map(|(page, _)| page)).unwrap_or_default();
+    let (summary, page) = super::context::since_summary(app, thread, page);
     let names = names(app);
     let owner = owner_of(app, thread, bot);
     let earlier: Vec<(String, String)> = page
@@ -1063,10 +1089,13 @@ fn so_far(app: &App, thread: &str, before: i64, bot: &Bot) -> String {
             }
         })
         .collect();
-    if earlier.is_empty() {
+    if earlier.is_empty() && summary.is_none() {
         return String::new();
     }
     let mut said = String::from("<conversation_so_far>\n");
+    if let Some(summary) = summary {
+        said.push_str(&format!("{}\n\n", super::context::summary_line(&summary)));
+    }
     for (who, text) in earlier {
         let short: String = text.chars().take(4000).collect();
         said.push_str(&format!("{who}: {short}\n\n"));

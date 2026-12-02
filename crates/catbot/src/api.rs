@@ -190,6 +190,10 @@ async fn converse(turn: &ApiTurn, tx: &mpsc::Sender<Event>, answers: &Answerer, 
             continues = 0;
         }
         account(used, &round, &messages);
+        // How full the model's context was this round, for `/context` (stage 34.5).
+        if let Some((tokens, _)) = round.usage {
+            let _ = tx.send(Event::Context { tokens: Some(tokens.input + tokens.cache_read), window: None }).await;
+        }
         if !round.text.trim().is_empty() {
             let _ = tx.send(Event::Text { text: round.text.clone() }).await;
             if !reply.is_empty() {

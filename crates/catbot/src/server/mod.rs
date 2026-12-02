@@ -17,6 +17,7 @@ pub mod board;
 pub mod boat;
 pub mod comfy_graph;
 pub mod comfyui;
+pub mod context;
 pub mod composio;
 pub mod computers;
 pub mod channels;
@@ -1654,6 +1655,9 @@ async fn thread_route(app: &Arc<App>, thread: &str, rest: &[String], req: Reques
             let body = json_body(req).await?;
             steer(app, thread, &body).await
         }
+        // How full the chat's context is, and compacting it (stage 34.5).
+        (Method::GET, ["context"]) => context::route(app, thread, "context").await,
+        (Method::POST, ["compact"]) => context::route(app, thread, "compact").await,
         // The hand-offs running from this chat (stage 32.13), and Stop on one of them.
         (Method::GET, ["handoffs"]) => Ok((StatusCode::OK, json!({ "running": handoffs::running(app, thread) }))),
         (Method::POST, ["handoffs", id, "stop"]) => {

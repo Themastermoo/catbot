@@ -583,6 +583,185 @@ fn LiveTurn(
     }
 }
 
+/// How full the bot's memory of this chat is, over the message box (stage 34.5, after MausBot
+/// 0.1.187's context menu), from `/context`; `/compact` opens it compacting. Shows the AI's own
+/// reading from its last turn, or Catbot's guess; Compact now; ✕ or Esc closes it.
+#[component]
+fn ContextCard(thread: String, compact_now: bool, on_close: EventHandler<()>) -> Element {
+    let mut reading = use_signal(|| None::<serde_json::Value>);
+    let mut problem = use_signal(|| None::<String>);
+    let mut asked = use_signal(|| false);
+    let path = format!("/api/threads/{thread}/context");
+    let compact_path = format!("/api/threads/{thread}/compact");
+    let start = use_callback(move |_: ()| {
+        let compact_path = compact_path.clone();
+        spawn(async move {
+            problem.set(None);
+            match api::post(&compact_path, &serde_json::json!({})).await {
+                Ok(_) => {
+                    asked.set(true);
+                    if let Some(now) = reading.write().as_mut() {
+                        now["compacting"] = serde_json::json!(true);
+                    }
+                }
+                Err(err) => problem.set(Some(err)),
+            }
+        });
+    });
+    // Read now, then again every few seconds (every second while it compacts).
+    use_future(move || {
+        let path = path.clone();
+        async move {
+            if compact_now {
+                start.call(());
+            }
+            let mut second = 0u32;
+            loop {
+                // Every second once Compact was pressed here (or while it compacts), so its end
+                // shows at once; every five otherwise.
+                let busy = *asked.peek() || compact_now || reading.peek().as_ref().is_some_and(|r| r["compacting"] == true);
+                if second.is_multiple_of(5) || busy {
+                    match api::get(&path).await {
+                        Ok(now) => reading.set(Some(now)),
+                        Err(err) => problem.set(Some(err)),
+                    }
+                }
+                second = second.wrapping_add(1);
+                crate::events::pause(1000).await;
+            }
+        }
+    });
+    use_effect(|| {
+        document::eval(r#"document.querySelector("[data-context-card]")?.focus();"#);
+    });
+    let now = reading();
+    let tokens = now.as_ref().and_then(|r| r["tokens"].as_u64()).unwrap_or(0);
+    // Compacted by Claude or Codex, not read since: its size comes with the next reply.
+    let pending = now.as_ref().is_some_and(|r| r["pending"] == true);
+    let window = now.as_ref().and_then(|r| r["window"].as_u64()).filter(|w| *w > 0);
+    let estimated = now.as_ref().is_some_and(|r| r["estimated"] == true);
+    let compacting = now.as_ref().is_some_and(|r| r["compacting"] == true);
+    let busy = now.as_ref().is_some_and(|r| r["busy"] == true);
+    let how = now.as_ref().and_then(|r| r["how"].as_str()).unwrap_or("catbot").to_string();
+    let name = now.as_ref().and_then(|r| r["botName"].as_str()).map(str::to_string);
+    let title = name.as_ref().map_or("This chat's context".to_string(), |n| format!("{n}'s memory of this chat"));
+    let share = window.filter(|_| !pending).map(|w| ((tokens as f64 / w as f64) * 100.0).round().min(100.0) as u64);
+    let about = if estimated { "About " } else { "" };
+    let amount = match window {
+        Some(w) => format!("{about}{} of {} tokens", token_count(tokens), token_count(w)),
+        None => format!("{about}{} tokens", token_count(tokens)),
+    };
+    let bar = match share {
+        Some(p) if p >= 85 => "bg-danger",
+        _ => "bg-accent",
+    };
+    let last = now.as_ref().and_then(|r| r["compacted"]["at"].as_f64()).map(|at| {
+        let by = match now.as_ref().and_then(|r| r["compacted"]["how"].as_str()) {
+            Some("claude") => "by Claude",
+            Some("codex") => "by Codex",
+            _ => "with Catbot's summary",
+        };
+        format!("Compacted {} {by}.", ago(at))
+    });
+    let what = match how.as_str() {
+        "claude" => "Compact asks Claude to summarize the chat and carry on from that.",
+        "codex" => "Compact asks Codex to summarize the chat and carry on from that.",
+        _ => "Compact has Catbot write a summary that stands in for the chat so far; the bot starts afresh from it.",
+    };
+    rsx! {
+        div {
+            class: "mb-2 flex flex-col gap-2 rounded-xl border border-hairline/50 bg-card px-3 py-2.5 text-[13px] focus:outline-none",
+            role: "dialog",
+            "aria-label": "{title}",
+            tabindex: "-1",
+            "data-context-card": true,
+            onkeydown: move |e: KeyboardEvent| {
+                if e.key() == Key::Escape {
+                    on_close.call(());
+                }
+            },
+            div { class: "flex items-center gap-2",
+                span { class: "min-w-0 flex-1 truncate font-medium text-ink", "{title}" }
+                button { r#type: "button", class: "flex size-5 shrink-0 items-center justify-center rounded text-ink-secondary hover:bg-control", "aria-label": "Close", onclick: move |_| on_close.call(()), "×" }
+            }
+            if now.is_none() {
+                p { class: "text-ink-tertiary", "Reading…" }
+            } else {
+                if pending {
+                    p { class: "text-ink-secondary", "data-context-pending": true,
+                        {format!("Its new size shows after {}'s next reply.", name.clone().unwrap_or_else(|| "the bot".into()))}
+                    }
+                } else {
+                div { class: "flex items-baseline gap-2", "data-context-amount": "{tokens}",
+                    span { class: "text-ink", "{amount}" }
+                    if let Some(p) = share {
+                        span { class: "tabular-nums text-ink-secondary", "· {p}%" }
+                    }
+                    if estimated {
+                        span { class: "text-[12px] text-ink-tertiary", title: "Catbot's guess from the chat's length; the AI's own reading comes after its next turn.", "(a guess)" }
+                    }
+                }
+                }
+                if let Some(p) = share {
+                    div { class: "h-1.5 w-full overflow-hidden rounded-full bg-raised", role: "progressbar", "aria-valuenow": "{p}", "aria-valuemin": "0", "aria-valuemax": "100",
+                        div { class: "h-full rounded-full {bar}", style: "width: {p}%" }
+                    }
+                }
+                if let Some(last) = last {
+                    p { class: "text-[12px] text-ink-secondary", "data-context-last": true, "{last}" }
+                }
+                div { class: "flex items-center gap-2 pt-0.5",
+                    button {
+                        r#type: "button",
+                        class: "rounded-md bg-raised px-2.5 py-1 text-[12px] font-medium text-ink hover:bg-control disabled:opacity-50",
+                        disabled: compacting || busy,
+                        "data-context-compact": true,
+                        onclick: move |_| start.call(()),
+                        if compacting { "Compacting…" } else { "Compact now" }
+                    }
+                    span { class: "min-w-0 text-[12px] leading-snug text-ink-tertiary",
+                        if busy && !compacting { "It's working: compact once it's done." } else { "{what}" }
+                    }
+                }
+                if asked() && !compacting && problem().is_none() {
+                    p { class: "text-[12px] text-ink-secondary", "data-context-done": true, "Done: the chat says how it went." }
+                }
+            }
+            if let Some(err) = problem() {
+                p { role: "alert", class: "text-[12px] text-danger", "{err}" }
+            }
+        }
+    }
+}
+
+/// How long ago a time (ms since the epoch) was, in words: "just now", "5 min ago", "3 h ago",
+/// "yesterday", "2 days ago"; nothing for no time.
+pub fn ago(then: f64) -> String {
+    if !then.is_finite() || then <= 0.0 {
+        return String::new();
+    }
+    let minutes = ((js_now() - then) / 60_000.0).max(0.0) as i64;
+    match minutes {
+        0 => "just now".into(),
+        1..=59 => format!("{minutes} min ago"),
+        60..=1439 => format!("{} h ago", minutes / 60),
+        _ => match minutes / 1440 {
+            1 => "yesterday".into(),
+            d => format!("{d} days ago"),
+        },
+    }
+}
+
+/// A count of tokens, short: 640, 8.4k, 84k, 1.2M.
+pub fn token_count(n: u64) -> String {
+    match n {
+        0..=999 => n.to_string(),
+        1_000..=9_999 => format!("{:.1}k", n as f64 / 1000.0).replace(".0k", "k"),
+        10_000..=999_999 => format!("{}k", (n as f64 / 1000.0).round() as u64),
+        _ => format!("{:.1}M", n as f64 / 1_000_000.0).replace(".0M", "M"),
+    }
+}
+
 /// The working line (stage 33, MausBot's `TurnPresence`; Moo, 2026-12-02: "it brings me comfort
 /// that the bot is currently working"). One line for the whole turn: the robot cat at its laptop
 /// in the bot's colour, "Working", how long the turn has run, and what it's doing now in plain
@@ -800,6 +979,8 @@ fn Composer(bot: Bot, working: bool, pending: Vec<Pending>, after: Option<String
     let draft = use_hook(|| drafts.peek().get(&bot.thread_id).cloned().unwrap_or_default());
     let mut text = use_signal(|| draft.text.clone());
     let mut problem = use_signal(|| None::<String>);
+    // The context card over the box (stage 34.5): open, and whether to compact at once.
+    let mut context_open = use_signal(|| None::<bool>);
     // Files picked for the next message, uploading or ready.
     let mut tray = use_signal(|| {
         draft.files.iter().map(|f| Tray { key: live::send_id(), name: f.name.clone(), state: TrayState::Ready(f.clone()) }).collect::<Vec<_>>()
@@ -949,6 +1130,16 @@ fn Composer(bot: Bot, working: bool, pending: Vec<Pending>, after: Option<String
     let image_target = use_signal(|| (bot.id.clone(), bot.thread_id.clone()));
     let mut submit = move || {
         let words = text.peek().trim().to_string();
+        // `/context` and `/compact` alone (stage 34.5, after MausBot 0.1.187): the context card,
+        // nothing sent to the bot.
+        let command = words.to_ascii_lowercase();
+        if command == "/context" || command == "/compact" {
+            problem.set(None);
+            text.set(String::new());
+            set_box("");
+            context_open.set(Some(command == "/compact"));
+            return;
+        }
         // `/image <what>`: a picture, whichever AI the person then picks to draw it.
         if let Some(prompt) = words.strip_prefix("/image").filter(|p| p.starts_with(char::is_whitespace)).map(str::trim).filter(|p| !p.is_empty()) {
             problem.set(None);
@@ -1073,14 +1264,14 @@ fn Composer(bot: Bot, working: bool, pending: Vec<Pending>, after: Option<String
         }
         None => Vec::new(),
     };
-    // Typing / at the start offers the bot's skills (and /image).
+    // Typing / at the start offers the bot's skills (and /image), and /compact and /context.
     let commands: Vec<String> = {
         let typed = text.read().clone();
         match typed.strip_prefix('/').filter(|rest| !rest.contains(char::is_whitespace)) {
-            Some(start) if bot.channel.is_none() => std::iter::once("image".to_string())
-                .chain(bot.skills.iter().cloned())
-                .filter(|name| name.starts_with(start) && name != start)
-                .collect(),
+            Some(start) => {
+                let own: Vec<String> = if bot.channel.is_none() { std::iter::once("image".to_string()).chain(bot.skills.iter().cloned()).collect() } else { Vec::new() };
+                own.into_iter().chain(["compact".to_string(), "context".to_string()]).filter(|name| name.starts_with(start) && name != start).collect()
+            }
             _ => Vec::new(),
         }
     };
@@ -1100,6 +1291,9 @@ fn Composer(bot: Bot, working: bool, pending: Vec<Pending>, after: Option<String
                         span { class: "min-w-0 flex-1", "{err}" }
                         button { r#type: "button", class: "flex size-5 shrink-0 items-center justify-center rounded hover:bg-danger/10", "aria-label": "Dismiss", onclick: move |_| problem.set(None), "×" }
                     }
+                }
+                if let Some(now) = context_open() {
+                    ContextCard { key: "{bot.thread_id}", thread: bot.thread_id.clone(), compact_now: now, on_close: move |_| context_open.set(None) }
                 }
                 HandoffRows { thread: bot.thread_id.clone() }
                 for question in pending.first().cloned().into_iter() {
@@ -1156,6 +1350,13 @@ fn Composer(bot: Bot, working: bool, pending: Vec<Pending>, after: Option<String
                                         "data-command": "{name}",
                                         class: "rounded-full bg-raised px-2.5 py-0.5 font-mono text-[12px] text-ink hover:bg-control",
                                         onclick: move |_| {
+                                            // These two act at once; the rest go in the box to be finished.
+                                            if name == "compact" || name == "context" {
+                                                text.set(String::new());
+                                                set_box("");
+                                                context_open.set(Some(name == "compact"));
+                                                return;
+                                            }
                                             let next = format!("/{name} ");
                                             text.set(next.clone());
                                             set_box(&next);
@@ -2794,6 +2995,12 @@ fn date_string(at: f64, fields: &[(&str, &str)], time_only: bool) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn token_counts_read_short() {
+        assert_eq!([token_count(640), token_count(8_400), token_count(9_000), token_count(84_321), token_count(200_000), token_count(1_000_000), token_count(1_250_000)],
+            ["640", "8.4k", "9k", "84k", "200k", "1M", "1.2M"]);
+    }
     use serde_json::json;
 
     fn step(id: &str, name: &str, at: f64) -> Msg {

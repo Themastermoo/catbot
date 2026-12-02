@@ -156,6 +156,7 @@ pub async fn drive(running: &mut Running, approvals_on: bool, json: bool) -> Res
                     eprintln!("{text}");
                 }
             }
+            Event::Context { .. } => {}
             Event::Error { message } => {
                 if !json {
                     eprintln!("{}", paint.red(&format!("✗ {message}")));

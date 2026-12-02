@@ -100,7 +100,7 @@ def turn(params, tid):
     note("item/reasoning/summaryTextDelta", dict(base, itemId="r1", delta="hmm", summaryIndex=0))
     word = text.split("\n")[-1]
     say(f"Echo: {word} ({'resumed' if thread in resumed else 'new'})")
-    note("thread/tokenUsage/updated", dict(base, tokenUsage={"last": {"inputTokens": 120, "cachedInputTokens": 20, "outputTokens": 30, "reasoningOutputTokens": 5, "totalTokens": 150}, "total": {"inputTokens": 120, "cachedInputTokens": 20, "outputTokens": 30, "reasoningOutputTokens": 5, "totalTokens": 150}}))
+    note("thread/tokenUsage/updated", dict(base, tokenUsage={"last": {"inputTokens": 120, "cachedInputTokens": 20, "outputTokens": 30, "reasoningOutputTokens": 5, "totalTokens": 150}, "total": {"inputTokens": 120, "cachedInputTokens": 20, "outputTokens": 30, "reasoningOutputTokens": 5, "totalTokens": 150}, "modelContextWindow": 272000}))
     send_turn("completed")
 
 threads_policy = {}
@@ -148,6 +148,14 @@ while True:
             thread = "th-1"
         threads_policy[thread] = params.get("sandbox")
         send({"id": mid, "result": {"thread": {"id": thread}, "model": "gpt-5.5-codex", "sandbox": params.get("sandbox")}})
+    elif method == "thread/compact/start":
+        # Codex's own compaction (stage 34.5): a turn of its own that compacts the thread.
+        send({"id": mid, "result": {}})
+        tid = f"turn-{time.time_ns()}"
+        note("turn/started", {"threadId": params["threadId"], "turn": {"id": tid, "status": "inProgress", "items": []}})
+        note("item/completed", {"threadId": params["threadId"], "turnId": tid, "item": {"type": "contextCompaction", "id": "cc1"}})
+        note("turn/completed", {"threadId": params["threadId"], "turn": {"id": tid, "status": "completed", "items": [], "error": None}})
+        open(os.path.join(home, "compacted"), "a").write(params["threadId"] + "\n")
     elif method == "turn/start":
         tid = f"turn-{time.time_ns()}"
         send({"id": mid, "result": {"turn": {"id": tid, "status": "inProgress", "items": []}}})

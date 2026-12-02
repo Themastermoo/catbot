@@ -379,20 +379,7 @@ fn Library(bot: Bot, on_settings: EventHandler<()>) -> Element {
 
 /// How long ago, in words: "just now", "5 min ago", "3 h ago", "2 days ago".
 fn ago(at: &str) -> String {
-    let then = crate::chat::parse_time(at);
-    if !then.is_finite() || then <= 0.0 {
-        return String::new();
-    }
-    let minutes = ((crate::chat::js_now() - then) / 60_000.0).max(0.0) as i64;
-    match minutes {
-        0 => "just now".into(),
-        1..=59 => format!("{minutes} min ago"),
-        60..=1439 => format!("{} h ago", minutes / 60),
-        _ => match minutes / 1440 {
-            1 => "yesterday".into(),
-            d => format!("{d} days ago"),
-        },
-    }
+    crate::chat::ago(crate::chat::parse_time(at))
 }
 
 /// A turn's length: "0.8 s", "12 s", "3 min 4 s".

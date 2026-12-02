@@ -108,6 +108,9 @@ pub enum Event {
     /// Something the person should know that doesn't stop the turn (stage 32.7: Catbot's tools
     /// didn't start, so the bot goes on without them).
     Notice { text: String },
+    /// How full the model's context was on its latest call, in tokens, and how much it holds,
+    /// as far as the AI says (stage 34.5): for `/context`.
+    Context { tokens: Option<u64>, window: Option<u64> },
     /// The turn is over.
     Finished(Outcome),
 }
@@ -263,6 +266,13 @@ pub fn parse_line(line: &str) -> Vec<Event> {
                 return vec![Event::Error { message }];
             }
             let mut events = Vec::new();
+            // What this model call was given: how full its context is (the main bot's, not a
+            // subagent's).
+            let usage = &o["message"]["usage"];
+            if o["parent_tool_use_id"].is_null() && usage["input_tokens"].is_u64() {
+                let given = ["input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"].iter().map(|k| usage[*k].as_u64().unwrap_or(0)).sum::<u64>();
+                events.push(Event::Context { tokens: Some(given), window: None });
+            }
             for block in content {
                 match block["type"].as_str() {
                     Some("text") => {
@@ -296,7 +306,11 @@ pub fn parse_line(line: &str) -> Vec<Event> {
                 })
                 .collect()
         }
-        Some("result") => vec![Event::Finished(Outcome {
+        Some("result") => {
+            // How much the model holds, where Claude Code says (`modelUsage`, one per model used).
+            let window = o["modelUsage"].as_object().and_then(|models| models.values().filter_map(|m| m["contextWindow"].as_u64()).max());
+            let mut events: Vec<Event> = window.map(|w| Event::Context { tokens: None, window: Some(w) }).into_iter().collect();
+            events.push(Event::Finished(Outcome {
             ok: o["is_error"] != true,
             session_id: s(&o["session_id"]),
             result: s(&o["result"]),
@@ -311,7 +325,9 @@ pub fn parse_line(line: &str) -> Vec<Event> {
                 cache_write: o["usage"]["cache_creation_input_tokens"].as_u64().unwrap_or(0),
                 estimated: false,
             }),
-        })],
+            }));
+            events
+        }
         _ => Vec::new(),
     }
 }

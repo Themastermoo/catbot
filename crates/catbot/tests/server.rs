@@ -1733,6 +1733,71 @@ async fn a_chat_api_answer_cut_short_is_carried_on_as_one_and_pictures_give_way_
     assert!(sent["content"][1]["text"].as_str().unwrap().contains("can only read text"), "{sent}");
 }
 
+/// Waits until a chat's compaction is over, and says how it went.
+async fn compacted(s: &Setup, events: &mut tokio::sync::mpsc::UnboundedReceiver<Value>, starts: &str) -> Value {
+    let note = until(events, "compacted", |f| f["kind"] == "message" && f["message"]["tool"]["name"].as_str().is_some_and(|t| t.starts_with("notice: Co"))).await;
+    let said = note["message"]["tool"]["name"].as_str().unwrap().to_string();
+    assert!(said.starts_with(&format!("notice: {starts}")), "{said}");
+    let _ = s;
+    note
+}
+
+#[tokio::test]
+async fn context_reads_and_compact_uses_claude_s_own_or_catbot_s_summary() {
+    let s = setup().await;
+    let mut events = s.events().await;
+    until(&mut events, "hello", |f| f["kind"] == "hello").await;
+    let (_, made) = s.call("POST", "/api/bots", Some(json!({ "name": "Kiwi" }))).await;
+    let bot = made["bot"]["id"].as_str().unwrap().to_string();
+    let thread = made["bot"]["threadId"].as_str().unwrap().to_string();
+    let context = async || s.call("GET", &format!("/api/threads/{thread}/context"), None).await.1;
+    let compact = async || s.call("POST", &format!("/api/threads/{thread}/compact"), None).await;
+
+    // An empty chat: a guess, and nothing to compact.
+    let first = context().await;
+    assert_eq!((first["estimated"].as_bool(), first["window"].as_u64(), first["how"].as_str()), (Some(true), Some(200_000), Some("catbot")), "{first}");
+    assert_eq!(compact().await.0, 400);
+
+    // After a turn: Claude's own reading (what its last call was given) and window.
+    s.call("POST", &format!("/api/bots/{bot}/messages"), Some(json!({ "text": "hello", "threadId": thread }))).await;
+    until(&mut events, "done", |f| runtime(f, "turn.completed")).await;
+    let read = context().await;
+    assert_eq!((read["estimated"].as_bool(), read["window"].as_u64(), read["how"].as_str(), read["botName"].as_str()), (Some(false), Some(200_000), Some("claude"), Some("Kiwi")), "{read}");
+    assert!(read["tokens"].as_u64().unwrap() > 1_210, "{read}");
+
+    // /compact on Claude: its own, on the chat's session; then nothing new to compact.
+    assert_eq!(compact().await.0, 202);
+    compacted(&s, &mut events, "Compacted: Claude summarized this chat for Kiwi").await;
+    let after = context().await;
+    assert_eq!((after["compacted"]["how"].as_str(), after["compacting"].as_bool(), after["pending"].as_bool(), after["tokens"].as_u64()), (Some("claude"), Some(false), Some(true), None), "no guess at Claude's summary: {after}");
+    let (status, refused) = compact().await;
+    assert_eq!((status, refused["error"].as_str()), (400, Some("nothing new since it was last compacted")));
+
+    // On a chat API: Catbot's own summary, which then stands in for what came before.
+    let plan = std::sync::Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new()));
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let api = listen(scripted_api(plan.clone(), seen.clone())).await;
+    s.call("PUT", "/api/engines/openai/key", Some(json!({ "key": "sk-test", "url": format!("http://{api}/v1") }))).await;
+    s.call("PATCH", &format!("/api/bots/{bot}"), Some(json!({ "modelSelection": { "instanceId": "openai", "model": "gpt-test" } }))).await;
+    plan.lock().unwrap().extend(["stop:The beds are fine.", "stop:Still fine."]);
+    s.call("POST", &format!("/api/bots/{bot}/messages"), Some(json!({ "text": "how are the beds?", "threadId": thread }))).await;
+    until(&mut events, "done", |f| runtime(f, "turn.completed")).await;
+    assert_eq!(context().await["how"], "catbot");
+    assert_eq!(compact().await.0, 202);
+    compacted(&s, &mut events, "Compacted: Kiwi carries on from a summary of this chat so far, written by Catbot.").await;
+    let record = catbot::server::context::compaction(&s.app, &thread).unwrap();
+    assert_eq!(record.how, "catbot");
+    assert_eq!(record.summary.as_deref(), Some("Notes: 4 lines, ending with Kiwi: The beds are fine."), "the whole chat, with who said what");
+    s.call("POST", &format!("/api/bots/{bot}/messages"), Some(json!({ "text": "and now?", "threadId": thread }))).await;
+    until(&mut events, "done", |f| runtime(f, "turn.completed")).await;
+    let asked = std::mem::take(&mut *seen.lock().unwrap());
+    let given = asked.last().unwrap()["messages"].as_array().unwrap().clone();
+    assert_eq!(given.len(), 3, "instructions, the summary, the new message: {given:?}");
+    assert!(given[1]["content"].as_str().unwrap().starts_with("[Summary of this chat up to here"), "{given:?}");
+    assert!(given[1]["content"].as_str().unwrap().ends_with("Notes: 4 lines, ending with Kiwi: The beds are fine."));
+    assert_eq!(given[2]["content"], "and now?");
+}
+
 #[tokio::test]
 async fn reactions_show_on_messages_and_reach_the_bot_once() {
     let s = setup().await;
@@ -4736,6 +4801,15 @@ async fn a_bot_on_codex_signs_in_streams_asks_and_resumes() {
     assert_eq!(reply["message"]["text"], "Echo: again (resumed)");
     until(&mut events, "done", |f| runtime(f, "turn.completed")).await;
     assert!(logged().iter().any(|l| l["method"] == "thread/resume" && l["params"]["threadId"] == "th-1"));
+
+    // 34.5: how full its context is, as Codex says; /compact is Codex's own compaction.
+    let (_, context) = s.call("GET", &format!("/api/threads/{thread}/context"), None).await;
+    assert_eq!((context["tokens"].as_u64(), context["window"].as_u64(), context["estimated"].as_bool(), context["how"].as_str()), (Some(120), Some(272_000), Some(false), Some("codex")), "{context}");
+    assert_eq!(s.call("POST", &format!("/api/threads/{thread}/compact"), None).await.0, 202);
+    until(&mut events, "compacted", |f| f["kind"] == "message" && f["message"]["tool"]["name"].as_str().is_some_and(|t| t.starts_with("notice: Compacted: Codex summarized this chat for Cody"))).await;
+    assert!(logged().iter().any(|l| l["method"] == "thread/compact/start" && l["params"]["threadId"] == "th-1"));
+    let (_, context) = s.call("GET", &format!("/api/threads/{thread}/context"), None).await;
+    assert_eq!((context["compacted"]["how"].as_str(), context["compacting"].as_bool(), context["pending"].as_bool()), (Some("codex"), Some(false), Some(true)), "{context}");
 
     // On "Ask": a command waits for a yes; a no is told to Codex.
     s.call("PATCH", &format!("/api/bots/{bot}"), Some(json!({ "approvalMode": "ask" }))).await;

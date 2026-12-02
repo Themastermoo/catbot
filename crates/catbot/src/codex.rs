@@ -520,9 +520,18 @@ async fn notice(method: &str, params: &Value, tx: &mpsc::Sender<Event>, heard: &
                 cache_write: last["cacheWriteInputTokens"].as_u64().unwrap_or(0),
                 estimated: false,
             };
-            let mut heard = heard.lock().expect("heard lock");
-            heard.tokens.add(used);
-            heard.counted = true;
+            {
+                let mut heard = heard.lock().expect("heard lock");
+                heard.tokens.add(used);
+                heard.counted = true;
+            }
+            // The latest call's input (cached included) is how full the thread's context is;
+            // Codex says how much the model holds (stage 34.5).
+            let window = params["tokenUsage"]["modelContextWindow"].as_u64().filter(|w| *w > 0);
+            let given = last["inputTokens"].as_u64().filter(|t| *t > 0);
+            if given.is_some() || window.is_some() {
+                let _ = tx.send(Event::Context { tokens: given, window }).await;
+            }
         }
         "error" if params["willRetry"] != true => {
             let message = params["error"]["message"].as_str().unwrap_or("Codex hit an error").to_string();
@@ -732,6 +741,29 @@ pub async fn models(program: &Path, catbot_home: &Path) -> Result<Vec<Value>, St
     let models = list_models(&listed);
     *LISTED.lock().expect("models lock") = Some((std::time::Instant::now(), models.clone()));
     Ok(models)
+}
+
+/// Codex's own compaction of a thread (stage 34.5, as OpenMausBot does it): the thread is opened
+/// again on an app-server of its own, asked to compact (`thread/compact/start`), and waited on
+/// until that turn ends. Codex then carries on from its summary.
+pub async fn compact(program: &Path, home: &Path, folder: &Path, thread: &str) -> Result<(), String> {
+    link_sign_in(home).map_err(|e| e.to_string())?;
+    let mut talk = Talk::open(program, home).await?;
+    talk.call("thread/resume", json!({ "threadId": thread, "cwd": folder })).await?;
+    talk.call("thread/compact/start", json!({ "threadId": thread })).await?;
+    let ended = async {
+        while let Some(note) = talk.notes.recv().await {
+            if note["method"] == "turn/completed" {
+                let turn = &note["params"]["turn"];
+                return match turn["status"].as_str() {
+                    Some("completed") | None => Ok(()),
+                    Some(other) => Err(turn["error"]["message"].as_str().map(str::to_string).unwrap_or_else(|| format!("Codex's compaction ended {other}"))),
+                };
+            }
+        }
+        Err("Codex stopped before it finished compacting".to_string())
+    };
+    tokio::time::timeout(Duration::from_secs(300), ended).await.map_err(|_| "Codex took more than five minutes to compact".to_string())?
 }
 
 /// `model/list`'s answer, as Catbot shows it. Its levels come as words or as
