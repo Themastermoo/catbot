@@ -48,12 +48,22 @@ pub struct Live {
     pub steerable: bool,
     /// When it started (ms since the epoch), for how long it has run; 0 when not known.
     pub started: f64,
+    /// The bot is thinking between steps (it has sent its reasoning since its last step
+    /// started): the working line says "Thinking" (stage 33).
+    pub thinking: bool,
+    /// What it sent last is its reply: the working line says "Writing a reply".
+    pub writing: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct LiveStep {
     pub id: String,
+    /// The tool and what it was given, together ("Bash cargo test"): the step's whole words.
     pub name: String,
+    /// The tool ("Bash", "Read") and the gist of what it was given ("cargo test", "notes.md"),
+    /// apart, for the step in plain words (`step_words`).
+    pub title: String,
+    pub summary: String,
     /// None while it runs.
     pub ok: Option<bool>,
 }
@@ -192,13 +202,44 @@ impl LiveTurns {
     }
 
     pub fn apply_runtime(&mut self, thread: &str, event: &Value) {
-        if !runtime_mutates(event) {
+        heard_from(thread);
+        let thinking = event["type"] == "content.delta" && event["streamKind"] == "reasoning_text";
+        if thinking {
+            // Only the first piece of reasoning after a step changes anything: the rest would
+            // redraw the turn for every batch of it.
+            let sig = self.signal_for(thread);
+            if sig.peek().as_ref().is_none_or(|live| live.thinking && !live.writing) {
+                return;
+            }
+        } else if !runtime_mutates(event) {
             return;
         }
         let mut sig = self.signal_for(thread);
         let mut slot = sig.write();
         apply_runtime_event(&mut slot, event);
     }
+}
+
+thread_local! {
+    /// When each chat's running turn last sent anything at all (ms since the epoch), for the
+    /// working line's "nothing new for 5 min". Kept out of the signals: every frame sets it.
+    static HEARD: std::cell::RefCell<HashMap<String, f64>> = std::cell::RefCell::new(HashMap::new());
+}
+
+fn heard_from(thread: &str) {
+    let now = crate::chat::js_now();
+    HEARD.with(|heard| {
+        let mut heard = heard.borrow_mut();
+        if heard.len() > 200 && !heard.contains_key(thread) {
+            heard.clear();
+        }
+        heard.insert(thread.to_string(), now);
+    });
+}
+
+/// When `thread`'s turn last sent anything; now, the first time it's asked.
+pub fn heard_since(thread: &str) -> f64 {
+    HEARD.with(|heard| *heard.borrow_mut().entry(thread.to_string()).or_insert_with(crate::chat::js_now))
 }
 
 fn runtime_mutates(event: &Value) -> bool {
@@ -227,14 +268,26 @@ fn apply_runtime_event(slot: &mut Option<Live>, event: &Value) {
         Some("content.delta") if event["streamKind"] == "assistant_text" => {
             let live = slot.get_or_insert_with(Live::default);
             live.text.push_str(event["delta"].as_str().unwrap_or_default());
+            live.thinking = false;
+            live.writing = true;
+        }
+        Some("content.delta") if event["streamKind"] == "reasoning_text" => {
+            if let Some(live) = slot.as_mut() {
+                live.thinking = true;
+                live.writing = false;
+            }
         }
         Some("item.started") if event["itemType"] == "tool" => {
             let live = slot.get_or_insert_with(Live::default);
             let title = event["title"].as_str().unwrap_or("Tool");
             let summary = event["summary"].as_str().unwrap_or_default();
+            live.thinking = false;
+            live.writing = false;
             live.steps.push(LiveStep {
                 id: event["itemId"].as_str().unwrap_or_default().to_string(),
                 name: format!("{title} {summary}").trim().to_string(),
+                title: title.to_string(),
+                summary: summary.to_string(),
                 ok: None,
             });
         }
@@ -248,11 +301,8 @@ fn apply_runtime_event(slot: &mut Option<Live>, event: &Value) {
         }
         Some("runtime.error") => {
             let live = slot.get_or_insert_with(Live::default);
-            live.steps.push(LiveStep {
-                id: format!("error-{}", live.steps.len()),
-                name: event["message"].as_str().unwrap_or("Something went wrong").to_string(),
-                ok: Some(false),
-            });
+            let message = event["message"].as_str().unwrap_or("Something went wrong").to_string();
+            live.steps.push(LiveStep { id: format!("error-{}", live.steps.len()), name: message, title: String::new(), summary: String::new(), ok: Some(false) });
         }
         _ => {}
     }
@@ -714,7 +764,7 @@ mod tests {
         s.apply(&ev(json!({ "type": "item.completed", "itemId": "tu1", "ok": true })));
         let live = s.threads["t1"].live.clone().unwrap();
         assert_eq!(live.text, "Hello");
-        assert_eq!(live.steps, vec![LiveStep { id: "tu1".into(), name: "Read notes.txt".into(), ok: Some(true) }]);
+        assert_eq!(live.steps, vec![LiveStep { id: "tu1".into(), name: "Read notes.txt".into(), title: "Read".into(), summary: "notes.txt".into(), ok: Some(true) }]);
         s.apply(&ev(json!({ "type": "turn.completed", "ok": true })));
         assert!(s.threads["t1"].live.is_none());
     }

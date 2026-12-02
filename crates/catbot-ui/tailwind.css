@@ -2420,9 +2420,11 @@ html[data-cloud-intent-morph] [data-tour="composer"] { view-transition-name: clo
   from { opacity: 0; transform: translateY(-2px); }
 }
 .turn-now-card {
+  /* Catbot's line is a grid: the card sits in the text's column, under it, whatever the cat's width. */
+  display: flex;
+  flex-direction: column;
   margin-top: 8px;
-  margin-inline-start: 44px;
-  width: min(560px, calc(100% - 44px));
+  width: min(560px, 100%);
   border-radius: 14px;
   background: var(--color-composer);
   box-shadow: 0 0 0 0.5px color-mix(in srgb, var(--color-ink) 10%, transparent);

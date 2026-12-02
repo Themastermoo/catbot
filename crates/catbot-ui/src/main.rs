@@ -41,6 +41,7 @@ mod pages;
 mod pair;
 mod events;
 mod live;
+mod step_words;
 mod mascots;
 mod cat_anim;
 mod notify;

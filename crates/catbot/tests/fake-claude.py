@@ -212,6 +212,30 @@ if prompt.startswith("Name the conversation"):
         import time
         time.sleep(2)
     reply = '"Plans for the garden."'
+# "steps: N" works through a few slow steps, as a long turn does (for the working line, stage
+# 33): thinking first, then a command, a file read, a failed loop, a web search, and a last
+# command that runs N seconds before the reply.
+if first_line.startswith("steps: "):
+    import time
+    wait = float(first_line[len("steps: "):].strip() or "5")
+    def think(words):
+        out({"type": "stream_event", "parent_tool_use_id": None,
+             "event": {"type": "content_block_delta", "delta": {"type": "thinking_delta", "thinking": words}}})
+    plan = [("Bash", {"command": "cd /work && python3 scrape.py --pages 40"}, False, 1.5),
+            ("Read", {"file_path": "/work/leads.csv"}, False, 1.0),
+            ("Bash", {"command": "for f in *.png; do od -c $f | head; done"}, True, 1.0),
+            ("WebSearch", {"query": "rust dioxus signals"}, False, 1.5),
+            ("Bash", {"command": "cargo test -q -p catbot"}, False, wait)]
+    think("Let me look.")
+    time.sleep(1.0)
+    for n, (name, tool_input, failed, takes) in enumerate(plan):
+        out({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": f"s{n}", "name": name, "input": tool_input}]}})
+        time.sleep(takes)
+        out({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": f"s{n}", "is_error": failed,
+             "content": "no such file" if failed else "ok"}]}})
+        think("Hmm.")
+        time.sleep(0.8)
+    reply = "All done."
 # "stream: words" streams them a character at a time, a few milliseconds apart, as a real
 # reply comes (for Catbot's batching of streamed text).
 pieces, pause = (reply[:3], reply[3:]), 0

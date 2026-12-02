@@ -509,9 +509,9 @@ pub fn Chat(bot: Bot) -> Element {
                         }
                     }
                     if is_live {
-                        LiveTurn { live_signal: thread_live, following, room, bot_id: bot.id.clone(), bot_color: Some(bot.color.clone()), speakers: bot.channel.clone() }
+                        LiveTurn { live_signal: thread_live, following, room, bot_id: bot.id.clone(), bot_color: Some(bot.color.clone()), speakers: bot.channel.clone(), thread: bot.thread_id.clone() }
                     } else if working {
-                        Working { color: bot.color.clone(), mark: bot.mark.clone() }
+                        TurnLine { thread: bot.thread_id.clone(), color: bot.color.clone(), mark: bot.mark.clone() }
                     }
                 }
             }
@@ -551,6 +551,9 @@ fn LiveTurn(
     #[props(default)] bot_id: String,
     #[props(default)] bot_color: Option<String>,
     #[props(default)] speakers: Option<crate::bots::ChannelInfo>,
+    /// The chat, for when its turn last sent anything.
+    #[props(default)]
+    thread: String,
 ) -> Element {
     // The hook comes before the early return, so every render calls the same hooks.
     let size = live_signal.read().as_ref().map_or(0, |live| live.text.len() + live.steps.len() * 1000);
@@ -562,7 +565,7 @@ fn LiveTurn(
     }));
     let Some(live) = live_signal() else { return rsx! {} };
     let who = live.bot_id.clone().filter(|_| room);
-    // The working pill's cat wears the colour of the bot at work (or of the chat's own bot).
+    // The working line's cat wears the colour of the bot at work (or of the chat's own bot).
     let tint = {
         let state = consume_context::<Signal<State>>();
         let state = state.peek();
@@ -572,49 +575,212 @@ fn LiveTurn(
     let (tint, mark) = tint.unzip();
     rsx! {
         div { class: "contents", "data-live-turn": true,
-            if !live.steps.is_empty() {
-                LiveRun { steps: live.steps.clone(), started: live.started }
-            }
-            if live.text.is_empty() {
-                Working { who, color: tint, mark: mark.unwrap_or_default() }
-            } else {
+            if !live.text.is_empty() {
                 Row { message: Msg { id: "live".into(), at: js_now(), send_id: None, body: Body::Reply(live.text), attachments: Vec::new(), reactions: Vec::new(), bot_id: live.bot_id, scheduled: None, held: Held::No }, bot_id, bot_color, speakers, room, live: true }
+            }
+            TurnLine { steps: live.steps, started: live.started, thinking: live.thinking, writing: live.writing, thread, who, color: tint, mark: mark.unwrap_or_default() }
+        }
+    }
+}
+
+/// The working line (stage 33, MausBot's `TurnPresence`; Moo, 2026-12-02: "it brings me comfort
+/// that the bot is currently working"). One line for the whole turn: the robot cat at its laptop
+/// in the bot's colour, "Working", how long the turn has run, and what it's doing now in plain
+/// words ("Running scrape.py"), rotating through a few others ("Checking the output") while a
+/// step runs long; "nothing new for 3 min" when the turn has gone quiet. With steps, the line
+/// opens a card of the latest ones: ✓ done, ✕ failed, ● running. In a chat with several bots,
+/// `who` (a bot's id) names the one at work: "Kiwi is working".
+#[component]
+fn TurnLine(
+    #[props(default)] steps: Vec<crate::live::LiveStep>,
+    /// When the turn started (ms since the epoch); 0 when this window didn't see it start.
+    #[props(default)]
+    started: f64,
+    #[props(default)] thinking: bool,
+    #[props(default)] writing: bool,
+    #[props(default)] thread: String,
+    #[props(default)] who: Option<String>,
+    #[props(default)] color: Option<String>,
+    #[props(default)] mark: String,
+) -> Element {
+    use crate::step_words::{phrase_at, phrase_step, step_words, THINKING, THINKING_ALTERNATES};
+    let mut open = use_signal(|| false);
+    let mut all = use_signal(|| false);
+    let mounted = use_hook(js_now);
+    let mut tick = use_signal(js_now);
+    use_future(move || async move {
+        loop {
+            crate::events::pause(1000).await;
+            tick.set(js_now());
+        }
+    });
+    // When the phrase now showing began, for when to turn to the next one.
+    let phase_began = use_hook(|| std::rc::Rc::new(std::cell::RefCell::new((String::new(), 0.0))));
+    let now = tick().max(mounted);
+    let who = who.and_then(|id| speaker(&consume_context::<Signal<State>>().peek(), &id));
+    let color = who.as_ref().map(|w| w.color.clone()).or(color);
+    let lead = who.as_ref().map_or("Working".to_string(), |w| format!("{} is working", w.name));
+    let since = if started > 0.0 { started } else { mounted };
+    let elapsed = elapsed_label(now - since);
+
+    // What it's doing now: the step running, else writing its reply, else thinking.
+    let running = steps.iter().rev().find(|s| s.ok.is_none() && !s.title.is_empty());
+    let (phase, phrases, hover) = if let Some(step) = running {
+        let words = step_words(&step.title, &step.summary);
+        let phrases: Vec<String> = std::iter::once(words.now).chain(words.alternates.iter().map(|a| a.to_string())).collect();
+        (format!("step:{}", step.id), phrases, Some(step.name.clone()))
+    } else if writing {
+        ("reply".to_string(), vec!["Writing a reply".to_string()], None)
+    } else if thinking {
+        ("thinking".to_string(), std::iter::once(THINKING).chain(THINKING_ALTERNATES.iter().copied()).map(str::to_string).collect(), None)
+    } else {
+        (String::new(), Vec::new(), None)
+    };
+    let held = {
+        let mut began = phase_began.borrow_mut();
+        if began.0 != phase {
+            *began = (phase.clone(), now);
+        }
+        now - began.1
+    };
+    let seed = format!("{thread}|{phase}");
+    let choices: Vec<&str> = phrases.iter().map(String::as_str).collect();
+    let current = phrase_at(&choices, &seed, phrase_step(&seed, held)).to_string();
+    // A turn that has sent nothing for two minutes says so.
+    let silence = (!thread.is_empty()).then(|| now - crate::live::heard_since(&thread)).filter(|quiet| *quiet >= 120_000.0).map(|quiet| {
+        let minutes = (quiet / 60_000.0) as u64;
+        if minutes < 60 { format!("nothing new for {minutes} min") } else { format!("nothing new for {} h", minutes / 60) }
+    });
+
+    let expandable = !steps.is_empty();
+    let shown_from = if all() { 0 } else { steps.len().saturating_sub(4) };
+    let more = steps.len() > 4;
+    let total = steps.len();
+    let status = rsx! {
+        span { class: "flex min-w-0 flex-wrap items-baseline gap-x-1.5 gap-y-1 leading-none", "data-turn-status": true,
+            if current.is_empty() {
+                Shimmer { text: lead.clone(), class: "text-[13px]" }
+            } else {
+                span { class: "text-[13px] text-ink-secondary",
+                    if let Some(w) = &who {
+                        span { class: "bot-identity font-semibold", "data-bot-color": "{w.color}", "{w.name}" }
+                        " is working"
+                    } else {
+                        "Working"
+                    }
+                }
+            }
+            Dot {}
+            span { class: "text-[12px] tabular-nums text-ink-tertiary", "data-turn-timer": true, "{elapsed}" }
+            if !current.is_empty() {
+                Dot {}
+                // One phrase at a time; a new one fades in where the last one was.
+                span { class: "relative grid min-w-0 max-w-full text-[13px]", title: hover.clone(), "data-turn-now": "{current}",
+                    Shimmer { key: "{current}", text: current.clone(), class: "truncate turn-phrase-in" }
+                }
+            }
+            if let Some(silence) = silence {
+                Dot {}
+                span { class: "text-[12px] text-ink-tertiary", "data-turn-silent": true, "{silence}" }
+            }
+        }
+    };
+    rsx! {
+        div { class: "flex justify-start", role: "status", "aria-label": "{lead}", "data-turn-line": "{total}",
+            "data-working-bot": who.as_ref().map(|w| w.name.clone()),
+            onkeydown: move |e: KeyboardEvent| {
+                if e.key() == Key::Escape && open() {
+                    open.set(false);
+                }
+            },
+            div { class: "grid min-w-0 max-w-full grid-cols-[auto_minmax(0,1fr)] items-center gap-x-2",
+                span { class: "flex shrink-0 items-center", "aria-hidden": "true",
+                    if let Some(color) = color {
+                        // A dog bot's is the robot dog (Dogbot).
+                        crate::cat_anim::TypingCat { color, mark: who.as_ref().map(|w| w.mark.clone()).unwrap_or(mark) }
+                    } else {
+                        span { class: "flex items-center gap-1",
+                            for i in 0..3 {
+                                span { key: "{i}", class: "size-1.5 animate-pulse rounded-full bg-ink-secondary", style: "animation-delay: {i * 200}ms" }
+                            }
+                        }
+                    }
+                }
+                if expandable {
+                    div { class: "flex min-w-0 justify-start",
+                        button { r#type: "button", class: "turn-now-toggle", "aria-expanded": "{open()}", "aria-label": "What it's doing",
+                            onclick: move |_| open.toggle(),
+                            {status}
+                            if open() {
+                                Icon { path: CHEVRON_DOWN, class: "turn-now-chevron rotate-180", size: 12 }
+                            } else {
+                                Icon { path: CHEVRON_DOWN, class: "turn-now-chevron", size: 12 }
+                            }
+                        }
+                    }
+                } else {
+                    {status}
+                }
+                if expandable && open() {
+                    div { class: "turn-now-card col-start-2", role: "region", "aria-label": "What it's doing", "data-now-card": true,
+                        ol { class: "flex flex-col gap-1",
+                            for step in steps.into_iter().skip(shown_from) {
+                                NowStep { key: "{step.id}", step }
+                            }
+                        }
+                        if more {
+                            button { r#type: "button", class: "mt-2 self-start rounded text-[13px] text-ink-secondary underline-offset-2 hover:text-ink hover:underline",
+                                onclick: move |_| all.toggle(),
+                                if all() { "Show the latest" } else { "Show all {total} steps" }
+                            }
+                        }
+                    }
+                }
             }
         }
     }
 }
 
-/// Their working pill, while the bot thinks: the robot cat typing at its laptop, in the bot's
-/// colour (`color`, or the named bot's), where their three dots were (stage 31). In a chat with
-/// `mark` is that bot's picture: a dog's makes it the robot dog. In a chat with
-/// several bots, `who` (a bot's id) puts that bot's face and name on it: "Kiwi is working…"
-/// (stage 29.12). With no colour known it falls back to the three dots.
+/// One step in the working line's card: "✓ Ran scrape.py", "✕ Ran for f", "● Running a command".
 #[component]
-fn Working(#[props(default)] who: Option<String>, #[props(default)] color: Option<String>, #[props(default)] mark: String) -> Element {
-    let who = who.and_then(|id| speaker(&consume_context::<Signal<State>>().read(), &id));
-    let color = who.as_ref().map(|w| w.color.clone()).or(color);
-    let label = who.as_ref().map_or("Working…".to_string(), |w| format!("{} is working…", w.name));
+fn NowStep(step: crate::live::LiveStep) -> Element {
+    let (mark, state) = match step.ok {
+        Some(true) => ("✓", "done"),
+        Some(false) => ("✕", "failed"),
+        None => ("●", "now"),
+    };
+    // An error the engine reported has no tool: its message is its words.
+    let label = if step.title.is_empty() {
+        step.name.clone()
+    } else {
+        let words = crate::step_words::step_words(&step.title, &step.summary);
+        if step.ok.is_none() { words.now } else { words.done }
+    };
+    let tone = if step.ok.is_none() { "text-ink" } else { "text-ink-secondary" };
     rsx! {
-        div { class: "flex justify-start",
-            div { class: "ui-pill", role: "status", "aria-label": "{label}", "data-working-bot": who.as_ref().map(|w| w.name.clone()),
-                if let Some(w) = &who {
-                    BotMark { picture: w.picture.clone(), color: w.color.clone(), initial: w.initial(), size: 18, mark: w.mark.clone(), state: "working" }
-                    span { class: "text-[13px] text-ink-secondary",
-                        span { class: "bot-identity font-semibold", "data-bot-color": "{w.color}", "{w.name}" }
-                        " is working"
-                    }
-                }
-                if let Some(color) = color {
-                    // A dog bot's is the robot dog (Dogbot).
-                    crate::cat_anim::TypingCat { color, mark: who.as_ref().map(|w| w.mark.clone()).unwrap_or(mark) }
-                } else {
-                    span { class: "flex items-center gap-1", "aria-hidden": "true",
-                        for i in 0..3 {
-                            span { key: "{i}", class: "size-1.5 animate-pulse rounded-full bg-ink-secondary", style: "animation-delay: {i * 200}ms" }
-                        }
-                    }
-                }
-            }
+        li { class: "flex min-w-0 items-baseline gap-2 text-[13px] leading-5", "data-now-step": state,
+            span { "aria-hidden": "true", class: "w-3 shrink-0 text-center text-[11px] text-ink-tertiary", "{mark}" }
+            span { class: "min-w-0 truncate {tone}", title: "{step.name}", "{label}" }
+            span { class: "sr-only", "{state}" }
+        }
+    }
+}
+
+/// The working line's "·".
+#[component]
+fn Dot() -> Element {
+    rsx! { span { "aria-hidden": "true", class: "text-[12px] text-ink-tertiary", " · " } }
+}
+
+/// A phrase with light passing over it, while it's live (`.thinking-shimmer`).
+#[component]
+fn Shimmer(text: String, #[props(default)] class: &'static str) -> Element {
+    // Every phrase's light keeps the same beat, wherever it starts.
+    let delay = use_hook(|| format!("-{}ms", (js_now() as u64) % 2000));
+    rsx! {
+        span { class: "thinking-shimmer {class}", style: "grid-area: 1 / 1; --sheen-period: 2000ms; --sheen-delay: {delay}",
+            "{text}"
+            span { "aria-hidden": "true", class: "thinking-sheen", span { "data-text": "{text}" } }
         }
     }
 }
@@ -1947,55 +2113,6 @@ fn Step(name: String, ok: Option<bool>, #[props(default)] live: bool) -> Element
                         }
                     }
                     span { class: "min-w-0 max-w-[30rem] truncate font-mono leading-5", title: "{name}", "{name}" }
-                }
-            }
-        }
-    }
-}
-
-/// The running turn's steps, folded into one line that says what it's doing now and for how
-/// long, and opens to show them all (like Claude's "Running a command 2m 13s ›"; Moo's ask on
-/// 2026-11-27: a busy bot's steps had filled the chat one chip each).
-#[component]
-fn LiveRun(steps: Vec<crate::live::LiveStep>, started: f64) -> Element {
-    let mut open = use_signal(|| false);
-    let mounted = use_hook(js_now);
-    let mut now = use_signal(js_now);
-    use_future(move || async move {
-        loop {
-            crate::events::pause(1000).await;
-            now.set(js_now());
-        }
-    });
-    let since = if started > 0.0 { started } else { mounted };
-    let elapsed = elapsed_label(now() - since);
-    let doing = steps.iter().rev().find(|s| s.ok.is_none()).or(steps.last()).map(|s| s.name.clone()).unwrap_or_default();
-    let count = steps.len();
-    let failed = steps.iter().filter(|s| s.ok == Some(false)).count();
-    let pill = "flex min-w-0 max-w-full items-center gap-2 rounded-full border border-hairline/40 bg-panel px-3 py-1.5 text-[13px] text-ink-secondary hover:bg-control";
-    let turned = if open() { "rotate-90" } else { "" };
-    rsx! {
-        div { class: "flex flex-col gap-1", "data-live-run": "{count}",
-            div { class: "flex min-w-0 justify-start",
-                button { r#type: "button", "aria-expanded": "{open()}", class: "{pill}", title: "{doing}",
-                    onclick: move |_| open.toggle(),
-                    span { "aria-hidden": "true", class: "inline-block size-3 shrink-0 animate-spin rounded-full border-[1.5px] border-accent border-t-transparent" }
-                    span { class: "min-w-0 max-w-[420px] truncate font-mono leading-5", "{doing}" }
-                    span { class: "shrink-0 tabular-nums text-ink-tertiary", "{elapsed}" }
-                    if count > 1 {
-                        span { class: "shrink-0 text-ink-tertiary", "· {count} steps" }
-                    }
-                    if failed > 0 {
-                        span { class: "shrink-0 text-danger", "· {failed} failed" }
-                    }
-                    Icon { path: CHEVRON, class: turned }
-                }
-            }
-            if open() {
-                div { class: "ml-3 flex flex-col gap-1 border-l border-hairline/40 pl-3",
-                    for step in steps {
-                        Step { key: "{step.id}", name: step.name, ok: step.ok, live: true }
-                    }
                 }
             }
         }
