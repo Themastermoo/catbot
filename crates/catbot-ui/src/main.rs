@@ -218,6 +218,8 @@ fn App(place: link::Place, on_unpaired: EventHandler<()>) -> Element {
     let board = use_signal(|| false);
     let ui = use_context_provider(|| settings::Ui { selected, settings_open, showing_chat, prefs, find, map, board });
     use_context_provider(|| attach::Viewing(Signal::new(None)));
+    // The file open beside each chat (stage 34.6).
+    use_context_provider(|| attach::Previews(Signal::new(std::collections::HashMap::new())));
     let notify_prefs = use_context_provider(|| Signal::new(notify::load()));
     let inbox = use_context_provider(inbox::Inbox::new);
     let depts = use_context_provider(|| Signal::new(departments::Depts::default()));
@@ -446,10 +448,13 @@ fn MainView(open: Option<Bot>, no_bots: bool, problem: Option<String>) -> Elemen
         // mounted across chats of the same bot.
         (None, Some(bot)) => {
             let panel_bot = bot.clone();
+            let open_chat = bot.thread_id.clone();
             rsx! {
                 for chat_bot in std::iter::once(bot) {
                     chat::Chat { key: "{chat_bot.id}-{chat_bot.thread_id}", bot: chat_bot.in_open_chat() }
                 }
+                // A file opened beside the chat (stage 34.6).
+                attach::FilePreview { thread: open_chat }
                 if (ui.settings_open)() && !(inbox.open)() {
                     for bot in std::iter::once(panel_bot) {
                         if bot.channel.is_some() {

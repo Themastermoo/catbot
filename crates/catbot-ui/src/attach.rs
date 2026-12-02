@@ -38,7 +38,41 @@ impl Attached {
     pub fn is_picture(&self) -> bool {
         ["image/png", "image/jpeg", "image/gif", "image/webp"].contains(&self.mime.as_str())
     }
+
+    /// Whether it opens beside the chat (stage 34.6), and how.
+    pub fn preview(&self) -> Option<Preview> {
+        let ext = self.name.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase()).unwrap_or_default();
+        if self.mime == "application/pdf" || ext == "pdf" {
+            return (self.size <= PREVIEW_PDF_MOST).then_some(Preview::Pdf);
+        }
+        const TEXT: &[&str] = &[
+            "txt", "md", "markdown", "log", "csv", "tsv", "json", "jsonl", "yaml", "yml", "toml", "ini", "cfg", "conf", "xml", "html", "htm", "css", "js", "ts",
+            "tsx", "jsx", "rs", "py", "sh", "bash", "rb", "go", "java", "kt", "c", "h", "cpp", "hpp", "cs", "sql", "lua", "php", "swift", "r", "tex", "srt", "vtt",
+        ];
+        let text = self.mime.starts_with("text/") || matches!(self.mime.as_str(), "application/json" | "application/xml" | "application/x-yaml") || TEXT.contains(&ext.as_str());
+        (text && self.size <= PREVIEW_TEXT_MOST).then_some(Preview::Text)
+    }
 }
+
+/// How a file shows beside the chat.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Preview {
+    Pdf,
+    Text,
+}
+
+/// The biggest files shown beside the chat; bigger ones open as before.
+const PREVIEW_PDF_MOST: u64 = 25 * 1024 * 1024;
+const PREVIEW_TEXT_MOST: u64 = 2 * 1024 * 1024;
+
+/// The file open beside each chat (stage 34.6, after MausBot 0.1.187), so it's there again on
+/// coming back to that chat (0.1.186): chat → file.
+#[derive(Clone, Copy)]
+pub struct Previews(pub Signal<std::collections::HashMap<String, Attached>>);
+
+/// The chat a message's files are in, for opening one beside it.
+#[derive(Clone, PartialEq)]
+pub struct InChat(pub String);
 
 /// "1.2 MB", "340 KB", "12 bytes".
 pub fn size_words(size: u64) -> String {
@@ -248,6 +282,9 @@ const ZOOM_SCRIPT: &str = r#"(() => {
 fn FileChip(file: Attached) -> Element {
     let size = size_words(file.size);
     let open = file.clone();
+    // A PDF or a text file opens beside the chat (stage 34.6); anything else as before.
+    let previews = try_use_context::<Previews>();
+    let chat = try_use_context::<InChat>();
     rsx! {
         button {
             r#type: "button",
@@ -256,6 +293,10 @@ fn FileChip(file: Attached) -> Element {
             class: "flex max-w-[280px] items-center gap-2 rounded-xl border border-hairline/40 bg-card px-3 py-2 text-start hover:bg-raised",
             onclick: move |_| {
                 let file = open.clone();
+                if let (Some(_), Some(Previews(mut previews)), Some(InChat(chat))) = (file.preview(), previews, chat.clone()) {
+                    previews.write().insert(chat, file);
+                    return;
+                }
                 spawn(async move { open_file(&file).await });
             },
             // Lucide `File` (ISC).
@@ -270,6 +311,192 @@ fn FileChip(file: Attached) -> Element {
         }
     }
 }
+
+/// The file open beside a chat (stage 34.6, after MausBot 0.1.187): a PDF in the app's own PDF
+/// viewer, a text file as text; Download and ✕ at the top. Its left edge drags it wider; the
+/// width is kept for next time.
+#[component]
+pub fn FilePreview(thread: String) -> Element {
+    let Some(Previews(previews)) = try_use_context::<Previews>() else { return rsx! {} };
+    let Some(file) = previews.read().get(&thread).cloned() else { return rsx! {} };
+    // A one-item list, so another file starts a fresh pane (a key alone doesn't outside a list).
+    rsx! {
+        for file in std::iter::once(file) {
+            PreviewPane { key: "{file.id}", thread: thread.clone(), file }
+        }
+    }
+}
+
+#[component]
+fn PreviewPane(thread: String, file: Attached) -> Element {
+    let Previews(mut previews) = use_context::<Previews>();
+    let kind = file.preview();
+    let loaded = use_resource({
+        let file = file.clone();
+        move || {
+            let file = file.clone();
+            async move { load_preview(&file).await }
+        }
+    });
+    // The width the person dragged it to, kept in this device's storage.
+    use_effect(|| {
+        document::eval(PREVIEW_WIDTH_SCRIPT);
+    });
+    let name = file.name.clone();
+    let close_thread = thread.clone();
+    let download = file.clone();
+    rsx! {
+        aside {
+            "aria-label": "{name}",
+            "data-file-preview": "{name}",
+            id: "file-preview",
+            class: "animate-panel-in absolute inset-0 z-40 flex h-full min-w-0 flex-col border-l border-hairline/40 bg-app md:relative md:z-20 md:w-[var(--preview-width,480px)] md:shrink-0",
+            onkeydown: move |e| if e.key() == Key::Escape { previews.write().remove(&close_thread); },
+            // The edge to drag.
+            div {
+                "aria-hidden": "true",
+                "data-preview-edge": true,
+                title: "Drag to widen",
+                class: "absolute inset-y-0 -start-1 z-10 hidden w-2 cursor-col-resize hover:bg-accent/30 md:block",
+            }
+            div { class: "flex items-center gap-2 border-b border-hairline/40 px-3 py-2",
+                span { class: "min-w-0 flex-1 truncate text-[13px] font-medium text-ink", title: "{name}", "{name}" }
+                button {
+                    r#type: "button",
+                    "data-preview-download": true,
+                    class: "rounded-md px-2 py-1 text-[12px] text-ink-secondary hover:bg-control hover:text-ink",
+                    onclick: move |_| {
+                        let file = download.clone();
+                        spawn(async move { open_file(&file).await });
+                    },
+                    "Download"
+                }
+                button {
+                    r#type: "button",
+                    "aria-label": "Close",
+                    title: "Close (Esc)",
+                    "data-preview-close": true,
+                    class: "flex size-7 items-center justify-center rounded-md text-ink-secondary hover:bg-control",
+                    onclick: move |_| { previews.write().remove(&thread); },
+                    crate::sidebar::Icon { name: "x", size: 15 }
+                }
+            }
+            div { class: "relative min-h-0 flex-1 overflow-auto",
+                match (kind, loaded()) {
+                    (_, None) => rsx! { p { class: "p-4 text-[13px] text-ink-tertiary", "Opening…" } },
+                    (_, Some(Err(err))) => rsx! { p { role: "alert", class: "p-4 text-[13px] text-danger", "Couldn't open it: {err}" } },
+                    (Some(Preview::Pdf), Some(Ok(Loaded::Pdf(source)))) => rsx! {
+                        iframe {
+                            id: "file-preview-pdf",
+                            title: "{name}",
+                            "data-preview-pdf": true,
+                            class: "h-full w-full border-0 bg-white",
+                            src: source.clone().unwrap_or_default(),
+                            onmounted: move |_| {
+                                if let Some(data) = PDF_BYTES.with(|b| b.borrow_mut().take()) {
+                                    document::eval(&format!("{SHOW_PDF}({});", serde_json::json!(data)));
+                                }
+                            },
+                        }
+                        p { class: "absolute bottom-2 start-1/2 -translate-x-1/2 rounded bg-app/90 px-2 py-0.5 text-[11px] text-ink-tertiary", "Doesn't show? Download opens it." }
+                    },
+                    (_, Some(Ok(Loaded::Text(text)))) => rsx! {
+                        pre { "data-preview-text": true, class: "whitespace-pre-wrap break-words p-4 font-mono text-[12.5px] leading-[1.55] text-ink [overflow-wrap:anywhere]", "{text}" }
+                    },
+                    _ => rsx! {},
+                }
+            }
+        }
+    }
+}
+
+/// What the preview shows: a PDF (its address, or none when its bytes go in from here), or text.
+#[derive(Clone, PartialEq)]
+enum Loaded {
+    Pdf(Option<String>),
+    Text(String),
+}
+
+thread_local! {
+    /// A PDF's bytes (base64) on their way into the preview's frame.
+    static PDF_BYTES: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+async fn load_preview(file: &Attached) -> Result<Loaded, String> {
+    match file.preview() {
+        // The browser reaches the file at its own address.
+        #[cfg(target_arch = "wasm32")]
+        Some(Preview::Pdf) => Ok(Loaded::Pdf(Some(file.url.clone()))),
+        #[cfg(not(target_arch = "wasm32"))]
+        Some(Preview::Pdf) => {
+            use base64::Engine as _;
+            let bytes = crate::api::bytes(&file.url).await?;
+            PDF_BYTES.with(|b| *b.borrow_mut() = Some(base64::engine::general_purpose::STANDARD.encode(bytes)));
+            Ok(Loaded::Pdf(None))
+        }
+        #[cfg(target_arch = "wasm32")]
+        Some(Preview::Text) => {
+            let url = serde_json::to_string(&file.url).unwrap_or_default();
+            let fetched = document::eval(&format!("const r = await fetch({url}); if (!r.ok) throw new Error('it answered ' + r.status); return await r.text();"));
+            fetched.join::<String>().await.map(|t| Loaded::Text(text_shown(t))).map_err(|e| e.to_string())
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        Some(Preview::Text) => {
+            let bytes = crate::api::bytes(&file.url).await?;
+            Ok(Loaded::Text(text_shown(String::from_utf8_lossy(&bytes).into_owned())))
+        }
+        None => Err("it can't be shown here".into()),
+    }
+}
+
+/// At most 400,000 characters of a text file, saying so when there's more.
+fn text_shown(text: String) -> String {
+    const MOST: usize = 400_000;
+    if text.chars().count() > MOST {
+        format!("{}\n\n… (the rest is in the file: Download)", text.chars().take(MOST).collect::<String>())
+    } else {
+        text
+    }
+}
+
+/// Puts a PDF's bytes into the preview's frame as a file of its own (`blob:`), for the app's PDF
+/// viewer.
+const SHOW_PDF: &str = r#"((data) => {
+  const frame = document.getElementById("file-preview-pdf");
+  if (!frame) return;
+  const raw = atob(data), bytes = new Uint8Array(raw.length);
+  for (let i = 0; i < raw.length; i++) bytes[i] = raw.charCodeAt(i);
+  if (frame.dataset.blob) URL.revokeObjectURL(frame.dataset.blob);
+  const url = URL.createObjectURL(new Blob([bytes], { type: "application/pdf" }));
+  frame.dataset.blob = url;
+  frame.src = url;
+})"#;
+
+/// The preview's width: what was kept, and dragging its left edge (320px to 80% of the window),
+/// kept again when let go.
+const PREVIEW_WIDTH_SCRIPT: &str = r#"(() => {
+  const pane = document.getElementById("file-preview");
+  const edge = pane && pane.querySelector("[data-preview-edge]");
+  if (!pane || !edge || edge.dataset.ready) return;
+  edge.dataset.ready = "1";
+  const fit = (w) => Math.round(Math.min(window.innerWidth * 0.8, Math.max(320, w)));
+  try { const kept = parseInt(localStorage.getItem("catbot.previewWidth") || "", 10); if (kept) pane.style.setProperty("--preview-width", fit(kept) + "px"); } catch (_) {}
+  edge.addEventListener("pointerdown", (e) => {
+    e.preventDefault();
+    const start = e.clientX, from = pane.getBoundingClientRect().width;
+    edge.setPointerCapture(e.pointerId);
+    document.body.style.userSelect = "none";
+    const move = (m) => pane.style.setProperty("--preview-width", fit(from + (start - m.clientX)) + "px");
+    const up = () => {
+      edge.removeEventListener("pointermove", move);
+      edge.removeEventListener("pointerup", up);
+      document.body.style.userSelect = "";
+      try { localStorage.setItem("catbot.previewWidth", String(Math.round(pane.getBoundingClientRect().width))); } catch (_) {}
+    };
+    edge.addEventListener("pointermove", move);
+    edge.addEventListener("pointerup", up);
+  });
+})();"#;
 
 /// Where a picture can be drawn from.
 async fn picture_source(file: &Attached) -> Option<String> {

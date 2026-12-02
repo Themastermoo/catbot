@@ -321,6 +321,8 @@ const FOLLOW_WITHIN: f64 = 120.0;
 #[component]
 pub fn Chat(bot: Bot) -> Element {
     let thread = bot.thread_id.clone();
+    // Which chat a file opened from it goes beside (stage 34.6).
+    use_context_provider(|| crate::attach::InChat(thread.clone()));
     let mut state = use_context::<Signal<State>>();
     let mut live_turns = use_context::<crate::live::LiveTurns>();
     let thread_live = use_hook({
