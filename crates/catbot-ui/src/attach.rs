@@ -39,8 +39,16 @@ impl Attached {
         ["image/png", "image/jpeg", "image/gif", "image/webp"].contains(&self.mime.as_str())
     }
 
+    /// A bot's published page, to open beside the chat as a file is (stage 34.8).
+    pub fn page(url: &str, title: &str) -> Attached {
+        Attached { id: format!("page:{url}"), name: title.to_string(), mime: PAGE.into(), size: 0, url: url.to_string() }
+    }
+
     /// Whether it opens beside the chat (stage 34.6), and how.
     pub fn preview(&self) -> Option<Preview> {
+        if self.mime == PAGE {
+            return Some(Preview::Page);
+        }
         let ext = self.name.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase()).unwrap_or_default();
         if self.mime == "application/pdf" || ext == "pdf" {
             return (self.size <= PREVIEW_PDF_MOST).then_some(Preview::Pdf);
@@ -59,7 +67,12 @@ impl Attached {
 pub enum Preview {
     Pdf,
     Text,
+    /// A page a bot published (stage 34.8), at its address.
+    Page,
 }
+
+/// What a published page is marked as, beside the chat.
+const PAGE: &str = "text/html; catbot-page";
 
 /// The biggest files shown beside the chat; bigger ones open as before.
 const PREVIEW_PDF_MOST: u64 = 25 * 1024 * 1024;
@@ -361,15 +374,20 @@ fn PreviewPane(thread: String, file: Attached) -> Element {
             }
             div { class: "flex items-center gap-2 border-b border-hairline/40 px-3 py-2",
                 span { class: "min-w-0 flex-1 truncate text-[13px] font-medium text-ink", title: "{name}", "{name}" }
-                button {
-                    r#type: "button",
-                    "data-preview-download": true,
-                    class: "rounded-md px-2 py-1 text-[12px] text-ink-secondary hover:bg-control hover:text-ink",
-                    onclick: move |_| {
-                        let file = download.clone();
-                        spawn(async move { open_file(&file).await });
-                    },
-                    "Download"
+                if kind == Some(Preview::Page) {
+                    a { href: "{download.url}", target: "_blank", rel: "noopener", "data-preview-browser": true,
+                        class: "rounded-md px-2 py-1 text-[12px] text-ink-secondary hover:bg-control hover:text-ink", "Open in browser" }
+                } else {
+                    button {
+                        r#type: "button",
+                        "data-preview-download": true,
+                        class: "rounded-md px-2 py-1 text-[12px] text-ink-secondary hover:bg-control hover:text-ink",
+                        onclick: move |_| {
+                            let file = download.clone();
+                            spawn(async move { open_file(&file).await });
+                        },
+                        "Download"
+                    }
                 }
                 button {
                     r#type: "button",
@@ -400,6 +418,9 @@ fn PreviewPane(thread: String, file: Attached) -> Element {
                         }
                         p { class: "absolute bottom-2 start-1/2 -translate-x-1/2 rounded bg-app/90 px-2 py-0.5 text-[11px] text-ink-tertiary", "Doesn't show? Download opens it." }
                     },
+                    (_, Some(Ok(Loaded::Page(url)))) => rsx! {
+                        PageFrame { url, title: name.clone(), class: "h-full w-full border-0 bg-white" }
+                    },
                     (_, Some(Ok(Loaded::Text(text)))) => rsx! {
                         pre { "data-preview-text": true, class: "whitespace-pre-wrap break-words p-4 font-mono text-[12.5px] leading-[1.55] text-ink [overflow-wrap:anywhere]", "{text}" }
                     },
@@ -410,11 +431,93 @@ fn PreviewPane(thread: String, file: Attached) -> Element {
     }
 }
 
+/// A page a bot published, live in the chat (stage 34.8, after MausBot 0.1.187): it takes clicks
+/// and typing where it is (sandboxed: it can't reach Catbot), and its footer opens it beside the
+/// chat (or closes it there) or in the browser.
+#[component]
+pub fn PageCard(url: String, title: String) -> Element {
+    let previews = try_use_context::<Previews>();
+    let chat = try_use_context::<InChat>();
+    let page = Attached::page(&url, &title);
+    let beside = match (previews, chat.clone()) {
+        (Some(Previews(p)), Some(InChat(chat))) => Some(p.read().get(&chat).is_some_and(|f| f.id == page.id)),
+        _ => None,
+    };
+    rsx! {
+        div { class: "mt-1 w-full overflow-hidden rounded-lg border border-hairline/50", "data-page-card": "{url}",
+            PageFrame { url: url.clone(), title: title.clone(), class: "block h-[360px] w-full border-0 bg-white" }
+            div { class: "flex items-center gap-1 border-t border-hairline/40 bg-card px-2 py-1.5",
+                span { class: "min-w-0 flex-1 truncate text-[12px] text-ink-tertiary", title: "{url}", "{url}" }
+                if let Some(open) = beside {
+                    button {
+                        r#type: "button",
+                        "data-page-beside": true,
+                        class: "shrink-0 rounded-md px-2 py-1 text-[12px] text-ink-secondary hover:bg-control hover:text-ink",
+                        onclick: move |_| {
+                            if let (Some(Previews(mut previews)), Some(InChat(chat))) = (previews, chat.clone()) {
+                                if open { previews.write().remove(&chat); } else { previews.write().insert(chat, page.clone()); }
+                            }
+                        },
+                        if open { "Close beside the chat" } else { "Open beside the chat" }
+                    }
+                }
+                a { href: "{url}", target: "_blank", rel: "noopener", "data-page-browser": true,
+                    class: "shrink-0 rounded-md px-2 py-1 text-[12px] text-ink-secondary hover:bg-control hover:text-ink", "Open in browser" }
+            }
+        }
+    }
+}
+
+/// A published page in a sandboxed frame: nothing on it can reach Catbot. In a browser, at its
+/// address; in the apps, whose web view won't frame Catbot's own `http://` address, its HTML is
+/// fetched here and put in the frame (with its address as the base, for its pictures and scripts).
+#[component]
+fn PageFrame(url: String, title: String, class: &'static str) -> Element {
+    const SANDBOX: &str = "allow-scripts allow-forms allow-popups allow-modals allow-downloads";
+    #[cfg(target_arch = "wasm32")]
+    {
+        rsx! { iframe { title: "{title}", "data-page-frame": true, src: "{url}", "sandbox": SANDBOX, class: "{class}" } }
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        // A page Catbot serves (`…/p/<id>/`) is fetched from home; one on Netlify or Cloudflare
+        // is framed at its own address.
+        let Some(at) = url.find("/p/").map(|i| url[i..].to_string()) else {
+            return rsx! { iframe { title: "{title}", "data-page-frame": true, src: "{url}", "sandbox": SANDBOX, class: "{class}" } };
+        };
+        let base = url.clone();
+        let html = use_resource(move || {
+            let (at, base) = (at.clone(), base.clone());
+            async move {
+                let bytes = crate::api::bytes(&at).await?;
+                Ok::<String, String>(with_base(&String::from_utf8_lossy(&bytes), &base))
+            }
+        });
+        match html() {
+            Some(Ok(html)) => rsx! { iframe { title: "{title}", "data-page-frame": true, "srcdoc": "{html}", "sandbox": SANDBOX, class: "{class}" } },
+            Some(Err(err)) => rsx! { p { role: "alert", class: "p-3 text-[12px] text-danger", "Couldn't open the page: {err}" } },
+            None => rsx! { div { class: "{class} animate-pulse bg-raised" } },
+        }
+    }
+}
+
+/// A page's HTML with a `<base>` at its address, so its own files load from there.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+fn with_base(html: &str, base: &str) -> String {
+    let tag = format!("<base href=\"{}\">", base.replace('"', "%22"));
+    let lower = html.to_ascii_lowercase();
+    match lower.find("<head").and_then(|at| lower[at..].find('>').map(|end| at + end + 1)) {
+        Some(after) => format!("{}{tag}{}", &html[..after], &html[after..]),
+        None => format!("{tag}{html}"),
+    }
+}
+
 /// What the preview shows: a PDF (its address, or none when its bytes go in from here), or text.
 #[derive(Clone, PartialEq)]
 enum Loaded {
     Pdf(Option<String>),
     Text(String),
+    Page(String),
 }
 
 thread_local! {
@@ -445,6 +548,7 @@ async fn load_preview(file: &Attached) -> Result<Loaded, String> {
             let bytes = crate::api::bytes(&file.url).await?;
             Ok(Loaded::Text(text_shown(String::from_utf8_lossy(&bytes).into_owned())))
         }
+        Some(Preview::Page) => Ok(Loaded::Page(file.url.clone())),
         None => Err("it can't be shown here".into()),
     }
 }
@@ -572,6 +676,20 @@ fn open_path(path: &std::path::Path) {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn pdfs_text_and_pages_open_beside_the_chat() {
+        let file = |name: &str, mime: &str, size: u64| Attached { id: "a".into(), name: name.into(), mime: mime.into(), size, url: "/api/attachments/a".into() };
+        assert_eq!(file("plan.pdf", "application/pdf", 1000).preview(), Some(Preview::Pdf));
+        assert_eq!(file("notes.md", "application/octet-stream", 1000).preview(), Some(Preview::Text));
+        assert_eq!(file("run.log", "text/plain", 1000).preview(), Some(Preview::Text));
+        assert_eq!(file("huge.log", "text/plain", 50 * 1024 * 1024).preview(), None, "too big: opens as before");
+        assert_eq!(file("song.mp3", "audio/mpeg", 1000).preview(), None);
+        assert_eq!(with_base("<html><head><title>x</title></head></html>", "http://h/p/a/"), "<html><head><base href=\"http://h/p/a/\"><title>x</title></head></html>");
+        assert_eq!(with_base("<h1>Hi</h1>", "http://h/p/a/"), "<base href=\"http://h/p/a/\"><h1>Hi</h1>");
+        let page = Attached::page("http://127.0.0.1:8788/p/abc/", "Garden plan");
+        assert_eq!((page.preview(), page.name.as_str(), page.id.as_str()), (Some(Preview::Page), "Garden plan", "page:http://127.0.0.1:8788/p/abc/"));
+    }
 
     #[test]
     fn attachments_read_from_the_wire() {

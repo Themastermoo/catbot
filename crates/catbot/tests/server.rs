@@ -3139,7 +3139,7 @@ async fn a_bot_publishes_a_page_once_approved_and_it_can_be_taken_down() {
     let thread = bot["bot"]["threadId"].as_str().unwrap().to_string();
     let (_, page) = s.call("GET", &format!("/api/threads/{thread}/messages?limit=50"), None).await;
     let card = page["messages"].as_array().unwrap().iter().rev().find(|m| m["kind"] == "team-change").unwrap().clone();
-    assert_eq!(card["teamChange"]["title"], "Publish “Garden plan”");
+    assert_eq!((card["teamChange"]["title"].as_str(), card["teamChange"]["action"].as_str()), (Some("Publish “Garden plan”"), Some("publish_page")), "the app shows a published page live (34.8)");
     assert!(card["teamChange"]["lines"][0].as_str().unwrap().starts_with("Files: img/bed.svg, index.html (2 in all"), "{card}");
     let (_, listed) = s.call("GET", "/api/pages", None).await;
     assert_eq!(listed["pages"], json!([]), "nothing online before the yes");

@@ -24,6 +24,8 @@ pub struct Change {
     /// The buttons' words, when not Approve and Decline (a review's Looks good, Needs work).
     pub approve_label: Option<String>,
     pub decline_label: Option<String>,
+    /// What it does ("publish_page", "change_bots", …).
+    pub action: String,
 }
 
 /// A choice the person makes as they approve (where a page goes).
@@ -50,6 +52,7 @@ impl Change {
             can_undo: wire["canUndo"] == true,
             approve_label: wire["approveLabel"].as_str().map(str::to_string),
             decline_label: wire["declineLabel"].as_str().map(str::to_string),
+            action: wire["action"].as_str().unwrap_or_default().to_string(),
             choice: wire["choice"]["options"].as_array().map(|options| Choice {
                 label: wire["choice"]["label"].as_str().unwrap_or("Choose").to_string(),
                 options: options.iter().map(|o| (o["id"].as_str().unwrap_or_default().to_string(), o["label"].as_str().unwrap_or_default().to_string())).collect(),
@@ -144,6 +147,9 @@ pub fn TeamChangeCard(thread: String, message: String, change: Change) -> Elemen
                     "done" => {
                         let text = change.done_text.clone().unwrap_or_else(|| "Approved and done.".into());
                         let (before, link, after) = with_link(&text);
+                        // A published page, live in the chat (stage 34.8).
+                        let page_title = change.title.trim_start_matches("Publish ").trim_start_matches("Update ").trim_matches(['“', '”']).to_string();
+                        let page = (change.action == "publish_page" && !link.is_empty()).then(|| link.clone());
                         rsx! {
                             p { class: "text-ink-tertiary",
                                 "{before}"
@@ -151,6 +157,9 @@ pub fn TeamChangeCard(thread: String, message: String, change: Change) -> Elemen
                                     a { class: "text-accent underline", href: "{link}", target: "_blank", rel: "noopener", "data-done-link": true, "{link}" }
                                 }
                                 "{after}"
+                            }
+                            if let Some(url) = page {
+                                crate::attach::PageCard { url, title: page_title }
                             }
                         }
                     }

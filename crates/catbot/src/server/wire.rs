@@ -322,6 +322,8 @@ pub fn message(m: &Message, parent: Option<i64>) -> Value {
                 // A card's own words for its buttons (a review's Looks good and Needs work).
                 "approveLabel": detail["approveLabel"],
                 "declineLabel": detail["declineLabel"],
+                // What it does: a published page shows live in the chat (stage 34.8).
+                "action": detail["action"],
             },
         }),
         Role::Step if detail["kind"] == "trigger" => json!({
