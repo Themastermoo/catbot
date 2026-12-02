@@ -130,7 +130,9 @@ fn Picture(file: Attached) -> Element {
 pub struct Viewing(pub Signal<Option<(String, Attached)>>);
 
 /// A picture clicked in a chat, big over the app as in the Claude app (Moo, 2026-11-27): click
-/// outside it, the X or Escape closes it; Download saves it.
+/// outside it, the X or Escape closes it; Download saves it. It zooms around the pointer (stage
+/// 34.7, after MausBot 0.1.187): the wheel zooms, a zoomed picture drags, a double-click zooms
+/// in or back, and + − 0 do the same from the keys.
 #[component]
 pub fn PictureViewer() -> Element {
     let Viewing(mut viewing) = use_context::<Viewing>();
@@ -145,7 +147,13 @@ pub fn PictureViewer() -> Element {
             "data-picture-viewer": true,
             class: "fixed inset-0 z-[60] flex cursor-zoom-out items-center justify-center bg-black/80 p-6 focus:outline-none",
             onclick: move |_| viewing.set(None),
-            onkeydown: move |e| if e.key() == Key::Escape { viewing.set(None) },
+            onkeydown: move |e| match e.key() {
+                Key::Escape => viewing.set(None),
+                Key::Character(c) if matches!(c.as_str(), "+" | "=" | "-" | "0") => {
+                    document::eval(&format!("window.__catbotZoom && window.__catbotZoom({});", serde_json::json!(c)));
+                }
+                _ => {}
+            },
             onmounted: move |e| async move { let _ = e.set_focus(true).await; },
             div { class: "absolute end-4 top-4 flex items-center gap-2",
                 span { class: "max-w-[40vw] truncate text-[13px] text-white/80", "{name}" }
@@ -179,14 +187,62 @@ pub fn PictureViewer() -> Element {
                 }
             }
             img {
+                key: "{src}",
                 src: "{src}",
                 alt: "{name}",
-                class: "max-h-[calc(100vh-6rem)] max-w-full cursor-default rounded-lg object-contain shadow-2xl",
+                "data-picture-big": true,
+                class: "max-h-[calc(100vh-6rem)] max-w-full cursor-zoom-in select-none rounded-lg object-contain shadow-2xl",
+                draggable: "false",
                 onclick: move |e| e.stop_propagation(),
+                onmounted: move |_| { document::eval(ZOOM_SCRIPT); },
             }
+            p { class: "pointer-events-none absolute bottom-3 start-1/2 -translate-x-1/2 text-[12px] text-white/60", "Scroll to zoom · drag to move · double-click to reset" }
         }
     }
 }
+
+/// The big picture's zoom: the wheel scales it about the pointer (the point under it stays put),
+/// between 1× and 8×; dragging moves it once zoomed; a double-click goes to 2.5× there, or back.
+const ZOOM_SCRIPT: &str = r#"(() => {
+  const img = document.querySelector("[data-picture-big]");
+  if (!img || img.dataset.zoomReady) return;
+  img.dataset.zoomReady = "1";
+  let s = 1, tx = 0, ty = 0, drag = null;
+  img.style.transformOrigin = "0 0";
+  const show = () => {
+    img.style.transform = `translate(${tx}px, ${ty}px) scale(${s})`;
+    img.style.cursor = s > 1 ? (drag ? "grabbing" : "grab") : "zoom-in";
+    img.dataset.zoom = s.toFixed(2);
+  };
+  // Scales to `to`, keeping the point at (x, y) on the screen where it is.
+  const zoomAt = (to, x, y) => {
+    const r = img.getBoundingClientRect();
+    const left = r.left - tx, top = r.top - ty;
+    const px = (x - left - tx) / s, py = (y - top - ty) / s;
+    to = Math.min(8, Math.max(1, to));
+    if (to === 1) { tx = 0; ty = 0; } else { tx = x - left - px * to; ty = y - top - py * to; }
+    s = to;
+    show();
+  };
+  img.addEventListener("wheel", (e) => { e.preventDefault(); zoomAt(s * Math.exp(-e.deltaY * 0.0025), e.clientX, e.clientY); }, { passive: false });
+  img.addEventListener("dblclick", (e) => { e.preventDefault(); zoomAt(s > 1 ? 1 : 2.5, e.clientX, e.clientY); });
+  img.addEventListener("pointerdown", (e) => {
+    if (s <= 1 || e.button !== 0) return;
+    drag = { x: e.clientX - tx, y: e.clientY - ty };
+    img.setPointerCapture(e.pointerId);
+    show();
+  });
+  img.addEventListener("pointermove", (e) => { if (drag) { tx = e.clientX - drag.x; ty = e.clientY - drag.y; show(); } });
+  const end = () => { drag = null; show(); };
+  img.addEventListener("pointerup", end);
+  img.addEventListener("pointercancel", end);
+  window.__catbotZoom = (key) => {
+    const r = img.getBoundingClientRect();
+    const x = r.left + r.width / 2, y = r.top + r.height / 2;
+    zoomAt(key === "0" ? 1 : key === "-" ? s / 1.25 : s * 1.25, x, y);
+  };
+  show();
+})();"#;
 
 #[component]
 fn FileChip(file: Attached) -> Element {
