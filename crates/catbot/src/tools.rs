@@ -57,7 +57,7 @@ fn base_definitions() -> Value {
             json!({ "path": path, "content": { "type": "string" } }), &["path", "content"]),
         tool("edit_file", "Replace one exact piece of a text file with new text. old_text must appear exactly once.",
             json!({ "path": path, "old_text": { "type": "string" }, "new_text": { "type": "string" } }), &["path", "old_text", "new_text"]),
-        tool("run_command", "Run a shell command in your working folder and get what it prints. It stops after two minutes.",
+        tool("run_command", "Run a shell command in your working folder and get what it prints. It stops after two minutes; if it's stopped, whether it finished is unknown, so check before running it again.",
             json!({ "command": { "type": "string" } }), &["command"]),
     ])
 }
@@ -417,29 +417,89 @@ impl Drop for ChildGroupGuard {
 
 /// Reads an output pipe up to `cap` bytes, draining any remaining output so the child cannot block
 /// on a full pipe buffer while preventing unbounded memory growth.
-async fn read_bounded<R: tokio::io::AsyncRead + Unpin>(mut reader: R, cap: usize) -> (Vec<u8>, bool) {
+/// What a command has printed so far, and whether some was left out: kept outside the read so
+/// a command stopped for time still shows what it got to (stage 34.1).
+type Printed = std::sync::Arc<std::sync::Mutex<(Vec<u8>, bool)>>;
+
+async fn read_bounded<R: tokio::io::AsyncRead + Unpin>(mut reader: R, cap: usize, into: Printed) {
     use tokio::io::AsyncReadExt;
-    let mut out = Vec::new();
-    let mut truncated = false;
     let mut chunk = [0u8; 8192];
     while let Ok(n) = reader.read(&mut chunk).await {
         if n == 0 {
             break;
         }
+        let mut printed = into.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (out, truncated) = &mut *printed;
         if out.len() < cap {
             let take = (cap - out.len()).min(n);
             out.extend_from_slice(&chunk[..take]);
             if take < n {
-                truncated = true;
+                *truncated = true;
             }
         } else {
-            truncated = true;
+            *truncated = true;
         }
     }
-    (out, truncated)
+}
+
+fn taken(printed: &Printed) -> (Vec<u8>, bool) {
+    std::mem::take(&mut *printed.lock().unwrap_or_else(std::sync::PoisonError::into_inner))
+}
+
+/// What a command printed, out and errors together, cut to fit.
+fn printed_text(out_bytes: &[u8], out_cut: bool, err_bytes: &[u8], err_cut: bool) -> String {
+    let mut text = String::from_utf8_lossy(out_bytes).into_owned();
+    let errors = String::from_utf8_lossy(err_bytes);
+    if !errors.trim().is_empty() {
+        if !text.is_empty() {
+            text.push('\n');
+        }
+        text.push_str(&errors);
+    }
+    let mut truncated = out_cut || err_cut;
+    if text.len() > MOST_TEXT {
+        let mut cut = MOST_TEXT;
+        while !text.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        text.truncate(cut);
+        truncated = true;
+    }
+    if truncated {
+        text.push_str("\n… (output cut short)");
+    }
+    text
+}
+
+/// What the bot is told when a command runs out of time (stage 34.1, after MausBot 0.1.187): it
+/// may or may not have done its work, so it looks before running it again.
+fn out_of_time(limit: Duration, text: &str) -> String {
+    let secs = limit.as_secs();
+    let took = if secs.is_multiple_of(60) && secs >= 60 {
+        let minutes = secs / 60;
+        if minutes == 1 { "a minute".to_string() } else { format!("{minutes} minutes") }
+    } else {
+        format!("{secs} seconds")
+    };
+    let mut said = format!(
+        "It ran for {took} without finishing, so it was stopped. Whether it did what it was meant to is unknown: it may have \
+         finished some or all of its work, or none. Before running it again, check what it would have changed (files, \
+         installs, messages sent) so nothing is done twice. For long work, run it in smaller steps."
+    );
+    if text.trim().is_empty() {
+        said.push_str("\nIt printed nothing before it was stopped.");
+    } else {
+        said.push_str("\nWhat it printed before it was stopped:\n");
+        said.push_str(text);
+    }
+    said
 }
 
 async fn run_command(command: &str, folder: &Path) -> Result<String, String> {
+    run_command_for(command, folder, COMMAND_TIME).await
+}
+
+async fn run_command_for(command: &str, folder: &Path, limit: Duration) -> Result<String, String> {
     #[cfg(windows)]
     let mut cmd = {
         let mut c = tokio::process::Command::new("powershell");
@@ -473,12 +533,13 @@ async fn run_command(command: &str, folder: &Path) -> Result<String, String> {
     };
 
     let cap = MOST_TEXT + 4096;
+    let (out, err) = (Printed::default(), Printed::default());
     let run_fut = async {
-        let (out_res, err_res, status_res) = tokio::join!(read_bounded(stdout, cap), read_bounded(stderr, cap), guard.child.wait());
-        status_res.map(|status| (status, out_res, err_res))
+        let (_, _, status_res) = tokio::join!(read_bounded(stdout, cap, out.clone()), read_bounded(stderr, cap, err.clone()), guard.child.wait());
+        status_res
     };
 
-    let (status, (out_bytes, out_cut), (err_bytes, err_cut)) = match tokio::time::timeout(COMMAND_TIME, run_fut).await {
+    let status = match tokio::time::timeout(limit, run_fut).await {
         Ok(Ok(done)) => {
             #[cfg(unix)]
             {
@@ -489,30 +550,13 @@ async fn run_command(command: &str, folder: &Path) -> Result<String, String> {
         Ok(Err(err)) => return Err(format!("couldn't run it: {err}")),
         Err(_) => {
             guard.kill_all();
-            return Err("It ran for two minutes without finishing, so it was stopped.".into());
+            let ((out_bytes, out_cut), (err_bytes, err_cut)) = (taken(&out), taken(&err));
+            return Err(out_of_time(limit, &printed_text(&out_bytes, out_cut, &err_bytes, err_cut)));
         }
     };
 
-    let mut text = String::from_utf8_lossy(&out_bytes).into_owned();
-    let errors = String::from_utf8_lossy(&err_bytes);
-    if !errors.trim().is_empty() {
-        if !text.is_empty() {
-            text.push('\n');
-        }
-        text.push_str(&errors);
-    }
-    let mut truncated = out_cut || err_cut;
-    if text.len() > MOST_TEXT {
-        let mut cut = MOST_TEXT;
-        while !text.is_char_boundary(cut) {
-            cut -= 1;
-        }
-        text.truncate(cut);
-        truncated = true;
-    }
-    if truncated {
-        text.push_str("\n… (output cut short)");
-    }
+    let ((out_bytes, out_cut), (err_bytes, err_cut)) = (taken(&out), taken(&err));
+    let text = printed_text(&out_bytes, out_cut, &err_bytes, err_cut);
     let code = status.code().map(|c| c.to_string()).unwrap_or_else(|| "a signal".into());
     if status.success() {
         Ok(if text.trim().is_empty() { "(done, nothing printed)".into() } else { text })
@@ -608,5 +652,18 @@ mod tests {
             assert_eq!(go("run_command", json!({ "command": "cat garden/plan.md | wc -l" })).await.unwrap().trim(), "2");
             assert!(go("run_command", json!({ "command": "exit 3" })).await.unwrap_err().contains("stopped with 3"));
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_command_out_of_time_says_its_outcome_is_unknown_and_what_it_printed() {
+        let dir = tempfile::tempdir().unwrap();
+        let said = run_command_for("echo started; echo halfway >&2; sleep 30", dir.path(), Duration::from_secs(1)).await.unwrap_err();
+        assert!(said.starts_with("It ran for 1 seconds without finishing"), "{said}");
+        assert!(said.contains("unknown") && said.contains("Before running it again, check"), "{said}");
+        assert!(said.contains("started") && said.contains("halfway"), "{said}");
+        let quiet = run_command_for("sleep 30", dir.path(), Duration::from_secs(1)).await.unwrap_err();
+        assert!(quiet.ends_with("It printed nothing before it was stopped."), "{quiet}");
+        assert!(out_of_time(Duration::from_secs(120), "").starts_with("It ran for 2 minutes"));
     }
 }

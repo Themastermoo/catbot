@@ -22,6 +22,18 @@ use crate::tools::{self, Workspace};
 
 /// How many rounds of tool calls a turn may take before Catbot stops it.
 const MOST_ROUNDS: usize = 40;
+/// How many times one answer cut short (at the length limit, or by a dropped stream) is carried
+/// on, and how many times a request that failed before anything came back is tried again
+/// (stage 34.2, after MausBot 0.1.186).
+const MOST_CONTINUES: usize = 3;
+/// A whole outage (the API down or too busy) is the turn's to retry (`server::backups`), with a
+/// note; a stream that drops partway is tried again here, so the tools already run aren't redone.
+const MOST_RETRIES: usize = 2;
+/// What a model whose answer was cut short is asked.
+const CARRY_ON: &str = "Your last answer was cut off. Carry on exactly where it stopped, mid-sentence if need be, without repeating \
+                        anything and without saying that you're carrying on.";
+/// What stands where a picture was, for a model that reads only text.
+const NO_PICTURE: &str = "[A picture was attached here, but this model can only read text, so it was left out. Say so if it matters.]";
 
 /// A turn on a chat API.
 pub struct ApiTurn {
@@ -133,29 +145,51 @@ async fn converse(turn: &ApiTurn, tx: &mpsc::Sender<Event>, answers: &Answerer, 
     }
     let mut use_tools = true;
     let mut reply = String::new();
+    // The answer so far when it was cut short and is being carried on, and how many times.
+    let mut carried = String::new();
+    let mut continues = 0;
     for _ in 0..MOST_ROUNDS {
         // Providers can reject either option first. Each rejection removes one
         // option for the remainder of the turn, so at most two retries are needed.
-        let round = loop {
+        let mut retries = 0;
+        let mut round = loop {
             match ask(client, turn, &messages, use_tools, used, tx).await {
                 Err(Failure::NoUsageOption) if !used.no_usage_option => used.no_usage_option = true,
                 Err(Failure::NoTools) if use_tools => use_tools = false,
+                // A model that reads only text: the pictures give way to a note (MausBot 0.1.186).
+                Err(Failure::NoPictures) if leave_out_pictures(&mut messages) => {}
+                // Nothing came back yet: the same again, after a moment.
+                Err(Failure::Cut { partial, .. }) if partial.text.trim().is_empty() && retries < MOST_RETRIES => {
+                    retries += 1;
+                    tokio::time::sleep(std::time::Duration::from_millis(800 * retries as u64)).await;
+                }
+                // Some of the answer came: kept, and carried on below. Its tool calls may be
+                // cut too, so they're left.
+                Err(Failure::Cut { partial, .. }) if continues < MOST_CONTINUES => {
+                    break Round { text: partial.text, calls: Vec::new(), usage: partial.usage, finish: Some("cut".into()) };
+                }
                 result => break result.map_err(|failure| failure.to_string())?,
             }
         };
-        match round.usage {
-            Some((tokens, cost)) => {
-                used.tokens.add(tokens);
-                if let Some(cost) = cost {
-                    *used.cost.get_or_insert(0.0) += cost;
-                }
+        // Cut short with no tools to call: kept, and the model asked to carry on.
+        if round.calls.is_empty() && matches!(round.finish.as_deref(), Some("length" | "cut")) && continues < MOST_CONTINUES {
+            continues += 1;
+            if !carried.is_empty() {
+                // The last ask to carry on, and the part it answered, make way for the whole.
+                messages.truncate(messages.len() - 2);
             }
-            None => {
-                let sent = json_byte_len(&messages);
-                let written = round.text.len() + round.calls.iter().map(|c| c.arguments.len() + c.name.len()).sum::<usize>();
-                used.tokens.add(Tokens::guess(sent, written));
-            }
+            carried.push_str(&round.text);
+            messages.push(json!({ "role": "assistant", "content": carried }));
+            messages.push(json!({ "role": "user", "content": CARRY_ON }));
+            account(used, &round, &messages);
+            continue;
         }
+        if !carried.is_empty() {
+            messages.truncate(messages.len() - 2);
+            round.text = std::mem::take(&mut carried) + &round.text;
+            continues = 0;
+        }
+        account(used, &round, &messages);
         if !round.text.trim().is_empty() {
             let _ = tx.send(Event::Text { text: round.text.clone() }).await;
             if !reply.is_empty() {
@@ -177,6 +211,39 @@ async fn converse(turn: &ApiTurn, tx: &mpsc::Sender<Event>, answers: &Answerer, 
         }
     }
     Err(format!("The bot took more than {MOST_ROUNDS} rounds of tool calls, so Catbot stopped it here."))
+}
+
+/// What a round used, as the API said or as Catbot guesses.
+fn account(used: &mut Used, round: &Round, messages: &[Value]) {
+    match round.usage {
+        Some((tokens, cost)) => {
+            used.tokens.add(tokens);
+            if let Some(cost) = cost {
+                *used.cost.get_or_insert(0.0) += cost;
+            }
+        }
+        None => {
+            let sent = json_byte_len(messages);
+            let written = round.text.len() + round.calls.iter().map(|c| c.arguments.len() + c.name.len()).sum::<usize>();
+            used.tokens.add(Tokens::guess(sent, written));
+        }
+    }
+}
+
+/// Swaps every picture in the conversation for a note saying it was left out. False when there
+/// were none, so a refusal that wasn't about pictures isn't taken for one.
+fn leave_out_pictures(messages: &mut [Value]) -> bool {
+    let mut any = false;
+    for message in messages.iter_mut() {
+        let Some(parts) = message["content"].as_array_mut() else { continue };
+        for part in parts.iter_mut() {
+            if part["type"] == "image_url" {
+                *part = json!({ "type": "text", "text": NO_PICTURE });
+                any = true;
+            }
+        }
+    }
+    any
 }
 
 /// Runs one tool call, with its step and any approval shown, and returns what the model reads.
@@ -234,6 +301,9 @@ struct Round {
     calls: Vec<Call>,
     /// The tokens (and any cost) the API reported for this round.
     usage: Option<(Tokens, Option<f64>)>,
+    /// Why the answer ended, as the API said (`stop`, `tool_calls`, `length` when it hit the
+    /// length limit), or `cut` when the stream dropped partway.
+    finish: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -249,6 +319,11 @@ enum Failure {
     NoTools,
     /// The API doesn't take `stream_options` (asking for the usage at the end).
     NoUsageOption,
+    /// The model can't take pictures.
+    NoPictures,
+    /// The answer stopped partway (the stream broke, or ended without saying it was done), with
+    /// what came before it.
+    Cut { partial: Round, why: String },
     Other(String),
 }
 
@@ -257,6 +332,8 @@ impl std::fmt::Display for Failure {
         match self {
             Failure::NoTools => f.write_str("This model can't use tools."),
             Failure::NoUsageOption => f.write_str("This API doesn't report usage."),
+            Failure::NoPictures => f.write_str("This model can't look at pictures."),
+            Failure::Cut { why, .. } => f.write_str(why),
             Failure::Other(text) => f.write_str(text),
         }
     }
@@ -294,7 +371,12 @@ async fn ask(client: &reqwest::Client, turn: &ApiTurn, messages: &[Value], with_
         if status.as_u16() == 400 && !used.no_usage_option && said.to_lowercase().contains("stream_options") {
             return Err(Failure::NoUsageOption);
         }
-        if with_tools && status.as_u16() == 400 && said.to_lowercase().contains("tool") {
+        let lower = said.to_lowercase();
+        let pictures = messages.iter().any(|m| m["content"].as_array().is_some_and(|parts| parts.iter().any(|p| p["type"] == "image_url")));
+        if pictures && matches!(status.as_u16(), 400 | 415 | 422) && ["image", "vision", "picture", "multimodal", "multi-modal"].iter().any(|w| lower.contains(w)) {
+            return Err(Failure::NoPictures);
+        }
+        if with_tools && status.as_u16() == 400 && lower.contains("tool") {
             return Err(Failure::NoTools);
         }
         return Err(Failure::Other(match status.as_u16() {
@@ -308,8 +390,16 @@ async fn ask(client: &reqwest::Client, turn: &ApiTurn, messages: &[Value], with_
     let mut calls: BTreeMap<u64, Call> = BTreeMap::new();
     let mut stream = response.bytes_stream();
     let mut lines = crate::stream_lines::StreamLines::default();
+    let stopped = |round: Round, calls: BTreeMap<u64, Call>, why: String| {
+        let mut partial = round;
+        partial.calls = calls.into_values().collect();
+        Failure::Cut { partial, why }
+    };
     while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_err(|e| Failure::Other(format!("{} stopped answering partway: {e}", turn.engine.name)))?;
+        let chunk = match chunk {
+            Ok(chunk) => chunk,
+            Err(e) => return Err(stopped(round, calls, format!("{} stopped answering partway: {e}", turn.engine.name))),
+        };
         for line in lines.push(&chunk) {
             let line = String::from_utf8_lossy(&line);
             if apply_line(line.trim(), &mut round, &mut calls, tx).await.map_err(Failure::Other)? {
@@ -320,7 +410,14 @@ async fn ask(client: &reqwest::Client, turn: &ApiTurn, messages: &[Value], with_
     }
     if let Some(tail) = lines.finish() {
         let line = String::from_utf8_lossy(&tail);
-        let _ = apply_line(line.trim(), &mut round, &mut calls, tx).await.map_err(Failure::Other)?;
+        if apply_line(line.trim(), &mut round, &mut calls, tx).await.map_err(Failure::Other)? {
+            round.calls = calls.into_values().collect();
+            return Ok(round);
+        }
+    }
+    // It ended without `[DONE]` and without saying why it stopped: it was cut.
+    if round.finish.is_none() {
+        return Err(stopped(round, calls, format!("{} stopped answering partway.", turn.engine.name)));
     }
     round.calls = calls.into_values().collect();
     Ok(round)
@@ -352,6 +449,9 @@ async fn apply_line(line: &str, round: &mut Round, calls: &mut BTreeMap<u64, Cal
             ..Tokens::default()
         };
         round.usage = Some((tokens, usage.get("cost").and_then(Value::as_f64)));
+    }
+    if let Some(why) = chunk["choices"][0]["finish_reason"].as_str().filter(|w| !w.is_empty()) {
+        round.finish = Some(why.to_string());
     }
     let delta = &chunk["choices"][0]["delta"];
     if let Some(text) = delta["content"].as_str().filter(|t| !t.is_empty()) {

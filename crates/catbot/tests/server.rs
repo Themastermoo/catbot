@@ -1653,6 +1653,86 @@ async fn attachments_reach_the_bot_and_the_chat() {
     assert!(last["content"][1]["image_url"]["url"].as_str().unwrap().starts_with("data:image/png;base64,"));
 }
 
+/// A stand-in chat API that answers each request with the next of `plan` (stage 34.2):
+/// `stop:words`, `length:words` (cut at the length limit), `cut:words` (the stream drops after
+/// them), `cut:` (drops before anything), `blind` (turns pictures away). Keeps every request.
+fn scripted_api(plan: std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<&'static str>>>, seen: std::sync::Arc<std::sync::Mutex<Vec<Value>>>) -> Router {
+    Router::new().route("/v1/chat/completions", post(move |axum::Json(body): axum::Json<Value>| {
+        let (plan, seen) = (plan.clone(), seen.clone());
+        async move {
+            seen.lock().unwrap().push(body.clone());
+            let step = plan.lock().unwrap().pop_front().unwrap_or("stop:(nothing planned)");
+            let (how, words) = step.split_once(':').unwrap_or((step, ""));
+            if how == "blind" {
+                let pictures = body.to_string().contains("image_url");
+                if pictures {
+                    let said = json!({ "error": { "message": "This model does not support image input." } });
+                    return Response::builder().status(400).header("content-type", "application/json").body(Body::from(said.to_string())).unwrap();
+                }
+            }
+            let mut text = String::new();
+            if !words.is_empty() {
+                text.push_str(&format!("data: {}\n\n", json!({ "choices": [{ "delta": { "content": words } }] })));
+            }
+            match how {
+                "cut" => {}
+                "length" => text.push_str(&format!("data: {}\n\ndata: [DONE]\n\n", json!({ "choices": [{ "delta": {}, "finish_reason": "length" }] }))),
+                _ => {
+                    let words = if how == "blind" { "I can't see pictures." } else { "" };
+                    if !words.is_empty() {
+                        text.push_str(&format!("data: {}\n\n", json!({ "choices": [{ "delta": { "content": words } }] })));
+                    }
+                    text.push_str(&format!("data: {}\n\ndata: [DONE]\n\n", json!({ "choices": [{ "delta": {}, "finish_reason": "stop" }] })));
+                }
+            }
+            Response::builder().header("content-type", "text/event-stream").body(Body::from(text)).unwrap()
+        }
+    }))
+}
+
+#[tokio::test]
+async fn a_chat_api_answer_cut_short_is_carried_on_as_one_and_pictures_give_way_for_a_blind_model() {
+    let s = setup().await;
+    let mut events = s.events().await;
+    until(&mut events, "hello", |f| f["kind"] == "hello").await;
+    let plan = std::sync::Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new()));
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let api = listen(scripted_api(plan.clone(), seen.clone())).await;
+    s.call("PUT", "/api/engines/openai/key", Some(json!({ "key": "sk-test", "url": format!("http://{api}/v1") }))).await;
+    let (_, bot) = s.call("POST", "/api/bots", Some(json!({ "name": "Teller" }))).await;
+    let bot = bot["bot"]["id"].as_str().unwrap().to_string();
+    s.call("PATCH", &format!("/api/bots/{bot}"), Some(json!({ "modelSelection": { "instanceId": "openai", "model": "gpt-test" } }))).await;
+
+    // Dropped before a word: tried again. Cut at the length limit, then dropped partway: carried on.
+    plan.lock().unwrap().extend(["cut:", "length:Once upon a time, ", "cut:a cat ", "stop:found a laptop."]);
+    s.call("POST", &format!("/api/bots/{bot}/messages"), Some(json!({ "text": "Tell me a story" }))).await;
+    let reply = until(&mut events, "reply", |f| f["kind"] == "message" && f["message"]["role"] == "bot" && f["message"]["kind"] == "text").await;
+    assert_eq!(reply["message"]["text"], "Once upon a time, a cat found a laptop.", "one message, not three");
+    let done = until(&mut events, "turn.completed", |f| runtime(f, "turn.completed")).await;
+    assert_eq!(done["event"]["ok"], true, "{done}");
+    let asked = std::mem::take(&mut *seen.lock().unwrap());
+    assert_eq!(asked.len(), 4);
+    assert_eq!(asked[0]["messages"], asked[1]["messages"], "the dropped request was sent again as it was");
+    let last = asked[3]["messages"].as_array().unwrap();
+    let n = last.len();
+    assert_eq!(last[n - 2], json!({ "role": "assistant", "content": "Once upon a time, a cat " }), "the answer so far, whole");
+    assert!(last[n - 1]["content"].as_str().unwrap().starts_with("Your last answer was cut off."));
+    assert_eq!(last.iter().filter(|m| m["role"] == "assistant").count(), 1, "no pieces left behind");
+
+    // A picture for a model that reads only text: left out with a note, and the answer comes.
+    plan.lock().unwrap().extend(["blind", "blind"]);
+    let picture = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==").unwrap();
+    let (_, up) = s.upload(&bot, "leaf.png", "image/png", &picture).await;
+    s.call("POST", &format!("/api/bots/{bot}/messages"), Some(json!({ "text": "What's this?", "attachments": [up["attachment"]["id"]] }))).await;
+    let reply = until(&mut events, "reply", |f| f["kind"] == "message" && f["message"]["role"] == "bot" && f["message"]["kind"] == "text").await;
+    assert_eq!(reply["message"]["text"], "I can't see pictures.");
+    let asked = std::mem::take(&mut *seen.lock().unwrap());
+    assert_eq!(asked.len(), 2);
+    let sent = asked[1]["messages"].as_array().unwrap().last().unwrap().clone();
+    assert!(!sent.to_string().contains("image_url"), "{sent}");
+    assert!(sent["content"][1]["text"].as_str().unwrap().contains("can only read text"), "{sent}");
+}
+
 #[tokio::test]
 async fn reactions_show_on_messages_and_reach_the_bot_once() {
     let s = setup().await;
