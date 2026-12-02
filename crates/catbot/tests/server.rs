@@ -2706,6 +2706,33 @@ async fn the_chief_changes_many_bots_at_once_and_it_can_be_undone() {
     s.call("POST", &format!("/api/bots/{chief}/messages"), Some(json!({ "text": r#"team: {"action":"change_bots","bots":"all","name":"Twin"}"#, "threadId": thread }))).await;
     let note = until(&mut events, "note", |f| f["kind"] == "message" && f["message"]["tool"]["name"].as_str().is_some_and(|t| t.contains("couldn't use"))).await;
     assert!(note["message"]["tool"]["name"].as_str().unwrap().contains("one bot at a time"), "{note}");
+
+    // Skills on and off for several bots (stage 34.4): each keeps its other skills; Undo is one step.
+    for name in ["weed-check", "seed-log", "frost-watch"] {
+        let skill = format!("---\nname: {name}\ndescription: x\n---\n\nDo it.\n");
+        assert_eq!(s.call("POST", "/api/skills", Some(json!({ "text": skill }))).await.0, 201);
+    }
+    let skills = async |bot: &str| s.call("GET", &format!("/api/bots/{bot}"), None).await.1["bot"]["skills"].clone();
+    s.call("PATCH", &format!("/api/bots/{scout}"), Some(json!({ "skills": ["seed-log", "frost-watch"] }))).await;
+    s.call("PATCH", &format!("/api/bots/{kiwi}"), Some(json!({ "skills": ["frost-watch"] }))).await;
+    s.call("POST", &format!("/api/bots/{chief}/messages"), Some(json!({ "text": r#"team: {"action":"change_bots","bots":["Scout","Kiwi"],"skills_on":["Weed-Check"],"skills_off":["frost-watch"]}"#, "threadId": thread }))).await;
+    let shown = until(&mut events, "card", card).await;
+    let change = &shown["message"]["teamChange"];
+    assert_eq!(change["lines"], json!(["Bots: Scout, Kiwi", "Skills on: weed-check", "Skills off: frost-watch"]), "{change}");
+    until(&mut events, "done", |f| runtime(f, "turn.completed")).await;
+    let msg = shown["message"]["id"].as_str().unwrap().to_string();
+    let (_, answered) = s.call("POST", &format!("/api/threads/{thread}/team/{msg}"), Some(json!({ "approve": true }))).await;
+    assert_eq!(answered["state"], "done", "{answered}");
+    assert_eq!((skills(&scout).await, skills(&kiwi).await), (json!(["seed-log", "weed-check"]), json!(["weed-check"])));
+    let (_, undone) = s.call("POST", &format!("/api/threads/{thread}/team/{msg}"), Some(json!({ "undo": true }))).await;
+    assert_eq!(undone["state"], "undone", "{undone}");
+    assert_eq!((skills(&scout).await, skills(&kiwi).await), (json!(["seed-log", "frost-watch"]), json!(["frost-watch"])));
+    // A skill that isn't in the library, or one both on and off, is refused.
+    for bad in [r#"{"action":"change_bots","bots":"all","skills_on":["nope"]}"#, r#"{"action":"change_bots","bots":"all","skills_on":["seed-log"],"skills_off":["seed-log"]}"#] {
+        s.call("POST", &format!("/api/bots/{chief}/messages"), Some(json!({ "text": format!("team: {bad}"), "threadId": thread }))).await;
+        until(&mut events, "refused", |f| f["kind"] == "message" && f["message"]["tool"]["name"].as_str().is_some_and(|t| t.contains("couldn't use"))).await;
+        until(&mut events, "done", |f| runtime(f, "turn.completed")).await;
+    }
 }
 
 #[tokio::test]
@@ -3324,6 +3351,66 @@ async fn a_schedule_runs_its_bot_in_the_trigger_s_own_chat() {
     assert_eq!(s.call("DELETE", &format!("/api/triggers/{id}"), None).await.0, 200);
     assert_eq!(s.call("GET", "/api/triggers", None).await.1["triggers"].as_array().unwrap().len(), 1);
     assert!(s.call("GET", &format!("/api/bots/{scout}"), None).await.1.to_string().contains("Morning inbox"));
+}
+
+/// The status of a trigger's runs, newest first.
+async fn run_statuses(s: &Setup, id: &str) -> Vec<String> {
+    let (_, runs) = s.call("GET", &format!("/api/triggers/{id}/runs"), None).await;
+    runs["runs"].as_array().unwrap().iter().map(|r| r["status"].as_str().unwrap_or_default().to_string()).collect()
+}
+
+#[tokio::test]
+async fn a_run_waits_for_the_last_one_still_working_and_one_more_is_skipped() {
+    let s = setup().await;
+    let mut events = s.events().await;
+    until(&mut events, "hello", |f| f["kind"] == "hello").await;
+    let (_, made) = s.call("POST", "/api/bots", Some(json!({ "name": "Scout" }))).await;
+    let scout = made["bot"]["id"].as_str().unwrap().to_string();
+    let weekly = json!({ "type": "weekly", "time": "09:00", "days": [1, 2, 3, 4, 5] });
+    let (_, made) = s.call("POST", "/api/triggers", Some(json!({ "botId": scout, "name": "Beds", "prompt": "Check the beds. fake-slow", "schedule": weekly }))).await;
+    let id = made["trigger"]["id"].as_str().unwrap().to_string();
+
+    // The first works; the second, run while it does, waits; a third is skipped.
+    let path = format!("/api/triggers/{id}/run");
+    let run = || s.call("POST", &path, Some(json!({})));
+    assert_eq!(run().await.1["run"]["status"], "working");
+    assert_eq!(run().await.1["run"]["status"], "waiting");
+    let (_, third) = run().await;
+    assert_eq!((third["run"]["status"].as_str(), third["run"]["error"].as_str()), (Some("skipped"), Some("a run was already waiting for the last one to finish")));
+    let (_, listed) = s.call("GET", &format!("/api/triggers/{id}"), None).await;
+    assert_eq!(listed["trigger"]["latestRun"]["status"], "skipped");
+
+    // Once the first is done, the waiting one runs in the same chat.
+    until(&mut events, "first done", |f| runtime(f, "turn.completed")).await;
+    until(&mut events, "second done", |f| runtime(f, "turn.completed")).await;
+    let mut statuses = Vec::new();
+    for _ in 0..60 {
+        statuses = run_statuses(&s, &id).await;
+        if !statuses.iter().any(|st| st == "working" || st == "waiting") {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert_eq!(statuses, ["skipped", "done", "done"], "newest first");
+    let (_, runs) = s.call("GET", &format!("/api/triggers/{id}/runs"), None).await;
+    assert_eq!(runs["runs"][1]["threadId"], runs["runs"][2]["threadId"]);
+
+    // A run waiting when its trigger is deleted doesn't run.
+    run().await;
+    assert_eq!(run().await.1["run"]["status"], "waiting");
+    assert_eq!(s.call("DELETE", &format!("/api/triggers/{id}"), None).await.0, 200);
+    until(&mut events, "done", |f| runtime(f, "turn.completed")).await;
+    let mut waited = None;
+    for _ in 0..80 {
+        let newest = catbot::server::triggers::runs(&s.app).into_iter().find(|r| r.trigger_id == id).unwrap();
+        if newest.status != "waiting" {
+            waited = Some(newest);
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    let waited = waited.expect("it stopped waiting");
+    assert_eq!((waited.status.as_str(), waited.error.as_deref()), ("skipped", Some("its trigger was deleted while it waited")));
 }
 
 #[tokio::test]

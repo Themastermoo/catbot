@@ -116,6 +116,7 @@ fn TriggerRow(trigger: Value, on_edit: EventHandler<Value>, on_close: EventHandl
         let at = latest["startedAt"].as_str().map(parse_time).filter(|t| !t.is_nan()).map(short_when).unwrap_or_default();
         let words = match status {
             "working" => "working now".to_string(),
+            "waiting" => "waiting for the last run to finish".to_string(),
             "done" => format!("last ran {at}"),
             "failed" => format!("failed {at}: {}", latest["error"].as_str().unwrap_or_default()),
             "skipped" => format!("skipped {at}: {}", latest["error"].as_str().unwrap_or_default()),
@@ -133,6 +134,9 @@ fn TriggerRow(trigger: Value, on_edit: EventHandler<Value>, on_close: EventHandl
         });
     });
     let (run_id, pause_id, delete_id, history_id) = (id.clone(), id.clone(), id.clone(), id.clone());
+    // After Pause or Resume here, Undo puts it back as it was (stage 34.3, after MausBot 0.1.187).
+    let mut flipped = use_signal(|| None::<bool>);
+    let undo_id = id.clone();
     let editable = trigger.clone();
     rsx! {
         div { class: "flex flex-col gap-1 rounded-lg border border-hairline/40 px-3 py-2", "data-trigger": "{id}",
@@ -158,7 +162,22 @@ fn TriggerRow(trigger: Value, on_edit: EventHandler<Value>, on_close: EventHandl
             }
             div { class: "flex flex-wrap items-center gap-1",
                 button { r#type: "button", class: LINK, disabled: busy(), "data-trigger-run": true, onclick: move |_| act.call(("POST", format!("/api/triggers/{run_id}/run"), Some(json!({})))), "Run now" }
-                button { r#type: "button", class: LINK, disabled: busy(), "data-trigger-pause": true, onclick: move |_| act.call(("PUT", format!("/api/triggers/{pause_id}"), Some(json!({ "enabled": !on })))), if on { "Pause" } else { "Resume" } }
+                button { r#type: "button", class: LINK, disabled: busy(), "data-trigger-pause": true,
+                    onclick: move |_| {
+                        flipped.set(Some(on));
+                        act.call(("PUT", format!("/api/triggers/{pause_id}"), Some(json!({ "enabled": !on }))));
+                    },
+                    if on { "Pause" } else { "Resume" }
+                }
+                if let Some(was) = flipped() {
+                    button { r#type: "button", class: LINK, disabled: busy(), "data-trigger-undo": true,
+                        onclick: move |_| {
+                            flipped.set(None);
+                            act.call(("PUT", format!("/api/triggers/{undo_id}"), Some(json!({ "enabled": was }))));
+                        },
+                        if was { "Undo pause" } else { "Undo resume" }
+                    }
+                }
                 button { r#type: "button", class: LINK, onclick: move |_| on_edit.call(editable.clone()), "Edit" }
                 if has_address {
                     button { r#type: "button", class: LINK, "data-trigger-address": true, onclick: move |_| showing_address.set(!showing_address()), if showing_address() { "Hide address" } else { "Address" } }
@@ -631,6 +650,8 @@ pub fn TriggerCard(card: Value) -> Element {
     };
     let can_undo = undo.is_some() && !undone() && (action == "deleted" || !gone());
     let pause_path = format!("/api/triggers/{id}");
+    let undo_path = pause_path.clone();
+    let mut flipped = use_signal(|| None::<bool>);
     rsx! {
         div { class: "flex w-full justify-start", "data-trigger-card": "{id}",
             div { class: "flex w-full max-w-[min(var(--chat-prose-max),var(--chat-card-pct))] flex-col gap-1 rounded-xl border border-hairline/50 bg-card px-3 py-2.5 text-[13px]",
@@ -652,8 +673,20 @@ pub fn TriggerCard(card: Value) -> Element {
                 div { class: "flex flex-wrap gap-1 pt-1",
                     if !gone() && current.is_some() {
                         button { r#type: "button", class: LINK, disabled: busy(), "data-trigger-card-pause": true,
-                            onclick: move |_| act.call(("PUT", pause_path.clone(), Some(json!({ "enabled": !on })), false)),
+                            onclick: move |_| {
+                                flipped.set(Some(on));
+                                act.call(("PUT", pause_path.clone(), Some(json!({ "enabled": !on })), false));
+                            },
                             if on { "Pause" } else { "Resume" }
+                        }
+                        if let Some(was) = flipped() {
+                            button { r#type: "button", class: LINK, disabled: busy(), "data-trigger-card-undo-pause": true,
+                                onclick: move |_| {
+                                    flipped.set(None);
+                                    act.call(("PUT", undo_path.clone(), Some(json!({ "enabled": was })), false));
+                                },
+                                if was { "Undo pause" } else { "Undo resume" }
+                            }
                         }
                         button { r#type: "button", class: LINK, "data-trigger-card-edit": true, onclick: move |_| editing.set(true), "Edit" }
                     }

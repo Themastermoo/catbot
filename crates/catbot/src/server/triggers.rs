@@ -26,6 +26,9 @@ const RUNS: &str = "trigger-runs";
 const RUNS_KEPT: usize = 300;
 /// How often the clock is looked at.
 const TICK_SECONDS: u64 = 20;
+/// A run whose chat is busy looks again this often, for at most two hours (stage 34.3).
+const WAIT_STEP_SECONDS: u64 = 3;
+const WAIT_MOST_SECONDS: u64 = 2 * 60 * 60;
 
 /// One change at a time to the list and the runs.
 static CHANGING: Mutex<()> = Mutex::new(());
@@ -149,7 +152,7 @@ pub struct Run {
     pub scheduled_for: Option<String>,
     pub started_at: String,
     pub finished_at: Option<String>,
-    /// "working", "done", "failed" or "skipped".
+    /// "waiting" (for the last run to finish), "working", "done", "failed" or "skipped".
     pub status: String,
     #[serde(rename = "threadId")]
     pub thread: Option<String>,
@@ -370,6 +373,16 @@ fn change_run(app: &App, id: &str, f: impl FnOnce(&mut Run)) {
     if let Some(run) = all.iter_mut().find(|r| r.id == id) {
         f(run);
         keep_runs(app, all);
+    }
+}
+
+/// A run into the list, or, when it's there already (it waited), put in place of itself.
+fn keep_run(app: &App, run: &Run, added: bool) {
+    if added {
+        let now = run.clone();
+        change_run(app, &run.id, |r| *r = now);
+    } else {
+        add_run(app, run.clone());
     }
 }
 
@@ -724,7 +737,7 @@ pub async fn route(app: &Arc<App>, method: &Method, rest: &[&str], body: Option<
 
 /// Starts one run: the trigger's chat gets a note from Catbot with its instructions, and the bot
 /// answers it. `extra` is what came with it (a webhook's body, an email), added to the note.
-/// A run the trigger's chat is too busy for is written down as skipped.
+/// A run whose chat is still busy waits for it (stage 34.3).
 pub fn start(app: &Arc<App>, trigger: &Trigger, source: &str, scheduled_for: Option<String>, extra: Option<&str>) -> Result<Run, String> {
     let bot = app.with_store(|store| store.bot_by_id(&trigger.bot_id)).flatten().ok_or("its bot is gone")?;
     if super::profiles::is_archived(app, &bot.id) {
@@ -762,13 +775,70 @@ pub fn start(app: &Arc<App>, trigger: &Trigger, source: &str, scheduled_for: Opt
     };
     run.thread = Some(conversation.id.clone());
     if app.turns.busy(&conversation.id) {
-        run.status = "skipped".into();
-        run.finished_at = Some(now());
-        run.error = Some("its last run was still working".into());
-        change(app, &trigger.id, |t| t.skipped += 1);
+        // The last run (or the person) is still at work in its chat: this one waits for it
+        // (stage 34.3, after MausBot 0.1.186). One waits at a time; another is skipped.
+        if runs(app).iter().any(|r| r.trigger_id == trigger.id && r.status == "waiting") {
+            run.status = "skipped".into();
+            run.finished_at = Some(now());
+            run.error = Some("a run was already waiting for the last one to finish".into());
+            change(app, &trigger.id, |t| t.skipped += 1);
+            add_run(app, run.clone());
+            return Ok(run);
+        }
+        run.status = "waiting".into();
         add_run(app, run.clone());
+        let (app, trigger_id, thread, source, extra) = (app.clone(), trigger.id.clone(), conversation.id.clone(), source.to_string(), extra.map(str::to_string));
+        let waiting = run.clone();
+        tokio::spawn(async move {
+            let since = std::time::Instant::now();
+            let stop = |why: &str| {
+                change_run(&app, &waiting.id, |r| {
+                    r.status = "skipped".into();
+                    r.error = Some(why.into());
+                    r.finished_at = Some(now());
+                });
+                change(&app, &trigger_id, |t| t.skipped += 1);
+            };
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(WAIT_STEP_SECONDS)).await;
+                let Some(trigger) = list(&app).into_iter().find(|t| t.id == trigger_id) else {
+                    return stop("its trigger was deleted while it waited");
+                };
+                if !trigger.enabled && source != "manual" {
+                    return stop("it was paused while it waited");
+                }
+                if !app.turns.busy(&thread) {
+                    let Some(conversation) = app.with_store(|store| store.conversation(&thread)).flatten() else {
+                        return stop("its chat was deleted while it waited");
+                    };
+                    let mut run = waiting.clone();
+                    run.status = "working".into();
+                    run.started_at = now();
+                    if let Err(why) = begin(&app, &trigger, &bot, conversation, run, &source, extra.as_deref(), true) {
+                        change_run(&app, &waiting.id, |r| {
+                            r.status = "failed".into();
+                            r.error = Some(why);
+                            r.finished_at = Some(now());
+                        });
+                    }
+                    app.hub.send(json!({ "kind": "triggers" }));
+                    return;
+                }
+                if since.elapsed() >= std::time::Duration::from_secs(WAIT_MOST_SECONDS) {
+                    return stop("its last run was still working two hours later");
+                }
+            }
+        });
         return Ok(run);
     }
+    begin(app, trigger, &bot, conversation, run, source, extra, false)
+}
+
+/// The rest of a run's start, once its chat is free: the bot (or its backup) is given the
+/// trigger's note and answers it. `added`: the run is in the list already (it waited).
+#[allow(clippy::too_many_arguments)]
+fn begin(app: &Arc<App>, trigger: &Trigger, bot: &crate::store::Bot, conversation: crate::store::Conversation, mut run: Run, source: &str, extra: Option<&str>, added: bool) -> Result<Run, String> {
+    let bot = bot.clone();
     if conversation.archived_at.is_some() {
         app.with_store(|store| store.set_archived(&conversation.id, false));
     }
@@ -779,7 +849,7 @@ pub fn start(app: &Arc<App>, trigger: &Trigger, source: &str, scheduled_for: Opt
             run.status = "failed".into();
             run.finished_at = Some(now());
             run.error = Some(why.to_string());
-            add_run(app, run.clone());
+            keep_run(app, &run, added);
             return Ok(run);
         }
     };
@@ -804,7 +874,7 @@ pub fn start(app: &Arc<App>, trigger: &Trigger, source: &str, scheduled_for: Opt
     let request_id = message["id"].as_str().and_then(super::wire::parse_message_id).ok_or("couldn't write to the trigger's chat")?;
     let said = format!("{text}{}", super::team::untold_note(app, &conversation.id));
     change(app, &trigger.id, |t| t.runs += 1);
-    add_run(app, run.clone());
+    keep_run(app, &run, added);
     let (app, run_id, thread, trigger_id) = (app.clone(), run.id.clone(), conversation.id.clone(), trigger.id.clone());
     tokio::spawn(async move {
         let reply = super::turns::run_through(&app, &runner, conversation, request_id, &said, false).await;

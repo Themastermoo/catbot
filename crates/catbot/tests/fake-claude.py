@@ -212,6 +212,10 @@ if prompt.startswith("Name the conversation"):
         import time
         time.sleep(2)
     reply = '"Plans for the garden."'
+# "fake-slow" anywhere takes three seconds over its answer (a run still working, stage 34.3).
+if "fake-slow" in prompt:
+    import time
+    time.sleep(3)
 # "steps: N" works through a few slow steps, as a long turn does (for the working line, stage
 # 33): thinking first, then a command, a file read, a failed loop, a web search, and a last
 # command that runs N seconds before the reply.

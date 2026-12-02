@@ -24,7 +24,7 @@ pub const CHIEF_NOTE: &str = "\n\nYou can change the team, but only with the per
 only if they approve; you'll hear how it went with their next message. Say in your reply what you proposed and why. The changes:\n\
 - {\"action\":\"create_bot\",\"name\":\"…\",\"instructions\":\"…\",\"ai\":\"claude\",\"approval\":\"ask\"}\n\
 - {\"action\":\"change_bot\",\"bot\":\"its name\", and any of \"name\", \"instructions\", \"ai\", \"model\", \"approval\", \"color\", \"codex\": true or false}\n\
-- {\"action\":\"change_bots\",\"bots\":[\"bot names\"] or \"all\", and any of \"ai\", \"model\", \"approval\", \"color\", \"codex\"}: one change to several bots at once\n\
+- {\"action\":\"change_bots\",\"bots\":[\"bot names\"] or \"all\", and any of \"ai\", \"model\", \"approval\", \"color\", \"codex\", \"skills_on\":[\"skill names\"], \"skills_off\":[\"skill names\"]}: one change to several bots at once (skills_on and skills_off turn skills from the library on or off for each of them, leaving their other skills as they are)\n\
 - {\"action\":\"delete_bot\",\"bot\":\"its name\"}\n\
 - {\"action\":\"create_channel\",\"name\":\"…\",\"members\":[\"bot names\"],\"lead\":\"a member\",\"instructions\":\"…\"}\n\
 - {\"action\":\"change_channel\",\"channel\":\"its name\", and any of \"name\", \"instructions\", \"members\", \"lead\"}\n\
@@ -198,6 +198,29 @@ fn ready(store: &Store, raw: &str) -> Result<Ready, String> {
             }
             let who = if chosen.len() == bots.len() && chosen.len() > 1 { "every bot".to_string() } else { names(&chosen) };
             let mut body = bot_fields(&change, &mut lines, &mut warning, Some(&who))?;
+            // Skills on or off for each of them, the rest of each bot's skills left as they are
+            // (stage 34.4, after MausBot 0.1.187).
+            let library: Vec<String> = super::skills::library(store).into_iter().map(|s| s.name).collect();
+            for (key, words) in [("skills_on", "Skills on"), ("skills_off", "Skills off")] {
+                let Some(list) = change.get(key) else { continue };
+                let wanted: Vec<String> = list.as_array().ok_or(format!("{key}: a list of skill names"))?.iter().filter_map(Value::as_str).map(str::trim).filter(|n| !n.is_empty()).map(str::to_string).collect();
+                let mut found = Vec::new();
+                for name in &wanted {
+                    let known = library.iter().find(|l| l.eq_ignore_ascii_case(name)).ok_or(format!("there's no skill called {name} in the library"))?;
+                    if !found.contains(known) {
+                        found.push(known.clone());
+                    }
+                }
+                if !found.is_empty() {
+                    lines.push(format!("{words}: {}", found.join(", ")));
+                    body[if key == "skills_on" { "skillsOn" } else { "skillsOff" }] = json!(found);
+                }
+            }
+            if let (Some(on), Some(off)) = (body["skillsOn"].as_array(), body["skillsOff"].as_array())
+                && let Some(both) = on.iter().find(|n| off.contains(n))
+            {
+                return Err(format!("{} can't be turned both on and off", both.as_str().unwrap_or_default()));
+            }
             if lines.is_empty() {
                 return Err("it doesn't say what to change about them".into());
             }
@@ -420,13 +443,29 @@ async fn apply(app: &Arc<App>, detail: &Value) -> Result<Option<String>, String>
             let mut change = body.clone();
             if let Some(map) = change.as_object_mut() {
                 map.remove("bots");
+                map.remove("skillsOn");
+                map.remove("skillsOff");
             }
+            let names_in = |key: &str| -> Vec<String> { body[key].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect() };
+            let (on, off) = (names_in("skillsOn"), names_in("skillsOff"));
             let mut done = Vec::new();
             let mut failed = Vec::new();
             for id in body["bots"].as_array().into_iter().flatten().filter_map(Value::as_str) {
                 let Some(bot) = app.with_store(|store| store.bot_by_id(id)).flatten() else { continue };
                 let name = bot.name.clone();
-                match super::patch_bot(app, bot, change.clone()) {
+                let mut change = change.clone();
+                if !on.is_empty() || !off.is_empty() {
+                    // Each bot's own list, with these turned on or off.
+                    let mut skills = app.with_store(|store| Ok(super::skills::of(store, &bot.id))).unwrap_or_default();
+                    skills.retain(|n| !off.contains(n));
+                    for n in &on {
+                        if !skills.contains(n) {
+                            skills.push(n.clone());
+                        }
+                    }
+                    change["skills"] = json!(skills);
+                }
+                match super::patch_bot(app, bot, change) {
                     Ok(_) => done.push(name),
                     Err((_, why)) => failed.push(format!("{name} ({why})")),
                 }
