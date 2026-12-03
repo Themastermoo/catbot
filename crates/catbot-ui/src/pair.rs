@@ -127,13 +127,16 @@ async fn pair(url: &str, code: &str, name: &str) -> Result<Link, String> {
 pub fn PairScreen(
     on_paired: EventHandler<()>,
     removed: bool,
-    /// Pairing a computer (the Windows app reaching home) rather than the phone: typed, not
-    /// scanned, over the app, with a Cancel.
+    /// Opened over the app from Switch place › Home PC (on a computer or the phone), with a
+    /// Cancel, rather than as the phone's first screen.
     #[props(default)]
     computer: bool,
     on_cancel: Option<EventHandler<()>>,
 ) -> Element {
-    let device = if computer { "Work PC" } else { "Phone" };
+    // The phone scans and says "phone" either way (stage 35.2: from Switch place it showed the
+    // computer's words and no scan button).
+    let phone = !computer || link::is_phone();
+    let device = if phone { "Phone" } else { "Work PC" };
     let mut url = use_signal(String::new);
     let mut code = use_signal(String::new);
     let mut name = use_signal(|| device.to_string());
@@ -148,7 +151,7 @@ pub fn PairScreen(
         problem.set(None);
         let device = name.peek().trim().to_string();
         spawn(async move {
-            let device = if device.is_empty() { if computer { "Work PC".to_string() } else { "Phone".to_string() } } else { device };
+            let device = if device.is_empty() { if phone { "Phone".to_string() } else { "Work PC".to_string() } } else { device };
             match pair(&address, &typed, &device).await {
                 Ok(paired) => match link::save(paired) {
                     Ok(()) => on_paired.call(()),
@@ -200,8 +203,10 @@ pub fn PairScreen(
             div { class: "flex flex-col items-center gap-2 text-center",
                 h1 { class: "text-[22px] font-semibold", if computer { "Pair with Catbot at home" } else { "Pair with Catbot" } }
                 p { class: "max-w-[340px] text-[14px] leading-[20px] text-ink-secondary",
-                    if computer {
+                    if computer && !phone {
                         "On your home computer, open Catbot, click the phone button at the top of the sidebar, then Pair a phone. Type the address and code it shows."
+                    } else if computer {
+                        "On your home computer, open Catbot, click the phone button at the top of the sidebar, then Pair a phone. Scan the QR code it shows, or type its address and code."
                     } else {
                         "On your computer, open Catbot, click the phone button at the top of the sidebar, then Pair a phone."
                     }
@@ -210,7 +215,7 @@ pub fn PairScreen(
                     p { role: "alert", class: "max-w-[340px] text-[14px] font-medium text-warning", "This phone was removed at home. Pair it again to carry on." }
                 }
             }
-            if !computer { button {
+            if phone { button {
                 r#type: "button",
                 "data-scan": true,
                 disabled: busy(),
@@ -233,7 +238,7 @@ pub fn PairScreen(
                     input { id: "pair-code", placeholder: "ABCDE-FGHJK", autocomplete: "off", autocapitalize: "characters", class: "{FIELD} font-mono tracking-[0.1em]", oninput: move |e| code.set(e.value()) }
                 }
                 label { class: "flex flex-col gap-1 text-[13px] text-ink-secondary",
-                    if computer { "This computer's name" } else { "This phone's name" }
+                    if phone { "This phone's name" } else { "This computer's name" }
                     input { id: "pair-name", initial_value: "{device}", autocomplete: "off", class: FIELD, oninput: move |e| name.set(e.value()) }
                 }
                 button {

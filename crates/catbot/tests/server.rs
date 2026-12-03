@@ -1021,6 +1021,30 @@ async fn devices_pair_at_home_and_reach_catbot_from_away() {
     assert_eq!(s.away(Some(&key), "GET", "/api/config", None).await.0, 404, "nothing is passed on from away");
     assert_eq!(s.away(Some(&key), "GET", "/api/devices", None).await.0, 404, "devices are managed at home");
 
+    // Stage 35.1: teams, channels, the board, automations and home setup work from away too,
+    // through home's own routes; updates and anything the reference server answers don't.
+    let ids = vec![bot.clone()];
+    let (status, made) = s.away(Some(&key), "POST", "/api/departments", Some(json!({ "name": "Garden", "botIds": ids }))).await;
+    assert_eq!(status, 201, "{made}");
+    let (_, home_depts) = s.call("GET", "/api/departments", None).await;
+    let (status, away_depts) = s.away(Some(&key), "GET", "/api/departments", None).await;
+    assert_eq!((status, &away_depts), (200, &home_depts));
+    assert!(home_depts.to_string().contains("Garden"), "made from away, seen at home: {home_depts}");
+    let (_, home_map) = s.call("GET", "/api/team-map", None).await;
+    let (status, away_map) = s.away(Some(&key), "GET", "/api/team-map", None).await;
+    assert_eq!((status, &away_map), (200, &home_map));
+    let (status, channel) = s.away(Some(&key), "POST", "/api/channels", Some(json!({ "name": "Garden chat", "members": ids, "lead": ids[0] }))).await;
+    assert!(status == 200 || status == 201, "{status} {channel}");
+    let (_, list) = s.away(Some(&key), "GET", "/api/bots", None).await;
+    assert!(list["bots"].as_array().unwrap().iter().any(|b| b["name"] == "Garden chat"), "channels are listed away too: {list}");
+    for path in ["/api/board", "/api/triggers", "/api/apps", "/api/computers", "/api/archived-bots", "/api/chief", "/api/pages", "/api/skills"] {
+        let (status, body) = s.away(Some(&key), "GET", path, None).await;
+        assert_eq!(status, 200, "{path} from away: {body}");
+    }
+    assert_eq!(s.away(Some(&key), "GET", "/api/version", None).await.0, 404, "updates stay at home");
+    assert_eq!(s.away(Some(&key), "GET", "/api/teams/preview", None).await.0, 404, "only the methods home answers itself");
+    assert_eq!(s.away(Some(&key), "DELETE", "/api/archived-bots", None).await.0, 404);
+
     // The memory vault reads the same from away as at home, and only for a paired phone.
     let (status, home_list) = s.call("GET", "/api/memory", None).await;
     assert_eq!(status, 200);

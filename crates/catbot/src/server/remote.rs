@@ -10,6 +10,14 @@
 //! its bots, chats, messages, approvals and live events. It does not get the reference server
 //! (nothing is passed on), the interface's files, or the device list (devices are paired and
 //! removed only at home).
+//!
+//! Stage 35.1 (Moo, 2026-12-03, "Home setup, full"): the rest of what's been built since the
+//! phone came along goes through too, handed to home's own routes so it acts the same: teams
+//! (departments and the team map), channels, the task board, automations, archived bots, the
+//! Chief, pages, email, skills, hand-offs, pets, and home setup (computers, connected apps,
+//! Composio, ComfyUI, Blender, the move from Grok Bot). Keys still come back only as their last
+//! four. Home-only still: pairing and removing devices, updates, a computer's live screen (its
+//! page can't carry a device's key), and anything the reference server answers.
 
 use std::sync::Arc;
 
@@ -72,6 +80,9 @@ async fn dispatch(State(app): State<Arc<App>>, req: Request) -> Response {
         return super::hooks::receive(&app, &id, &rest, req).await;
     }
     let Some(device) = device(&app, &req) else { return unauthorized() };
+    if home_too(segments.as_slice(), &method) {
+        return super::dispatch(State(app), req).await;
+    }
     match segments.as_slice() {
         ["api", "device"] if method == Method::GET => {
             respond(Ok((StatusCode::OK, json!({ "device": { "id": device.id, "name": device.name } }))))
@@ -82,11 +93,6 @@ async fn dispatch(State(app): State<Arc<App>>, req: Request) -> Response {
         ["api", "attachments", id] if method == Method::GET => super::attachments::serve(&app, id).await,
         ["api", "usage", rest @ ..] if method == Method::GET => super::usage_route(&app, rest, super::usage_query(&req)).await,
         ["api", "limits"] if method == Method::GET => respond(super::limits::route(&app, &method, None, false).await),
-        ["api", "handoffs"] if method == Method::GET => respond(super::handoffs::route(&app, None)),
-        ["api", "pages"] if method == Method::GET => respond(super::pages::route(&app, &method, &[], None).await),
-        ["api", "email"] if method == Method::GET => respond(super::email::route(&app, &method, &[], None, None).await),
-        ["api", "skills"] if method == Method::GET => respond(super::skills::route(&app, &method, &[], None).await),
-        ["api", "chief"] if method == Method::GET => respond(super::chief::route(&app, &method, &[], None)),
         ["api", "engines", rest @ ..] => {
             let rest: Vec<String> = rest.iter().map(|s| s.to_string()).collect();
             let rest: Vec<&str> = rest.iter().map(String::as_str).collect();
@@ -128,6 +134,24 @@ async fn dispatch(State(app): State<Arc<App>>, req: Request) -> Response {
             respond(thread_route(&app, &id, &rest, req).await)
         }
         _ => respond(Err((StatusCode::NOT_FOUND, "not available away from home".into()))),
+    }
+}
+
+/// Home's own routes a paired device reaches as well (stage 35.1), with exactly the methods home
+/// answers itself, so nothing falls through to the reference server.
+fn home_too(segments: &[&str], method: &Method) -> bool {
+    match segments {
+        [
+            "api",
+            "departments" | "team-map" | "board" | "triggers" | "computers" | "composio" | "comfyui" | "blender" | "apps" | "grok-move" | "chief" | "pages"
+            | "email" | "skills",
+            ..,
+        ] => true,
+        ["api", "archived-bots"] => method == Method::GET,
+        ["api", "handoffs" | "pets"] => method == Method::GET || method == Method::PUT,
+        ["api", "channels"] => method == Method::POST,
+        ["api", "teams", "preview" | "import" | "export"] => method == Method::POST,
+        _ => false,
     }
 }
 

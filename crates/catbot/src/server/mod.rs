@@ -879,13 +879,17 @@ async fn list_bots(app: &Arc<App>, req: Request) -> Response {
     (StatusCode::OK, [(header::CONTENT_TYPE, "application/json")], list.to_string()).into_response()
 }
 
-/// `GET /api/bots` at the remote door: Catbot's bots alone, in the same shape.
+/// `GET /api/bots` at the remote door: Catbot's bots and channels, without the reference server's, in the same shape.
 fn catbot_bots(app: &Arc<App>, req: &Request) -> Response {
     let limit = query_param(req, "messages").and_then(|n| n.parse().ok()).unwrap_or(50usize).min(500);
     let ours = app.with_store(|store| {
         let mut wires = Vec::new();
         for bot in store.bots()? {
             wires.push(app.wire_bot(store, &bot, Some(limit))?);
+        }
+        // Channels too, as at home (stage 35.1).
+        for channel in store.channels()? {
+            wires.push(channels::channel_wire(app, store, &channel, Some(limit))?);
         }
         Ok(wires)
     });

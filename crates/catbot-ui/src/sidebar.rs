@@ -481,6 +481,10 @@ fn BotRow(
     let draft = draft_memo();
     let preview = if waiting { "Waiting for you…".to_string() } else { bot.preview() };
     let line_color = if waiting { "text-warning" } else { "text-ink-secondary" };
+    // Its role ("Researcher") right under its name (stage 35.3, Moo's choice: role, then the last
+    // message); a bot with a role gets a taller row to fit both.
+    let role = bot.title.trim().to_string();
+    let row_height = if role.is_empty() { "md:h-[54px] md:py-0" } else { "md:min-h-[54px] md:py-1.5" };
     let fold_label = if expanded { format!("Hide {} chats", bot.name) } else { format!("Show {} chats", bot.name) };
     let status = [status_label(&bot), if bot.unread { "Unread" } else { "" }, if is_bot && bot.pet { "Desktop pet" } else { "" }].iter().filter(|s| !s.is_empty()).copied().collect::<Vec<_>>().join(", ");
     rsx! {
@@ -518,7 +522,7 @@ fn BotRow(
                 oncontextmenu: move |e| if is_bot { e.prevent_default(); moving.set(true); },
                 // The cat's eyes follow the pointer anywhere on its row (see `MASCOT_LIFE`).
                 "data-cat-follow": true,
-                class: "flex w-full items-center gap-2.5 rounded-xl p-2 text-left transition-colors duration-150 md:h-[54px] md:py-0 max-md:rounded-2xl max-md:py-2.5 {ROW_FOCUS} {surface} {drop_line}",
+                class: "flex w-full items-center gap-2.5 rounded-xl p-2 text-left transition-colors duration-150 {row_height} max-md:rounded-2xl max-md:py-2.5 {ROW_FOCUS} {surface} {drop_line}",
                 onclick: move |_| on_select.call(id.clone()),
                 onkeydown: move |e| {
                     if e.key() == Key::Enter || e.key() == Key::Character(" ".into()) {
@@ -549,6 +553,9 @@ fn BotRow(
                                 span { class: "shrink-0 text-ink-tertiary", role: "img", "aria-label": "Leads {bot.department}", title: "Leads {bot.department}", "data-lead-crown": true, Icon { name: "crown", size: 12 } }
                             }
                         }
+                    }
+                    if !role.is_empty() {
+                        span { dir: "auto", "data-sidebar-role": true, class: "block min-w-0 truncate pe-7 text-[12px] leading-4 text-ink-tertiary", "{role}" }
                     }
                     if !expanded {
                         div { class: "flex items-center gap-2",
