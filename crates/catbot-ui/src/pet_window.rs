@@ -449,6 +449,22 @@ fn Pet(pet: PetInfo, index: usize) -> Element {
         start.window.set_outer_position(PhysicalPosition::new(x.min(right - (PET.0 * scale) as i32), ground));
     });
 
+    // On Windows a see-through web view can paint white until its window is first resized
+    // (stage 36.6: a white square behind the pet at work); one nudge after it opens settles it.
+    #[cfg(windows)]
+    {
+        let nudged = desktop.clone();
+        use_future(move || {
+            let nudged = nudged.clone();
+            async move {
+                tokio::time::sleep(Duration::from_millis(400)).await;
+                resize(&nudged, (PET.0 + 1.0, PET.1 + 1.0));
+                tokio::time::sleep(Duration::from_millis(60)).await;
+                resize(&nudged, PET);
+            }
+        });
+    }
+
     // Asking after the bot: whether it's working or needs the person, and its last reply.
     let bot_id = pet.bot_id.clone();
     use_future(move || {
