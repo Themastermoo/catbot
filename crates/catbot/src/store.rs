@@ -342,6 +342,21 @@ CREATE INDEX messages_by_conversation ON messages(conversation_id, id);
 /// (stage 28, updates with rollback). Raise it with each new step.
 pub const STORE_VERSION: i64 = 12;
 
+/// A line of the audit log (stage 36.5): what a bot did, or what was decided about it, as
+/// Catbot saw it. `kind`: "tool", "tool.failed", "catbot_tool", "asked", "allowed", "answered",
+/// "handover", "network".
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct AuditLine {
+    pub id: i64,
+    pub at: String,
+    pub bot_id: String,
+    pub thread: String,
+    pub kind: String,
+    pub what: String,
+    pub detail: Value,
+    pub started_by: Value,
+}
+
 /// How many runs a bot keeps.
 pub const RUNS_KEPT: i64 = 200;
 
@@ -628,6 +643,20 @@ impl Store {
         if !has_started_by {
             conn.execute_batch("ALTER TABLE runs ADD COLUMN started_by TEXT;")?;
         }
+        // The audit log (stage 36.5): kept for good (Moo's choice), never trimmed.
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS audit (
+                 id         INTEGER PRIMARY KEY AUTOINCREMENT,
+                 at         TEXT NOT NULL,
+                 bot_id     TEXT NOT NULL,
+                 thread     TEXT NOT NULL DEFAULT '',
+                 kind       TEXT NOT NULL,
+                 what       TEXT NOT NULL,
+                 detail     TEXT,
+                 started_by TEXT
+             );
+             CREATE INDEX IF NOT EXISTS audit_by_bot ON audit(bot_id, id);",
+        )?;
         Ok(Self { conn, home: home.to_path_buf() })
     }
 
@@ -749,6 +778,38 @@ impl Store {
     }
 
     /// Keeps a turn's run, and only a bot's newest `RUNS_KEPT`.
+    /// Adds a line to the audit log (stage 36.5).
+    pub fn add_audit(&self, line: &AuditLine) -> Result<i64, BoxError> {
+        self.conn.execute(
+            "INSERT INTO audit (at, bot_id, thread, kind, what, detail, started_by) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![line.at, line.bot_id, line.thread, line.kind, line.what, (!line.detail.is_null()).then(|| line.detail.to_string()), (!line.started_by.is_null()).then(|| line.started_by.to_string())],
+        )?;
+        Ok(self.conn.last_insert_rowid())
+    }
+
+    /// The audit log, newest first: for one bot or all, of one kind or all, before an id.
+    pub fn audit(&self, bot_id: Option<&str>, kind: Option<&str>, before: Option<i64>, limit: usize) -> Result<Vec<AuditLine>, BoxError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, at, bot_id, thread, kind, what, detail, started_by FROM audit
+             WHERE (?1 IS NULL OR bot_id = ?1) AND (?2 IS NULL OR kind = ?2) AND (?3 IS NULL OR id < ?3)
+             ORDER BY id DESC LIMIT ?4",
+        )?;
+        let rows = stmt.query_map(params![bot_id, kind, before, limit as i64], |r| {
+            let json = |text: Option<String>| text.and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(Value::Null);
+            Ok(AuditLine {
+                id: r.get(0)?,
+                at: r.get(1)?,
+                bot_id: r.get(2)?,
+                thread: r.get(3)?,
+                kind: r.get(4)?,
+                what: r.get(5)?,
+                detail: json(r.get(6)?),
+                started_by: json(r.get(7)?),
+            })
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
     pub fn add_run(&self, run: &Run) -> Result<i64, BoxError> {
         self.conn.execute(
             "INSERT INTO runs (bot_id, conversation_id, turn_id, started_at, ended_at, outcome, engine, model, tools, errors, cost_usd, events, started_by)

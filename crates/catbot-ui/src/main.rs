@@ -6,6 +6,7 @@
 #[cfg(target_os = "android")]
 mod android;
 mod api;
+mod audit;
 mod scheduled;
 mod voice;
 mod profile;

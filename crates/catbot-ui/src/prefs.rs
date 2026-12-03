@@ -42,12 +42,13 @@ const COMPUTER: [Page; 8] = [
     Page { key: "spending", name: "Spending", glyph: "coins", words: "usage cost tokens limits plan spend money" },
     Page { key: "import", name: "Import & export", glyph: "arrows", words: "team file import export grok bot move mausbot" },
 ];
-const TEAM: [Page; 5] = [
+const TEAM: [Page; 6] = [
     Page { key: "chief", name: "Chief of Staff", glyph: "crown", words: "chief brief check-ins morning" },
     Page { key: "skills", name: "Skills", glyph: "zap", words: "skills library skill.md" },
     Page { key: "email", name: "Email", glyph: "mail", words: "email inbox imap smtp gmail mail" },
     Page { key: "pages", name: "Published pages", glyph: "rocket", words: "pages publish netlify cloudflare site" },
     Page { key: "handoffs", name: "Hand-offs", glyph: "handoff", words: "hand-offs handoffs delegate bots" },
+    Page { key: "audit", name: "Audit log", glyph: "clock", words: "audit log history record approvals tools what happened away" },
 ];
 const APP: [Page; 1] = [Page { key: "appearance", name: "Appearance", glyph: "palette", words: "theme dark light skin colour color look" }];
 
@@ -206,6 +207,7 @@ pub fn SettingsWindow(on_close: EventHandler<()>, start: String) -> Element {
                             "email" => rsx! { crate::email::EmailSettings {} },
                             "pages" => rsx! { crate::pages::PagesList {} },
                             "handoffs" => rsx! { crate::handoffs::HandoffSettings {} },
+                            "audit" => rsx! { crate::audit::AuditLog {} },
                             "app" => rsx! { AppPage {} },
                             "appearance" => rsx! { AppearancePage {} },
                             _ => rsx! {},

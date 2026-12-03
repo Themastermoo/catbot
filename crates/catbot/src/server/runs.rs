@@ -106,6 +106,7 @@ impl Recorder {
         };
         // (A store that fails says so itself.)
         let _ = app.with_store(|store| store.add_run(&run));
+        app.turn_by.lock().unwrap_or_else(|e| e.into_inner()).remove(thread);
     }
 }
 
@@ -187,7 +188,9 @@ pub fn started_by(app: &App, thread: &str, by: Value) {
 
 /// What started this chat's turn, taken as it begins.
 pub fn take_started_by(app: &App, thread: &str) -> Value {
-    app.started_by.lock().unwrap_or_else(|e| e.into_inner()).remove(thread).unwrap_or_else(|| json!({ "kind": "you" }))
+    let by = app.started_by.lock().unwrap_or_else(|e| e.into_inner()).remove(thread).unwrap_or_else(|| json!({ "kind": "you" }));
+    app.turn_by.lock().unwrap_or_else(|e| e.into_inner()).insert(thread.to_string(), by.clone());
+    by
 }
 
 /// `GET /api/bots/:id/runs` and `/runs/:run`.

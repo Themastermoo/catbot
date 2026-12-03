@@ -722,6 +722,13 @@ pub fn is_held(app: &App, bot_id: &str) -> bool {
 
 /// The person takes the computer (with the bot's reason, when it asked) or hands it back.
 pub fn set_held(app: &App, bot_id: &str, held: bool, help: Option<String>) {
+    let what = match (held, &help) {
+        (true, Some(reason)) => format!("Asked the person to take over its computer: {reason}"),
+        (true, None) => "The person took over its computer".to_string(),
+        (false, _) => "Its computer was handed back".to_string(),
+    };
+    let by = if help.is_some() { Value::Null } else { json!({ "kind": "you" }) };
+    super::audit::note_by(app, bot_id, "", "handover", &what, Value::Null, by);
     app.computers.with_box(bot_id, |live| {
         live.held = held;
         live.help = if held { help } else { None };
@@ -1277,6 +1284,12 @@ pub async fn route(app: &Arc<App>, method: &Method, rest: &[&str], body: Option<
                 let mut all = entries(app);
                 all.insert(bot_id.to_string(), e.clone());
                 keep(app, &all);
+                let reach = match e.mode() {
+                    "listed" => format!("listed sites only ({})", if e.sites.is_empty() { "none yet".to_string() } else { e.sites.join(", ") }),
+                    "offline" => "offline".to_string(),
+                    _ => "open".to_string(),
+                };
+                super::audit::note_by(app, bot_id, "", "network", &format!("Its computer's internet set to {reach}"), json!({ "network": e.mode(), "sites": e.sites }), json!({ "kind": "you" }));
                 // On now and made another way: made again at once, its files kept.
                 let made_as = if e.made_as.is_empty() { "open" } else { e.made_as.as_str() };
                 if !e.boat() && made_as != e.way() && running(&container(bot_id)).await == Some(true) {

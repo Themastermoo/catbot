@@ -421,6 +421,17 @@ async fn a_turn_streams_asks_and_is_kept() {
     assert_eq!(log.last(), Some(&"Finished"));
     assert!(one["run"]["events"].as_array().unwrap().iter().any(|e| e["type"] == "request.opened"));
     assert_eq!(s.call("GET", &format!("/api/bots/{bot}/runs/999"), None).await.0, 404);
+
+    // The audit log (stage 36.5): the ask, the person's answer, and the tool, newest first.
+    let (_, audit) = s.call("GET", &format!("/api/audit?botId={bot}"), None).await;
+    let lines: Vec<(&str, &str)> = audit["lines"].as_array().unwrap().iter().map(|l| (l["kind"].as_str().unwrap(), l["what"].as_str().unwrap())).collect();
+    assert!(lines.contains(&("asked", "Asked: Bash echo hi")), "{lines:?}");
+    assert!(lines.contains(&("answered", "Allowed: Bash echo hi")), "{lines:?}");
+    assert!(lines.iter().any(|(kind, what)| *kind == "tool" && what.starts_with("Bash")), "{lines:?}");
+    let answered = audit["lines"].as_array().unwrap().iter().find(|l| l["kind"] == "answered").unwrap();
+    assert_eq!((answered["startedBy"].clone(), answered["bot"].as_str()), (json!({ "kind": "you" }), Some("Scout")));
+    let (_, asked_only) = s.call("GET", &format!("/api/audit?botId={bot}&kind=asked"), None).await;
+    assert!(asked_only["lines"].as_array().unwrap().iter().all(|l| l["kind"] == "asked"));
 }
 
 #[tokio::test]
@@ -4591,6 +4602,16 @@ async fn computers() {
     assert!(lines.iter().any(|l| l[0] == "run" && l.contains(&box_name) && l.contains(&"-p".to_string()) && !l.contains(&"--network".to_string())), "{lines:#?}");
     assert!(lines.iter().any(|l| l.starts_with(&["network".to_string(), "rm".to_string()])), "{lines:#?}");
     assert_eq!(state_file()["networks"], json!([]));
+    // All of it is in the audit log (stage 36.5): Catbot's own tools before they ran, the
+    // handovers, and each change of its internet.
+    let kinds = async |s: &Setup, kind: &str| -> Vec<String> {
+        s.call("GET", &format!("/api/audit?botId={scout}&kind={kind}"), None).await.1["lines"].as_array().unwrap().iter().map(|l| l["what"].as_str().unwrap().to_string()).collect()
+    };
+    let networks = kinds(&s, "network").await;
+    assert_eq!(networks, ["Its computer's internet set to open", "Its computer's internet set to offline", "Its computer's internet set to listed sites only (github.com, docs.rs)"], "{networks:?}");
+    let handovers = kinds(&s, "handover").await;
+    assert!(handovers.iter().any(|w| w == "Asked the person to take over its computer: sign in to GitHub") && handovers.iter().any(|w| w == "The person took over its computer"), "{handovers:?}");
+    assert!(kinds(&s, "catbot_tool").await.iter().any(|w| w.starts_with("computer_run") && w.contains("echo after")));
 
     // Secrets (17.3): only for a bot the person ticks, and the value goes in unseen.
     let op_log = s._dir.path().join("op.log");

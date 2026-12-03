@@ -59,6 +59,7 @@ pub mod memory;
 pub mod reach;
 pub mod remote;
 pub mod runs;
+pub mod audit;
 pub mod scheduled;
 pub mod triggers;
 pub mod turns;
@@ -142,6 +143,8 @@ pub struct App {
     pub held: std::sync::Mutex<std::collections::HashMap<String, Vec<(i64, String)>>>,
     /// What starts each chat's next turn, until it begins (stage 36.2, `runs::started_by`).
     pub started_by: std::sync::Mutex<std::collections::HashMap<String, Value>>,
+    /// What started each chat's running turn, while it runs (stage 36.5, for the audit log).
+    pub turn_by: std::sync::Mutex<std::collections::HashMap<String, Value>>,
     /// The ChatGPT plan's sign-in (stage 29.10), kept in Catbot's own folder.
     pub chatgpt: Arc<crate::chatgpt::Plan>,
     /// AIs that turned a turn away for their usage limit, and until when (`backups.rs`).
@@ -201,6 +204,7 @@ impl App {
             chatgpt,
             held: std::sync::Mutex::new(std::collections::HashMap::new()),
             started_by: std::sync::Mutex::new(std::collections::HashMap::new()),
+            turn_by: std::sync::Mutex::new(std::collections::HashMap::new()),
             troubles: std::sync::Mutex::new(std::collections::BTreeMap::new()),
             worked: std::sync::Mutex::new(std::collections::HashMap::new()),
             handoffs_now: std::sync::Mutex::new(std::collections::HashMap::new()),
@@ -466,6 +470,12 @@ async fn dispatch(State(app): State<Arc<App>>, req: Request) -> Response {
         ["api", "usage", rest @ ..] if method == Method::GET => usage_route(&app, rest, usage_query(&req)).await,
         ["api", "inbox", rest @ ..] => respond(inbox::route(&app, &method, rest)),
         ["api", "ai-trouble", rest @ ..] => respond(health::route(&app, &method, rest).await),
+        // The audit log (stage 36.5).
+        ["api", "audit"] if method == Method::GET => {
+            let query: std::collections::HashMap<String, String> =
+                ["botId", "kind", "before", "limit"].into_iter().filter_map(|name| Some((name.to_string(), urlencoding_decode(query_param(&req, name)?)))).collect();
+            respond(audit::route(&app, &query))
+        }
         ["api", "version", rest @ ..] => {
             let rest: Vec<String> = rest.iter().map(|s| s.to_string()).collect();
             let rest: Vec<&str> = rest.iter().map(String::as_str).collect();
@@ -1699,6 +1709,7 @@ async fn thread_route(app: &Arc<App>, thread: &str, rest: &[String], req: Reques
             unsend(app, thread, &body)
         }
         (Method::POST, ["respond"]) => {
+            let away = req.extensions().get::<remote::Away>().map(|a| a.0.clone());
             let body = json_body(req).await?;
             let request_id = body["requestId"].as_str().ok_or_else(|| bad("which request?"))?;
             // A question in words (stage 32.5): answered with each question's answer, or typed
@@ -1756,6 +1767,13 @@ async fn thread_route(app: &Arc<App>, thread: &str, rest: &[String], req: Reques
                 other => return Err(bad(format!("unknown answer {other:?}"))),
             };
             let behavior = if always { "always" } else if decision == Decision::Allow { "allow" } else { "deny" };
+            // The audit log (stage 36.5): the person's answer, and from where.
+            if let Some((bot_id, message)) = app.turns.card_of(thread, request_id) {
+                let asked = app.with_store(|store| store.message(message)).flatten().map(|m| m.body).unwrap_or_default();
+                let words = match behavior { "always" => "Always allowed", "allow" => "Allowed", _ => "Denied" };
+                let by = match &away { Some(device) => json!({ "kind": "you", "device": device }), None => json!({ "kind": "you" }) };
+                audit::note_by(app, &bot_id, thread, "answered", &format!("{words}: {asked}"), json!({ "behavior": behavior }), by);
+            }
             let turn_id = app
                 .turns
                 .answer(thread, request_id, decision)

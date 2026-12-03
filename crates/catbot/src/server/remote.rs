@@ -15,7 +15,7 @@
 //! phone came along goes through too, handed to home's own routes so it acts the same: teams
 //! (departments and the team map), channels, the task board, automations, archived bots, the
 //! Chief, pages, email, skills, hand-offs, pets, and home setup (computers, connected apps,
-//! Composio, ComfyUI, Blender, the move from Grok Bot). Keys still come back only as their last
+//! Composio, ComfyUI, Blender, the move from Grok Bot), and the audit log (stage 36.5). Keys still come back only as their last
 //! four. Home-only still: pairing and removing devices, updates, a computer's live screen (its
 //! page can't carry a device's key), and anything the reference server answers.
 
@@ -152,7 +152,7 @@ fn home_too(segments: &[&str], method: &Method) -> bool {
             | "email" | "skills",
             ..,
         ] => true,
-        ["api", "archived-bots"] => method == Method::GET,
+        ["api", "archived-bots" | "audit"] => method == Method::GET,
         ["api", "handoffs" | "pets"] => method == Method::GET || method == Method::PUT,
         ["api", "channels"] => method == Method::POST,
         ["api", "teams", "preview" | "import" | "export"] => method == Method::POST,

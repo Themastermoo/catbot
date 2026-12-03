@@ -687,12 +687,17 @@ async fn drive(
                     }
                 }
                 let detail = summarize(&input);
+                super::audit::note(app, &bot.id, thread, "tool", format!("{name} {detail}").trim(), json!({ "tool": name }));
                 emit(json!({ "type": "item.started", "itemType": "tool", "itemId": id, "title": name, "summary": detail, "input": detail }));
                 tools.insert(id, result.steps.len());
                 result.steps.push(Step::Tool { name, detail, ok: None, note: None });
             }
             Event::ToolFinished { id, ok, output } => {
                 let short: String = output.chars().take(500).collect();
+                if !ok {
+                    let name = tools.get(&id).and_then(|i| result.steps.get(*i)).and_then(|s| match s { Step::Tool { name, .. } => Some(name.clone()), _ => None }).unwrap_or_default();
+                    super::audit::note(app, &bot.id, thread, "tool.failed", &format!("{name} failed: {}", output.lines().next().unwrap_or_default()), json!({ "tool": name }));
+                }
                 emit(json!({ "type": "item.completed", "itemType": "tool", "itemId": id, "ok": ok, "output": short }));
                 if let Some(Step::Tool { ok: done, note, .. }) = tools.get(&id).and_then(|i| result.steps.get_mut(*i)) {
                     *done = Some(ok);
@@ -711,9 +716,11 @@ async fn drive(
                 let summary = format!("{tool} {}", summarize(&input)).trim().to_string();
                 // Its approval level as it is now, or an "Always allow" it was given: no card.
                 if super::allowed::covers(app, &bot.id, lifted, &tool, &input) && app.turns.answer(thread, &id, Decision::Allow).is_some() {
+                    super::audit::note(app, &bot.id, thread, "allowed", &format!("Allowed by its approval level or a rule: {summary}"), json!({ "tool": tool }));
                     emit(json!({ "type": "request.resolved", "requestId": id, "behavior": "allow", "source": "rule", "tool": tool, "summary": summary }));
                     continue;
                 }
+                super::audit::note(app, &bot.id, thread, "asked", &format!("Asked: {summary}"), json!({ "tool": tool }));
                 emit(json!({ "type": "request.opened", "requestId": id, "requestType": "permission", "tool": tool, "summary": summary }));
                 // The card the person answers, as the reference server draws it.
                 let always = super::allowed::offer(&tool, &input);

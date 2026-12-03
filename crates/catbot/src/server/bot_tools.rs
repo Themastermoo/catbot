@@ -79,6 +79,8 @@ pub async fn route(app: &Arc<App>, call: bool, req: Request) -> Answer {
     if !tools_for(app, &grant.bot_id).iter().any(|t| t["name"] == name) {
         return Ok((StatusCode::OK, json!({ "text": format!("There's no Catbot tool called {name} for this bot."), "isError": true })));
     }
+    // The audit log (stage 36.5): Catbot's own tools are written before they run.
+    super::audit::note(app, &grant.bot_id, &grant.thread, "catbot_tool", &format!("{name} {}", one_line(&args)), json!({ "tool": name }));
     // The person has the bot's computer (stage 36.3): every tool waits until it's handed back.
     if name != "computer_ask_help" && super::computers::is_held(app, &grant.bot_id) && !super::computers::wait_while_held(app, &grant.bot_id).await {
         return Ok((StatusCode::OK, json!({ "text": "The person still has your computer after 2 hours. Stop here and tell them where you got to.", "isError": true })));
@@ -108,6 +110,12 @@ pub async fn route(app: &Arc<App>, call: bool, req: Request) -> Answer {
         Ok(text) => json!({ "text": text }),
         Err(text) => json!({ "text": text, "isError": true }),
     }))
+}
+
+/// A tool's arguments on one line, secrets' values never among them (only their references).
+fn one_line(args: &Value) -> String {
+    let text = args.to_string();
+    if text.chars().count() > 300 { format!("{}…", text.chars().take(300).collect::<String>()) } else { text }
 }
 
 /// The MCP server an agent is given for Catbot's tools (ACP's form): the helper, with no approvals.
