@@ -296,7 +296,8 @@ async fn run(
 ) -> Option<String> {
     let thread = conversation.id.as_str();
     // What happens is kept as it's sent, for the bot panel's Activity and Inspector.
-    let record = super::runs::Recorder::new();
+    let mut record = super::runs::Recorder::new();
+    record.by = super::runs::take_started_by(app, thread);
     let began = std::time::Instant::now();
     let emit = |event: Value| {
         record.push(&event);

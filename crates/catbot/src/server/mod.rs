@@ -140,6 +140,8 @@ pub struct App {
     /// Messages the person sent while their bot was busy, by chat (stage 29.11): already in the
     /// chat, read by the bot as soon as its turn ends. (request id, what the bot is told)
     pub held: std::sync::Mutex<std::collections::HashMap<String, Vec<(i64, String)>>>,
+    /// What starts each chat's next turn, until it begins (stage 36.2, `runs::started_by`).
+    pub started_by: std::sync::Mutex<std::collections::HashMap<String, Value>>,
     /// The ChatGPT plan's sign-in (stage 29.10), kept in Catbot's own folder.
     pub chatgpt: Arc<crate::chatgpt::Plan>,
     /// AIs that turned a turn away for their usage limit, and until when (`backups.rs`).
@@ -198,6 +200,7 @@ impl App {
             doing: std::sync::Mutex::new(std::collections::HashMap::new()),
             chatgpt,
             held: std::sync::Mutex::new(std::collections::HashMap::new()),
+            started_by: std::sync::Mutex::new(std::collections::HashMap::new()),
             troubles: std::sync::Mutex::new(std::collections::BTreeMap::new()),
             worked: std::sync::Mutex::new(std::collections::HashMap::new()),
             handoffs_now: std::sync::Mutex::new(std::collections::HashMap::new()),
@@ -998,7 +1001,18 @@ async fn bot_route(app: &Arc<App>, id: &str, rest: &[String], req: Request) -> A
         }
         (Method::PATCH, []) => patch_bot(app, bot, json_body(req).await?),
         (Method::DELETE, []) => remove_bot(app, &bot),
-        (Method::POST, ["messages"]) => send_message(app, bot, json_body(req).await?),
+        (Method::POST, ["messages"]) => {
+            // Only Catbot says what started a turn: a device away from home is named as it.
+            let away = req.extensions().get::<remote::Away>().map(|a| a.0.clone());
+            let mut body = json_body(req).await?;
+            if let Some(fields) = body.as_object_mut() {
+                fields.remove("_startedBy");
+            }
+            if let Some(device) = away {
+                body["_startedBy"] = json!({ "kind": "you", "device": device });
+            }
+            send_message(app, bot, body)
+        }
         (Method::POST, ["attachments"]) => attachments::upload(app, &bot, req).await,
         (Method::POST, ["images"]) => images::ask(app, &bot, &json_body(req).await?),
         (Method::POST, ["tasks"]) => new_chat(app, bot, json_body(req).await?),
@@ -1440,6 +1454,10 @@ fn send_message(app: &Arc<App>, bot: Bot, body: Value) -> Answer {
     };
     let conversation = app.try_store(|store| store.conversation(&conversation.id)).map_err(fail)?.unwrap_or(conversation);
     let trimmed = said.trim().to_string();
+    // What started it (stage 36.2): a scheduled message, or the person (at home or from away).
+    if body["_startedBy"].is_object() {
+        runs::started_by(app, &conversation.id, body["_startedBy"].clone());
+    }
     if turns::start(app.clone(), bot, conversation, request_id, trimmed.clone()).is_err() {
         // Another turn claimed the thread between our busy check and turns::start: mark the
         // already-saved message as held and queue it so it is never orphaned.

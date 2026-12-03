@@ -370,6 +370,7 @@ fn start(app: &Arc<App>, item: &Item, items: &[Item]) -> Result<(), String> {
     })?;
     let mut runner = runner;
     runner.instructions.push_str(&super::handoffs::roster_note(app, &runner));
+    super::runs::started_by(app, &conversation.id, json!({ "kind": "board", "name": item.title }));
     turns::start(app.clone(), runner, conversation, request_id, text).map_err(str::to_string)?;
     app.announce_bot(&bot.id);
     Ok(())

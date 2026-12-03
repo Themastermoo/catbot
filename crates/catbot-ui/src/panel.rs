@@ -403,9 +403,35 @@ fn outcome_dot(outcome: &str) -> &'static str {
     }
 }
 
-/// Their Activity: the bot's turns, the newest first, each opening the Inspector.
+/// What started a run, in words (stage 36.2): "You", "You, from Work PC", "Automation “Morning
+/// inbox”", "Hand-off from Kiwi"… Empty for runs from before Catbot kept it.
+pub fn started_words(by: &Value) -> String {
+    let name = by["name"].as_str().filter(|n| !n.is_empty());
+    match (by["kind"].as_str(), name) {
+        (Some("you"), _) => match by["device"].as_str() {
+            Some(device) => format!("You, from {device}"),
+            None => "You".into(),
+        },
+        (Some("automation"), Some(name)) => format!("Automation “{name}”"),
+        (Some("automation"), None) => "An automation".into(),
+        (Some("scheduled"), _) => "A scheduled message".into(),
+        (Some("handoff"), Some(name)) => format!("Hand-off: {name}"),
+        (Some("handoff"), None) => "A hand-off".into(),
+        (Some("burst"), Some(name)) => format!("Burst: {name}"),
+        (Some("burst"), None) => "Burst mode".into(),
+        (Some("board"), Some(name)) => format!("Task board: {name}"),
+        (Some("board"), None) => "The task board".into(),
+        (Some("chief"), Some(name)) => format!("The Chief ({name})"),
+        (Some("chief"), None) => "The Chief".into(),
+        _ => String::new(),
+    }
+}
+
+/// Their Activity: the bot's turns, the newest first, each opening the Inspector. A filter shows
+/// only yours, or only what started without you (stage 36.2: "what happened while I was away").
 #[component]
 fn ActivityPage(bot: Bot, on_open: EventHandler<i64>) -> Element {
+    let mut only = use_signal(|| "all");
     let id = bot.id.clone();
     let runs = use_resource(move || {
         let id = id.clone();
@@ -419,13 +445,28 @@ fn ActivityPage(bot: Bot, on_open: EventHandler<i64>) -> Element {
                 Some(Err(err)) => rsx! { p { role: "alert", class: "text-[13px] text-danger", "{err}" } },
                 Some(Ok(runs)) if runs.is_empty() => rsx! { p { class: "py-6 text-center text-[13px] text-ink-secondary", "Nothing yet. Each turn {bot.name} takes shows here." } },
                 Some(Ok(runs)) => rsx! {
-                    for run in runs {
+                    div { role: "radiogroup", "aria-label": "Started by", "data-activity-filter": true, class: "mb-2 flex gap-1 rounded-full bg-raised p-1 text-[13px]",
+                        for (value, label) in [("all", "All"), ("you", "By you"), ("others", "Without you")] {
+                            button { key: "{value}", r#type: "button", role: "radio", "aria-checked": "{only() == value}", "data-activity-only": value,
+                                class: if only() == value { "flex-1 rounded-full bg-panel px-3 py-1 font-medium text-ink shadow-sm" } else { "flex-1 rounded-full px-3 py-1 text-ink-secondary" },
+                                onclick: move |_| only.set(value), "{label}" }
+                        }
+                    }
+                    for run in runs.into_iter().filter(|r| match only() {
+                        "you" => r["startedBy"]["kind"] == "you" || r["startedBy"].is_null(),
+                        "others" => !r["startedBy"].is_null() && r["startedBy"]["kind"] != "you",
+                        _ => true,
+                    }) {
                         {
                             let id = run["id"].as_i64().unwrap_or_default();
                             let outcome = run["outcome"].as_str().unwrap_or_default().to_string();
                             let chat = run["chat"].as_str().unwrap_or("New chat").to_string();
                             let tools = run["tools"].as_i64().unwrap_or(0);
                             let mut facts = vec![ago(run["startedAt"].as_str().unwrap_or_default()), took(run["seconds"].as_f64().unwrap_or(0.0))];
+                            let by = started_words(&run["startedBy"]);
+                            if !by.is_empty() {
+                                facts.insert(0, by);
+                            }
                             if tools > 0 {
                                 facts.push(if tools == 1 { "1 tool".into() } else { format!("{tools} tools") });
                             }
@@ -487,6 +528,7 @@ fn Inspector(bot: Bot, run: Option<i64>) -> Element {
                     let model = [run["engine"].as_str().unwrap_or_default(), run["model"].as_str().unwrap_or_default()].iter().filter(|s| !s.is_empty()).cloned().collect::<Vec<_>>().join(" · ");
                     let raw = serde_json::to_string_pretty(&run["events"]).unwrap_or_default();
                     let when = ago(run["startedAt"].as_str().unwrap_or_default());
+                    let by = started_words(&run["startedBy"]);
                     let lines: Vec<(String, &'static str, String)> = run["log"].as_array().cloned().unwrap_or_default().into_iter().map(|l| {
                         let tone = match l["kind"].as_str() {
                             Some("error") => "text-danger",
@@ -507,6 +549,9 @@ fn Inspector(bot: Bot, run: Option<i64>) -> Element {
                             span { class: "shrink-0 text-[12px] text-ink-tertiary", "{when}" }
                         }
                         p { class: "mt-0.5 px-2 text-[12px] text-ink-tertiary", "{model} · {length}" }
+                        if !by.is_empty() {
+                            p { "data-inspector-started-by": true, class: "mt-0.5 px-2 text-[12px] text-ink-tertiary", "Started by {by}" }
+                        }
                         div { role: "tablist", class: "mt-3 flex justify-center",
                             div { class: "flex gap-0.5 rounded-full bg-ink/[0.05] p-[3px]",
                                 for (key, label) in [("log", "Run log"), ("events", "Events"), ("raw", "Raw")] {
@@ -632,6 +677,22 @@ fn Computer(bot: Bot, on_approvals: EventHandler<()>) -> Element {
         if watching() {
             crate::computers::ComputerView { bot_id: bot.id.clone(), name: bot.name.clone(), at_boat, on_close: move |_| watching.set(false) }
         }
+    }
+}
+
+#[cfg(test)]
+mod started_tests {
+    use super::started_words;
+    use serde_json::json;
+
+    #[test]
+    fn what_started_a_run_reads_plainly() {
+        assert_eq!(started_words(&json!({ "kind": "you" })), "You");
+        assert_eq!(started_words(&json!({ "kind": "you", "device": "Moo VIM Work" })), "You, from Moo VIM Work");
+        assert_eq!(started_words(&json!({ "kind": "automation", "name": "Morning inbox" })), "Automation “Morning inbox”");
+        assert_eq!(started_words(&json!({ "kind": "scheduled" })), "A scheduled message");
+        assert_eq!(started_words(&json!({ "kind": "handoff", "name": null })), "A hand-off");
+        assert_eq!(started_words(&serde_json::Value::Null), "");
     }
 }
 

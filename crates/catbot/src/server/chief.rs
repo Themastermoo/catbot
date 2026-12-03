@@ -624,6 +624,7 @@ fn wake(app: &Arc<App>, chief: &Bot, from: &str, text: &str) -> bool {
     let Some(message) = super::turns::save_and_send(app, &conversation.id, crate::store::Role::Person, text, Some(&json!({ "fromCatbot": from }))) else { return false };
     let Some(request_id) = message["id"].as_str().and_then(super::wire::parse_message_id) else { return false };
     let said = format!("{text}{}{}", super::handoffs::untold_note(app, &conversation.id, &chief.id), super::team::untold_note(app, &conversation.id));
+    super::runs::started_by(app, &conversation.id, json!({ "kind": "chief", "name": from }));
     super::turns::start(app.clone(), runner, conversation, request_id, said).is_ok()
 }
 

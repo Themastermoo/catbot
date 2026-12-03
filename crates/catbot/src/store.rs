@@ -362,6 +362,9 @@ pub struct Run {
     pub errors: i64,
     pub cost_usd: Option<f64>,
     pub events: Value,
+    /// What started it (stage 36.2): `{kind, name?, device?}`, kind one of "you", "automation",
+    /// "scheduled", "handoff", "burst", "board", "chief". Null for runs from before.
+    pub started_by: Value,
 }
 
 fn run_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Run> {
@@ -379,6 +382,7 @@ fn run_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Run> {
         errors: r.get(10)?,
         cost_usd: r.get(11)?,
         events: serde_json::from_str(&r.get::<_, String>(12)?).unwrap_or(Value::Array(Vec::new())),
+        started_by: r.get::<_, Option<String>>(13)?.and_then(|s| serde_json::from_str(&s).ok()).unwrap_or(Value::Null),
     })
 }
 
@@ -618,6 +622,12 @@ impl Store {
              CREATE INDEX IF NOT EXISTS messages_held ON messages(id) WHERE detail IS NOT NULL AND json_valid(detail) AND json_extract(detail, '$.held') = 1;
              CREATE INDEX IF NOT EXISTS messages_burst_active ON messages(id) WHERE detail IS NOT NULL AND json_valid(detail) AND json_extract(detail, '$.kind') = 'burst' AND json_extract(detail, '$.state') IN ('running', 'merging');",
         )?;
+        // Added without a new storage format (stage 36), so an older Catbot gone back to still
+        // reads the chats: what started a run, and the audit log.
+        let has_started_by: bool = conn.query_row("SELECT COUNT(*) > 0 FROM pragma_table_info('runs') WHERE name = 'started_by'", [], |r| r.get(0))?;
+        if !has_started_by {
+            conn.execute_batch("ALTER TABLE runs ADD COLUMN started_by TEXT;")?;
+        }
         Ok(Self { conn, home: home.to_path_buf() })
     }
 
@@ -741,9 +751,9 @@ impl Store {
     /// Keeps a turn's run, and only a bot's newest `RUNS_KEPT`.
     pub fn add_run(&self, run: &Run) -> Result<i64, BoxError> {
         self.conn.execute(
-            "INSERT INTO runs (bot_id, conversation_id, turn_id, started_at, ended_at, outcome, engine, model, tools, errors, cost_usd, events)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
-            params![run.bot_id, run.conversation_id, run.turn_id, run.started_at, run.ended_at, run.outcome, run.engine, run.model, run.tools, run.errors, run.cost_usd, run.events.to_string()],
+            "INSERT INTO runs (bot_id, conversation_id, turn_id, started_at, ended_at, outcome, engine, model, tools, errors, cost_usd, events, started_by)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+            params![run.bot_id, run.conversation_id, run.turn_id, run.started_at, run.ended_at, run.outcome, run.engine, run.model, run.tools, run.errors, run.cost_usd, run.events.to_string(), (!run.started_by.is_null()).then(|| run.started_by.to_string())],
         )?;
         let id = self.conn.last_insert_rowid();
         self.conn.execute(
@@ -756,7 +766,7 @@ impl Store {
     /// A bot's runs, the newest first, without their events.
     pub fn runs(&self, bot_id: &str, limit: usize) -> Result<Vec<Run>, BoxError> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, bot_id, conversation_id, turn_id, started_at, ended_at, outcome, engine, model, tools, errors, cost_usd, '[]'
+            "SELECT id, bot_id, conversation_id, turn_id, started_at, ended_at, outcome, engine, model, tools, errors, cost_usd, '[]', started_by
              FROM runs WHERE bot_id = ?1 ORDER BY id DESC LIMIT ?2",
         )?;
         let rows = stmt.query_map(params![bot_id, limit as i64], run_row)?.collect::<Result<_, _>>()?;
@@ -768,7 +778,7 @@ impl Store {
         Ok(self
             .conn
             .query_row(
-                "SELECT id, bot_id, conversation_id, turn_id, started_at, ended_at, outcome, engine, model, tools, errors, cost_usd, events
+                "SELECT id, bot_id, conversation_id, turn_id, started_at, ended_at, outcome, engine, model, tools, errors, cost_usd, events, started_by
                  FROM runs WHERE bot_id = ?1 AND id = ?2",
                 params![bot_id, id],
                 run_row,

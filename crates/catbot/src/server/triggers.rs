@@ -875,6 +875,7 @@ fn begin(app: &Arc<App>, trigger: &Trigger, bot: &crate::store::Bot, conversatio
     let said = format!("{text}{}", super::team::untold_note(app, &conversation.id));
     change(app, &trigger.id, |t| t.runs += 1);
     keep_run(app, &run, added);
+    super::runs::started_by(app, &conversation.id, json!({ "kind": "automation", "name": trigger.name }));
     let (app, run_id, thread, trigger_id) = (app.clone(), run.id.clone(), conversation.id.clone(), trigger.id.clone());
     tokio::spawn(async move {
         let reply = super::turns::run_through(&app, &runner, conversation, request_id, &said, false).await;

@@ -128,6 +128,7 @@ fn check_text(text: &str) -> Result<String, (StatusCode, String)> {
 fn deliver(app: &Arc<App>, item: &Scheduled, late: bool) -> Result<(), (bool, String)> {
     let mut body = json!({ "text": item.text, "threadId": item.thread_id, "scheduled": { "for": item.at, "late": late } });
     body["sendId"] = json!(format!("scheduled-{}", item.id));
+    body["_startedBy"] = json!({ "kind": "scheduled" });
     let sent = match app.with_store(|store| store.channel(&item.bot_id)).flatten() {
         Some(channel) => super::channels::send(app, channel, body),
         None => match app.with_store(|store| store.bot_by_id(&item.bot_id)).flatten() {

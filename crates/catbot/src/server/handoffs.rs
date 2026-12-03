@@ -252,6 +252,7 @@ pub async fn after_reply(app: &Arc<App>, owner: &Bot, thread: &str, request_id: 
              learned and what happens next. Don't hand off again in this reply.)",
             heard.join("\n\n")
         );
+        super::runs::started_by(app, &conversation.id, json!({ "kind": "handoff", "name": "answers coming back" }));
         if let Err(err) = turns::run_through(app, &bot, conversation, request_id, &cue, false).await {
             eprintln!("catbot: {} couldn't report back: {err}", owner.name);
         }
@@ -410,6 +411,7 @@ async fn speak_in_room(app: &Arc<App>, bot: &Bot, channel: &str, room: &str, cue
     }
     let conversation = app.with_store(|store| store.conversation(room)).flatten()?;
     let last = app.with_store(|store| store.messages(room, 1)).and_then(|m| m.last().map(|m| m.id))?;
+    super::runs::started_by(app, &conversation.id, json!({ "kind": "handoff", "name": "team chat" }));
     let reply = turns::run_through(app, &runner, conversation, last, cue, false).await.ok().flatten();
     app.announce_bot(channel);
     reply
@@ -461,6 +463,7 @@ async fn in_direct_chat(app: &Arc<App>, owner: &Bot, target: &Bot, thread: &str,
         bot.mode = freer(bot.mode, Some(level));
         let (runner, guest) = if speaker.id == target.id { (bot, false) } else { (in_direct(bot, &target.name), true) };
         app.announce_bot(&target.id);
+        super::runs::started_by(app, &conversation.id, json!({ "kind": "handoff", "name": last_name }));
         let reply = turns::run_through(app, &runner, conversation.clone(), last_id, &cue, guest).await.ok().flatten();
         replies += 1;
         let Some(reply) = reply.filter(|r| !r.trim().is_empty()) else { break };
@@ -593,6 +596,7 @@ pub async fn follow(app: &Arc<App>, key: &str, thread: &str, request_id: i64, mu
             }
         };
         first = false;
+        super::runs::started_by(app, &conversation.id, json!({ "kind": "handoff", "name": turn.from.as_ref().map(|(name, _)| name.clone()) }));
         let reply = match turns::run_through(app, &runner, conversation, request_id, &cue, guest).await {
             Ok(reply) => reply,
             Err(err) => {

@@ -327,6 +327,7 @@ async fn part(app: &Arc<App>, bot: Bot, conversation: crate::store::Conversation
     let note = turns::save_and_send(app, &conversation.id, Role::Note, &format!("Part of a burst: {}", title_of(item)), Some(&json!({ "burstPart": true })))
         .ok_or("Catbot couldn't start it")?;
     let asked = note["id"].as_str().and_then(wire::parse_message_id).ok_or("Catbot couldn't start it")?;
+    super::runs::started_by(app, &conversation.id, json!({ "kind": "burst", "name": title_of(item) }));
     match turns::run_through(app, &bot, conversation, asked, opening, false).await {
         Ok(Some(text)) if !text.trim().is_empty() => Ok(text),
         Ok(_) => Err("it ended without a result".into()),
@@ -371,6 +372,7 @@ async fn merge(app: &Arc<App>, thread: &str, card: i64, detail: &Value, bot_id: 
     let (Some(bot), Some(conversation)) = (app.with_store(|store| store.bot_by_id(bot_id)).flatten(), app.with_store(|store| store.conversation(thread)).flatten()) else {
         return;
     };
+    super::runs::started_by(app, &conversation.id, json!({ "kind": "burst", "name": "merging the parts" }));
     if let Err(why) = turns::run_through(app, &bot, conversation, card, &merge_prompt(&detail), false).await {
         // Couldn't write it: the parts go in as they came.
         let parts: Vec<String> = detail["parts"].as_array().into_iter().flatten().filter(|p| p["state"] == "done").map(|p| format!("**{}**\n\n{}", p["title"].as_str().unwrap_or_default(), p["result"].as_str().unwrap_or_default())).collect();

@@ -413,6 +413,7 @@ async fn a_turn_streams_asks_and_is_kept() {
     let run = &runs["runs"][0];
     assert_eq!((run["outcome"].as_str(), run["tools"].as_i64(), run["threadId"].as_str()), (Some("done"), Some(1), Some(thread.as_str())));
     assert!(run.get("events").is_none(), "the list leaves the events out");
+    assert_eq!(run["startedBy"], json!({ "kind": "you" }), "a message typed at home is the person's (stage 36.2)");
     let (_, one) = s.call("GET", &format!("/api/bots/{bot}/runs/{}", run["id"]), None).await;
     let log: Vec<&str> = one["run"]["log"].as_array().unwrap().iter().filter_map(|l| l["text"].as_str()).collect();
     assert!(log.contains(&"Asked you: Bash echo hi"), "{log:?}");
@@ -1065,6 +1066,9 @@ async fn devices_pair_at_home_and_reach_catbot_from_away() {
     let (status, _) = s.away(Some(&key), "POST", &format!("/api/bots/{bot}/messages"), Some(json!({ "text": "hello from away", "threadId": thread }))).await;
     assert_eq!(status, 202);
     until(&mut events, "a turn finishing", |f| f["kind"] == "runtime" && f["event"]["type"] == "turn.completed").await;
+    // A message from away is the person's, from that device; a body can't claim otherwise (stage 36.2).
+    let (_, runs) = s.call("GET", &format!("/api/bots/{bot}/runs"), None).await;
+    assert_eq!(runs["runs"][0]["startedBy"], json!({ "kind": "you", "device": "Moo's phone" }), "{runs}");
     assert!(
         tokio::time::timeout(Duration::from_millis(500), async {
             loop {
@@ -3398,6 +3402,10 @@ async fn a_schedule_runs_its_bot_in_the_trigger_s_own_chat() {
     }
     let done = done.expect("the run finished");
     assert_eq!((done["status"].as_str(), done["source"].as_str(), done["threadId"].as_str()), (Some("done"), Some("schedule"), Some(chat.as_str())), "{done}");
+    // The bot's own run says the automation started it (stage 36.2).
+    let (_, runs) = s.call("GET", &format!("/api/bots/{scout}/runs"), None).await;
+    let by = runs["runs"].as_array().unwrap().iter().find(|r| r["threadId"] == chat.as_str()).map(|r| r["startedBy"].clone());
+    assert_eq!(by, Some(json!({ "kind": "automation", "name": "Morning inbox" })), "{runs}");
     assert!(done["output"].as_str().is_some_and(|o| !o.is_empty()));
     // Its result is news in the Inbox.
     let (_, inbox) = s.call("GET", "/api/inbox", None).await;

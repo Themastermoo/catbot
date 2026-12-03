@@ -27,6 +27,8 @@ const LONGEST_TEXT: usize = 6000;
 pub struct Recorder {
     started: Instant,
     started_at: String,
+    /// What started the turn (stage 36.2).
+    pub by: Value,
     inner: Mutex<Kept>,
 }
 
@@ -44,7 +46,7 @@ impl Default for Recorder {
 
 impl Recorder {
     pub fn new() -> Recorder {
-        Recorder { started: Instant::now(), started_at: chrono::Local::now().to_rfc3339(), inner: Mutex::new(Kept::default()) }
+        Recorder { started: Instant::now(), started_at: chrono::Local::now().to_rfc3339(), by: Value::Null, inner: Mutex::new(Kept::default()) }
     }
 
     /// Keeps a copy of a frame of the turn (the event inside the runtime frame).
@@ -99,6 +101,7 @@ impl Recorder {
             errors: errors as i64,
             cost_usd,
             events: Value::Array(events),
+            started_by: self.by.clone(),
             ..Run::default()
         };
         // (A store that fails says so itself.)
@@ -172,7 +175,19 @@ fn shown(run: &Run, title: Option<&str>) -> Value {
         "tools": run.tools,
         "errors": run.errors,
         "costUsd": run.cost_usd,
+        "startedBy": run.started_by,
     })
+}
+
+/// Says what starts the next turn in a chat (stage 36.2), for its run and the audit log: called
+/// just before the turn begins. A turn nobody named is the person's.
+pub fn started_by(app: &App, thread: &str, by: Value) {
+    app.started_by.lock().unwrap_or_else(|e| e.into_inner()).insert(thread.to_string(), by);
+}
+
+/// What started this chat's turn, taken as it begins.
+pub fn take_started_by(app: &App, thread: &str) -> Value {
+    app.started_by.lock().unwrap_or_else(|e| e.into_inner()).remove(thread).unwrap_or_else(|| json!({ "kind": "you" }))
 }
 
 /// `GET /api/bots/:id/runs` and `/runs/:run`.

@@ -60,7 +60,11 @@ fn unauthorized() -> Response {
     respond(Err((StatusCode::UNAUTHORIZED, "this device isn't paired with Catbot".into())))
 }
 
-async fn dispatch(State(app): State<Arc<App>>, req: Request) -> Response {
+/// A request from a paired device away from home, by its name (stage 36.2).
+#[derive(Clone)]
+pub struct Away(pub String);
+
+async fn dispatch(State(app): State<Arc<App>>, mut req: Request) -> Response {
     let path = req.uri().path().to_string();
     let method = req.method().clone();
     let segments: Vec<&str> = path.trim_start_matches('/').split('/').collect();
@@ -80,6 +84,7 @@ async fn dispatch(State(app): State<Arc<App>>, req: Request) -> Response {
         return super::hooks::receive(&app, &id, &rest, req).await;
     }
     let Some(device) = device(&app, &req) else { return unauthorized() };
+    req.extensions_mut().insert(Away(device.name.clone()));
     if home_too(segments.as_slice(), &method) {
         return super::dispatch(State(app), req).await;
     }
