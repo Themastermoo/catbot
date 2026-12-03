@@ -46,7 +46,10 @@ pub const WIDTH: i64 = 1280;
 pub const HEIGHT: i64 = 800;
 /// How much of a command's output a bot reads back, from the end.
 const MOST_OUTPUT: usize = 30_000;
-const TOOLS: [&str; 4] = ["computer_run", "computer_screen", "computer_open", "secret_to_file"];
+const TOOLS: [&str; 5] = ["computer_run", "computer_screen", "computer_open", "secret_to_file", "computer_ask_help"];
+
+/// How long a bot waits for the person to hand its computer back before carrying on without it.
+const MOST_HELD: Duration = Duration::from_secs(2 * 60 * 60);
 
 /// A bot's computer, kept in the settings as `computers`: bot id → this.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -112,6 +115,8 @@ async fn is_on(app: &App, bot_id: &str) -> bool {
 #[derive(Default)]
 pub struct Computers {
     inner: Mutex<Inner>,
+    /// Woken when the person hands a computer back (stage 36.3).
+    handed_back: tokio::sync::Notify,
 }
 
 #[derive(Default)]
@@ -131,6 +136,10 @@ struct Live {
     problem: Option<String>,
     last_used: Option<Instant>,
     viewers: usize,
+    /// The person has the computer (stage 36.3): the bot is paused until it's handed back.
+    held: bool,
+    /// Why the bot asked for help, when it did.
+    help: Option<String>,
 }
 
 impl Computers {
@@ -554,6 +563,74 @@ fn about(e: &Entry) -> String {
     format!("your own computer: {what}. It's yours alone: none of the person's files are on it, and nothing you do on it needs asking. The person can watch it live.")
 }
 
+// ---- handing over (stage 36.3) ------------------------------------------------------------
+
+/// `{held, helpReason}` for the bot list's `computerControl`.
+pub fn control(app: &App, bot_id: &str) -> Value {
+    app.computers.with(|inner| match inner.boxes.get(bot_id) {
+        Some(live) => json!({ "held": live.held, "helpReason": live.help }),
+        None => json!({ "held": false, "helpReason": null }),
+    })
+}
+
+/// Whether the person has this bot's computer.
+pub fn is_held(app: &App, bot_id: &str) -> bool {
+    app.computers.with(|inner| inner.boxes.get(bot_id).is_some_and(|live| live.held))
+}
+
+/// The person takes the computer (with the bot's reason, when it asked) or hands it back.
+pub fn set_held(app: &App, bot_id: &str, held: bool, help: Option<String>) {
+    app.computers.with_box(bot_id, |live| {
+        live.held = held;
+        live.help = if held { help } else { None };
+        if held {
+            live.last_used = Some(Instant::now());
+        }
+    });
+    if !held {
+        app.computers.handed_back.notify_waiters();
+    }
+    app.hub.send(json!({ "kind": "computers" }));
+    app.announce_bot(bot_id);
+}
+
+/// Waits while the person has the computer (Moo's choice: the bot is paused entirely). False
+/// when it wasn't handed back in `MOST_HELD`.
+pub async fn wait_while_held(app: &App, bot_id: &str) -> bool {
+    let until = Instant::now() + MOST_HELD;
+    loop {
+        let back = app.computers.handed_back.notified();
+        if !is_held(app, bot_id) {
+            return true;
+        }
+        let left = until.saturating_duration_since(Instant::now());
+        if left.is_zero() || tokio::time::timeout(left, back).await.is_err() {
+            return !is_held(app, bot_id);
+        }
+    }
+}
+
+/// `computer_ask_help`: the bot is stuck (a login, a two-step code, a CAPTCHA) and asks the
+/// person to take over; it waits until the computer is handed back.
+async fn ask_help(app: &Arc<App>, grant: &Grant, args: &Value) -> Value {
+    let reason = args["reason"].as_str().map(str::trim).filter(|r| !r.is_empty()).unwrap_or("it's stuck").to_string();
+    let name = app.with_store(|store| store.bot_by_id(&grant.bot_id)).flatten().map(|b| b.name).unwrap_or_else(|| "The bot".into());
+    set_held(app, &grant.bot_id, true, Some(reason.clone()));
+    super::turns::save_and_send(
+        app,
+        &grant.thread,
+        crate::store::Role::Note,
+        &format!("{name} asks you to take over its computer: {reason}. Open its computer, do what's needed, then press Hand back. {name} waits until then."),
+        Some(&json!({ "computerHelp": true, "botId": grant.bot_id })),
+    );
+    if wait_while_held(app, &grant.bot_id).await {
+        json!({ "text": "The person handed the computer back. Take a screenshot to see where things stand before going on." })
+    } else {
+        set_held(app, &grant.bot_id, false, None);
+        json!({ "text": "Nobody took over in 2 hours. Carry on without it if you can, or tell the person what's needed and stop.", "isError": true })
+    }
+}
+
 pub fn tools_for(app: &App, bot_id: &str) -> Vec<Value> {
     let Some(e) = entry(app, bot_id) else { return Vec::new() };
     let about = about(&e);
@@ -600,6 +677,15 @@ pub fn tools_for(app: &App, bot_id: &str) -> Vec<Value> {
             },
         }),
         json!({
+            "name": "computer_ask_help",
+            "description": format!("Ask the person to take over {about} when you're stuck at something only they should do: a sign-in, a two-step code, a CAPTCHA, a payment or a choice that's theirs. Never try to get past a CAPTCHA yourself. You wait, paused, until they hand it back; then take a screenshot."),
+            "inputSchema": {
+                "type": "object",
+                "properties": { "reason": { "type": "string", "description": "What they need to do, in a few words: \"sign in to GitHub\", \"enter the code sent to their phone\"" } },
+                "required": ["reason"],
+            },
+        }),
+        json!({
             "name": "computer_open",
             "description": format!("Open a web address in the browser on {about}"),
             "inputSchema": {
@@ -617,6 +703,9 @@ pub fn knows(name: &str) -> bool {
 
 /// A tool call: `{ text, image?, isError? }` for `/api/bot-tools/call`.
 pub async fn call(app: &Arc<App>, grant: &Grant, name: &str, args: &Value) -> Value {
+    if name == "computer_ask_help" {
+        return ask_help(app, grant, args).await;
+    }
     match use_computer(app, grant, name, args).await {
         Ok((text, Some(jpeg))) => {
             use base64::Engine;
@@ -961,7 +1050,7 @@ async fn shown(app: &App, bot_id: &str, entry: &Entry) -> Value {
         None if is_on(app, bot_id).await => "on",
         None => "off",
     };
-    json!({ "botId": bot_id, "kind": entry.kind, "since": entry.since, "state": state, "problem": live.problem, "watching": live.viewers })
+    json!({ "botId": bot_id, "kind": entry.kind, "since": entry.since, "state": state, "problem": live.problem, "watching": live.viewers, "held": live.held, "helpReason": live.help })
 }
 
 /// Where a bot's screen is watched: Catbot's own view for a container, Boat's for Boat.
@@ -1062,6 +1151,12 @@ pub async fn route(app: &Arc<App>, method: &Method, rest: &[&str], body: Option<
         (&Method::GET, [bot_id, "view", how]) => {
             let url = view(app, bot_id, *how == "use").await.map_err(bad)?;
             Ok((StatusCode::OK, json!({ "url": url })))
+        }
+        // The person takes the computer, or hands it back (stage 36.3).
+        (&Method::POST, [bot_id, action @ ("take" | "hand-back")]) => {
+            let e = entry(app, bot_id).ok_or_else(|| bad("this bot has no computer"))?;
+            set_held(app, bot_id, *action == "take", None);
+            Ok((StatusCode::OK, json!({ "computer": shown(app, bot_id, &e).await })))
         }
         (&Method::POST, [bot_id, action]) => {
             let e = entry(app, bot_id).ok_or_else(|| bad("this bot has no computer"))?;

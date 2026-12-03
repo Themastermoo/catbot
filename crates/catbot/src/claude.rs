@@ -544,6 +544,8 @@ pub async fn start(turn: &Turn) -> std::io::Result<Running> {
     if crate::engines::claude_subscription() {
         command.env_remove("ANTHROPIC_API_KEY");
     }
+    // A tool may wait while the person has the bot's computer (stage 36.3).
+    command.env("MCP_TOOL_TIMEOUT", (crate::catbot_tools::TOOL_WAIT_SECONDS * 1000).to_string());
     // No console window flashing up for each turn on Windows.
     #[cfg(windows)]
     command.creation_flags(0x0800_0000);

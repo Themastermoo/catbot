@@ -29,6 +29,9 @@ impl Access {
     }
 }
 
+/// The longest a tool call may take, waiting included: two hours and ten minutes.
+pub const TOOL_WAIT_SECONDS: u64 = 2 * 60 * 60 + 10 * 60;
+
 fn client() -> &'static reqwest::Client {
     crate::http::client()
 }
@@ -61,7 +64,9 @@ pub struct Reply {
 pub async fn reply(access: &Access, name: &str, arguments: &Value) -> Reply {
     let sent = client()
         .post(format!("{}/api/bot-tools/call", access.url))
-        .timeout(std::time::Duration::from_secs(180))
+        // Long enough for a bot paused while the person has its computer (stage 36.3: up to two
+        // hours); each tool keeps its own, shorter limit on the work itself.
+        .timeout(std::time::Duration::from_secs(TOOL_WAIT_SECONDS))
         .header(KEY_HEADER, &access.key)
         .json(&json!({ "name": name, "arguments": arguments }))
         .send()

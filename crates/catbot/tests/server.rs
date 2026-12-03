@@ -4476,6 +4476,31 @@ async fn computers() {
     assert!(reply(&s, &mut events, r#"catbot-tool: computer_screen {"action": "click", "x": 5000, "y": 20}"#).await.starts_with("ERROR: (x, y) is off the screen"));
     assert!(reply(&s, &mut events, r#"catbot-tool: computer_open {"url": "https://example.com"}"#).await.starts_with("Opened https://example.com"));
 
+    // Stage 36.3: the bot asks the person to take over and waits, paused, until handed back.
+    let control = async |s: &Setup| -> Value { s.call("GET", "/api/bots", None).await.1["computerControl"][&scout].clone() };
+    assert_eq!(control(&s).await, json!({ "held": false, "helpReason": null }));
+    s.call("POST", &format!("/api/bots/{scout}/messages"), Some(json!({ "text": r#"catbot-tool: computer_ask_help {"reason": "sign in to GitHub"}"# }))).await;
+    let asked = until(&mut events, "the ask", |f| f["kind"] == "message" && f["message"]["tool"]["name"].as_str().is_some_and(|t| t.contains("asks you to take over its computer"))).await;
+    assert!(asked["message"]["tool"]["name"].as_str().unwrap().contains("sign in to GitHub"), "{asked}");
+    assert_eq!(control(&s).await, json!({ "held": true, "helpReason": "sign in to GitHub" }));
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert_eq!(control(&s).await["held"], true, "still waiting for the person");
+    let (status, back) = s.call("POST", &format!("/api/computers/{scout}/hand-back"), None).await;
+    assert_eq!((status, back["computer"]["held"].as_bool()), (200, Some(false)), "{back}");
+    let said = until(&mut events, "reply", |f| f["kind"] == "message" && f["message"]["role"] == "bot" && f["message"]["kind"] == "text").await;
+    assert!(said["message"]["text"].as_str().unwrap().contains("handed the computer back"), "{said}");
+    until(&mut events, "done", |f| runtime(f, "turn.completed")).await;
+    // Taken without being asked: the bot's next step waits until it's handed back.
+    let (_, taken) = s.call("POST", &format!("/api/computers/{scout}/take"), None).await;
+    assert_eq!(taken["computer"]["held"], true);
+    s.call("POST", &format!("/api/bots/{scout}/messages"), Some(json!({ "text": r#"catbot-tool: computer_run {"command": "echo after"}"# }))).await;
+    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+    assert!(!ran().iter().any(|l| l.iter().any(|a| a.contains("echo after"))), "nothing runs while the person has it");
+    s.call("POST", &format!("/api/computers/{scout}/hand-back"), None).await;
+    until(&mut events, "the command's output, once handed back", |f| f["kind"] == "message" && f["message"]["role"] == "bot" && f["message"]["text"].as_str().is_some_and(|t| t.contains("--- output ---\nafter"))).await;
+    until(&mut events, "done", |f| runtime(f, "turn.completed")).await;
+    assert!(ran().iter().any(|l| l.iter().any(|a| a.contains("echo after"))));
+
     // The live view: its files from Catbot itself, and the screen carried to the box.
     let client = Client::builder(TokioExecutor::new()).build_http::<Full<Bytes>>();
     let get = async |path: &str| -> (u16, String) {

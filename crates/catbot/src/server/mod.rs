@@ -873,7 +873,8 @@ async fn list_bots(app: &Arc<App>, req: Request) -> Response {
     });
     for bot in ours.unwrap_or_default() {
         if let Some(control) = list["computerControl"].as_object_mut() {
-            control.insert(bot["id"].as_str().unwrap_or_default().to_string(), json!({ "held": false, "helpReason": null }));
+            let id = bot["id"].as_str().unwrap_or_default().to_string();
+            control.insert(id.clone(), computers::control(app, &id));
         }
         if let Some(bots) = list["bots"].as_array_mut() {
             bots.push(bot);
@@ -899,7 +900,11 @@ fn catbot_bots(app: &Arc<App>, req: &Request) -> Response {
     let bots = ours.unwrap_or_default();
     let control: serde_json::Map<String, Value> = bots
         .iter()
-        .map(|b| (b["id"].as_str().unwrap_or_default().to_string(), json!({ "held": false, "helpReason": null })))
+        .map(|b| {
+            let id = b["id"].as_str().unwrap_or_default().to_string();
+            let control = computers::control(app, &id);
+            (id, control)
+        })
         .collect();
     let list = json!({ "bots": bots, "botQueuedMessages": {}, "sections": [], "groups": [], "computerControl": control });
     (StatusCode::OK, [(header::CONTENT_TYPE, "application/json")], list.to_string()).into_response()

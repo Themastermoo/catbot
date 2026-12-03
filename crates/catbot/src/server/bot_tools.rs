@@ -79,6 +79,10 @@ pub async fn route(app: &Arc<App>, call: bool, req: Request) -> Answer {
     if !tools_for(app, &grant.bot_id).iter().any(|t| t["name"] == name) {
         return Ok((StatusCode::OK, json!({ "text": format!("There's no Catbot tool called {name} for this bot."), "isError": true })));
     }
+    // The person has the bot's computer (stage 36.3): every tool waits until it's handed back.
+    if name != "computer_ask_help" && super::computers::is_held(app, &grant.bot_id) && !super::computers::wait_while_held(app, &grant.bot_id).await {
+        return Ok((StatusCode::OK, json!({ "text": "The person still has your computer after 2 hours. Stop here and tell them where you got to.", "isError": true })));
+    }
     // A bot's own computer: free inside its box, and a screenshot comes back as a picture.
     if super::computers::knows(name) {
         return Ok((StatusCode::OK, super::computers::call(app, &grant, name, &args).await));

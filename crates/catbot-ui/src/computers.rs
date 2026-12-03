@@ -284,10 +284,53 @@ pub fn ComputersSettings() -> Element {
 }
 
 /// A bot's screen, live: watched by default, or used ("Let me use it"). Catbot gives the
-/// address: its own view for a computer here, Boat's for one there.
+/// address: its own view for a computer here, Boat's for one there. Using it takes the computer
+/// from the bot, which is paused until it's handed back (stage 36.3); a bot that asked for help
+/// opens straight into using it.
 #[component]
 pub fn ComputerView(bot_id: String, name: String, at_boat: bool, on_close: EventHandler<()>) -> Element {
     let mut use_it = use_signal(|| false);
+    // Whether the person has it, and why the bot asked.
+    let mut control = use_signal(|| (false, None::<String>));
+    let id = bot_id.clone();
+    use_future(move || {
+        let id = id.clone();
+        async move {
+            loop {
+                if let Ok(list) = api::get("/api/computers").await
+                    && let Some(me) = list["bots"].as_array().into_iter().flatten().find(|b| b["botId"] == id.as_str())
+                {
+                    let held = me["held"] == true;
+                    let reason = me["helpReason"].as_str().map(str::to_string);
+                    if held && !*use_it.peek() {
+                        use_it.set(true);
+                    }
+                    if *control.peek() != (held, reason.clone()) {
+                        control.set((held, reason));
+                    }
+                }
+                crate::events::pause(2_000).await;
+            }
+        }
+    });
+    let hand = {
+        let id = bot_id.clone();
+        move |take: bool| {
+            let id = id.clone();
+            use_it.set(take);
+            control.with_mut(|c| {
+                c.0 = take;
+                if !take {
+                    c.1 = None;
+                }
+            });
+            spawn(async move {
+                let _ = api::call("POST", &format!("/api/computers/{id}/{}", if take { "take" } else { "hand-back" }), None).await;
+            });
+        }
+    };
+    let mut hand_switch = hand.clone();
+    let mut hand_button = hand;
     let mut url = use_signal(|| None::<Result<Option<String>, String>>);
     let id = bot_id.clone();
     use_effect(move || {
@@ -328,7 +371,7 @@ pub fn ComputerView(bot_id: String, name: String, at_boat: bool, on_close: Event
                         }
                     }
                     label { class: "flex items-center gap-2 text-[13px] text-ink-secondary",
-                        crate::settings::Switch { checked: use_it(), disabled: false, label: "Let me use it".to_string(), on_toggle: move |_| use_it.toggle() }
+                        crate::settings::Switch { checked: use_it(), disabled: false, label: "Let me use it".to_string(), on_toggle: move |_| hand_switch(!use_it()) }
                         "Let me use it"
                     }
                     button {
@@ -337,6 +380,18 @@ pub fn ComputerView(bot_id: String, name: String, at_boat: bool, on_close: Event
                         class: "flex size-8 items-center justify-center rounded-md text-ink-secondary hover:bg-control hover:text-ink",
                         onclick: move |_| on_close.call(()),
                         "×"
+                    }
+                }
+                if control().0 {
+                    div { role: "status", "data-computer-held": true, class: "flex items-center gap-3 rounded-lg bg-warning/15 px-3 py-2 text-[13px] text-ink",
+                        span { class: "min-w-0 flex-1",
+                            if let Some(reason) = control().1 {
+                                span { class: "font-medium", "{name} asks you to: {reason}. " }
+                            }
+                            "You have the computer; {name} is paused until you hand it back."
+                        }
+                        button { r#type: "button", "data-computer-hand-back": true, class: "shrink-0 rounded-full bg-accent px-3 py-1 text-[13px] font-semibold text-white hover:opacity-90",
+                            onclick: move |_| hand_button(false), "Hand back to {name}" }
                     }
                 }
                 match url() {
@@ -359,7 +414,7 @@ pub fn ComputerView(bot_id: String, name: String, at_boat: bool, on_close: Event
                     },
                 }
                 p { class: "text-[12px] text-ink-tertiary",
-                    if use_it() { "Your clicks and typing go to the bot's computer. The bot can see what you do." } else { "Watching only: your clicks don't reach it." }
+                    if use_it() { "Your clicks and typing go to the bot's computer, and the bot waits. It can see what you did once you hand it back." } else { "Watching only: your clicks don't reach it." }
                 }
             }
         }
