@@ -4462,7 +4462,7 @@ async fn computers() {
     }
     assert_eq!((on["image"].as_str(), on["bots"][0]["state"].as_str()), (Some("ready"), Some("on")), "{on}");
     let lines = ran();
-    assert!(lines.iter().any(|l| l[0] == "build" && l[2] == "catbot-computer:1"), "{lines:?}");
+    assert!(lines.iter().any(|l| l[0] == "build" && l[2] == "catbot-computer:2"), "{lines:?}");
     let run = lines.iter().find(|l| l[0] == "run").unwrap();
     assert!(run.contains(&"127.0.0.1::6080".to_string()) && !run.iter().any(|a| a == "-v" || a.starts_with("--volume") || a == "--privileged"), "nothing of the person's goes in: {run:?}");
 
@@ -4542,6 +4542,55 @@ async fn computers() {
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         assert_eq!(state_of(&s).await["bots"][0]["watching"], 1);
     }
+
+    // Stage 36.4: its way to the internet. Listed sites remake it behind a gate, its home kept.
+    let box_name = catbot::server::computers::container(&scout);
+    let state_file = || serde_json::from_str::<Value>(&std::fs::read_to_string(&state).unwrap()).unwrap();
+    let (status, bad_site) = s.call("PUT", &format!("/api/computers/{scout}"), Some(json!({ "sites": ["not a site"] }))).await;
+    assert_eq!(status, 400, "{bad_site}");
+    let made_before = ran().len();
+    let (_, set) = s.call("PUT", &format!("/api/computers/{scout}"), Some(json!({ "network": "listed", "sites": ["GitHub.com", "https://docs.rs/serde", "github.com"] }))).await;
+    assert_eq!((set["computer"]["network"].as_str(), set["computer"]["sites"].clone()), (Some("listed"), json!(["github.com", "docs.rs"])), "{set}");
+    // It was on: it's made again at once.
+    let settle = async |s: &Setup| {
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        for _ in 0..100 {
+            if state_of(s).await["bots"][0]["state"] == "on" {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        panic!("it didn't come back on");
+    };
+    settle(&s).await;
+    let lines: Vec<Vec<String>> = ran().into_iter().skip(made_before).collect();
+    let at = |want: &dyn Fn(&Vec<String>) -> bool| lines.iter().position(want).unwrap_or_else(|| panic!("missing step in {lines:#?}"));
+    let kept = at(&|l| l[0] == "cp" && l[1] == format!("{box_name}:/home/bot"));
+    let removed = at(&|l| l.starts_with(&["rm".to_string(), "-f".to_string()]) && l[2] == box_name);
+    let made_net = at(&|l| l.starts_with(&["network".to_string(), "create".to_string(), "--internal".to_string()]));
+    let gate = at(&|l| l[0] == "run" && l.contains(&format!("{box_name}-gate")) && l.contains(&"CATBOT_SITES=github.com,docs.rs".to_string()) && l.ends_with(&["python3".to_string(), "/usr/local/bin/catbot-gate".to_string()]));
+    let joined = at(&|l| l.starts_with(&["network".to_string(), "connect".to_string(), "--alias".to_string(), "gate".to_string()]));
+    let remade = at(&|l| l[0] == "run" && l.contains(&box_name) && l.contains(&"--network".to_string()) && l.contains(&"HTTPS_PROXY=http://gate:3128".to_string()) && !l.iter().any(|a| a == "-p"));
+    let back = at(&|l| l[0] == "cp" && l.last() == Some(&format!("{box_name}:/home/bot")));
+    assert!(kept < removed && made_net < gate && gate < joined && removed < remade && remade < back, "in order: {lines:#?}");
+    assert_eq!(state_file()["boxes"][&box_name]["restored"], json!(["notes.txt"]), "its files are back");
+    assert!(reply(&s, &mut events, r#"catbot-tool: computer_run {"command": "echo behind"}"#).await.contains("behind"));
+    let (_, tools) = s.call("GET", "/api/computers", None).await;
+    assert_eq!(tools["bots"][0]["network"], "listed");
+    // Offline: the gate lets nothing out. Open again: no gate, no network of its own.
+    let before = ran().len();
+    s.call("PUT", &format!("/api/computers/{scout}"), Some(json!({ "network": "offline" }))).await;
+    settle(&s).await;
+    assert!(reply(&s, &mut events, r#"catbot-tool: computer_run {"command": "echo offline"}"#).await.contains("offline"));
+    assert!(ran().iter().skip(before).any(|l| l[0] == "run" && l.contains(&"CATBOT_SITES=".to_string())), "{:#?}", ran());
+    let before = ran().len();
+    s.call("PUT", &format!("/api/computers/{scout}"), Some(json!({ "network": "open" }))).await;
+    settle(&s).await;
+    assert!(reply(&s, &mut events, r#"catbot-tool: computer_run {"command": "echo open"}"#).await.contains("open"));
+    let lines: Vec<Vec<String>> = ran().into_iter().skip(before).collect();
+    assert!(lines.iter().any(|l| l[0] == "run" && l.contains(&box_name) && l.contains(&"-p".to_string()) && !l.contains(&"--network".to_string())), "{lines:#?}");
+    assert!(lines.iter().any(|l| l.starts_with(&["network".to_string(), "rm".to_string()])), "{lines:#?}");
+    assert_eq!(state_file()["networks"], json!([]));
 
     // Secrets (17.3): only for a bot the person ticks, and the value goes in unseen.
     let op_log = s._dir.path().join("op.log");

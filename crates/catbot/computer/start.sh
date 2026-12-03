@@ -11,7 +11,10 @@ websockify 6080 localhost:5900 >/dev/null 2>&1 &
 # A browser stopped with the box isn't a crash: no "Restore pages?" next time.
 prefs="$HOME/.config/chromium/Default/Preferences"
 [ -f "$prefs" ] && sed -i 's/"exited_cleanly":false/"exited_cleanly":true/; s/"exit_type":"[A-Za-z]*"/"exit_type":"Normal"/' "$prefs"
-chromium --no-sandbox --test-type --no-first-run --no-default-browser-check --hide-crash-restore-bubble --start-maximized about:blank >/dev/null 2>&1 &
+# Behind the gate (listed sites only, or offline: stage 36.4), the browser goes through it.
+proxy=""
+[ -n "$HTTP_PROXY" ] && proxy="--proxy-server=$HTTP_PROXY"
+chromium --no-sandbox --test-type --no-first-run --no-default-browser-check --hide-crash-restore-bubble --start-maximized $proxy about:blank >/dev/null 2>&1 &
 # Stopping the box closes the browser properly first.
 trap 'pkill -TERM chromium; sleep 2; exit 0' TERM INT
 sleep infinity &

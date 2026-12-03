@@ -13,7 +13,7 @@ def load():
     try:
         return json.load(open(os.environ["FAKE_ENGINE_STATE"]))
     except Exception:
-        return {"built": False, "boxes": {}}
+        return {"built": False, "boxes": {}, "networks": []}
 
 def save(state):
     json.dump(state, open(os.environ["FAKE_ENGINE_STATE"], "w"))
@@ -61,6 +61,7 @@ if os.environ.get("FAKE_ENGINE_LOG"):
         log.write(json.dumps(args) + "\n")
 state = load()
 boxes = state["boxes"]
+networks = state.setdefault("networks", [])
 
 def flag_value(name):
     return args[args.index(name) + 1] if name in args else None
@@ -73,11 +74,35 @@ elif cmd == "build":
     state["built"] = True
 elif cmd == "create":
     if not state["built"]: sys.exit("no such image")
+elif cmd == "network":
+    # Networks (stage 36.4): made, joined, taken away.
+    sub, name = args[1], args[-1]
+    if sub == "inspect":
+        sys.exit(0 if name in networks else 1)
+    elif sub == "create":
+        if name in networks: sys.exit("network exists")
+        networks.append(name)
+    elif sub == "connect":
+        if args[-2] not in networks or name not in boxes: sys.exit("no such network or container")
+        boxes[name].setdefault("joined", []).append(args[-2])
+    elif sub == "rm":
+        if name in networks: networks.remove(name)
 elif cmd == "cp":
-    dest = args[-1]
-    os.makedirs(os.path.join(dest, "core"))
-    open(os.path.join(dest, "vnc.html"), "w").write("<html>fake view</html>")
-    open(os.path.join(dest, "core", "rfb.js"), "w").write("// fake")
+    src, dest = args[1], args[-1]
+    if src.endswith(":/usr/share/novnc"):
+        os.makedirs(os.path.join(dest, "core"))
+        open(os.path.join(dest, "vnc.html"), "w").write("<html>fake view</html>")
+        open(os.path.join(dest, "core", "rfb.js"), "w").write("// fake")
+    elif ":" in src.split("/")[0]:
+        # Out of a box: its home folder, with something in it.
+        if src.split(":")[0] not in boxes: sys.exit("no such container")
+        os.makedirs(dest)
+        open(os.path.join(dest, "notes.txt"), "w").write("kept")
+    else:
+        # Into a box: noted, with what was in the folder.
+        name = dest.split(":")[0]
+        if name not in boxes: sys.exit("no such container")
+        boxes[name]["restored"] = sorted(os.listdir(src.rstrip("/.")))
 elif cmd == "inspect":
     box = boxes.get(args[-1])
     if box is None: sys.exit("Error: no such container " + args[-1])
@@ -85,7 +110,7 @@ elif cmd == "inspect":
 elif cmd == "run":
     name = flag_value("--name")
     if name in boxes: sys.exit("Conflict: the name is in use")
-    boxes[name] = {"running": False}
+    boxes[name] = {"running": False, "network": flag_value("--network")}
     serve_screen(boxes[name])
     print("f00d" * 16)
 elif cmd == "start":

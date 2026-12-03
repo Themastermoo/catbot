@@ -14,7 +14,9 @@ RUN useradd -m -s /bin/bash bot && echo 'bot ALL=(ALL) NOPASSWD:ALL' > /etc/sudo
     && printf 'background: solid\nbackground.color: #2e3440\n' > /home/bot/.fluxbox/overlay \
     && chown -R bot:bot /home/bot
 COPY start.sh /usr/local/bin/catbot-computer
-RUN chmod 0755 /usr/local/bin/catbot-computer
+# The gate beside a computer that may reach only listed sites, or none (stage 36.4).
+COPY gate.py /usr/local/bin/catbot-gate
+RUN chmod 0755 /usr/local/bin/catbot-computer /usr/local/bin/catbot-gate
 USER bot
 WORKDIR /home/bot
 ENV DISPLAY=:1 HOME=/home/bot

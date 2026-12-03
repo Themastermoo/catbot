@@ -138,6 +138,9 @@ pub fn ComputersSettings() -> Element {
                     let asking = confirm().filter(|(id, _)| *id == bot_id).map(|(_, what)| what);
                     let (b1, b2, b3, b4, b5) = (bot_id.clone(), bot_id.clone(), bot_id.clone(), bot_id.clone(), bot_id.clone());
                     let (n1, n2) = (name.clone(), name.clone());
+                    let network = entry["network"].as_str().unwrap_or("open").to_string();
+                    let sites: Vec<String> = entry["sites"].as_array().into_iter().flatten().filter_map(|s| s.as_str().map(str::to_string)).collect();
+                    let b7 = bot_id.clone();
                     rsx! {
                         div { key: "{bot_id}", class: "flex flex-col gap-1.5 rounded-lg border border-hairline/40 px-3 py-2", "data-computer": "{bot_id}",
                             div { class: "flex items-center gap-2",
@@ -187,6 +190,9 @@ pub fn ComputersSettings() -> Element {
                                         button { r#type: "button", class: "rounded-lg px-2 py-1 text-[12px] text-ink-secondary hover:bg-raised hover:text-danger", onclick: move |_| confirm.set(Some((b4.clone(), "reset"))), "Reset…" }
                                     }
                                 }
+                            }
+                            if has && !at_boat {
+                                Internet { key: "{b7}-{network}-{sites.join(\",\")}", bot_id: b7.clone(), name: name.clone(), network: network.clone(), sites: sites.clone(), on_change: move |body: Value| act.call(("PUT", format!("/api/computers/{b7}"), Some(body))) }
                             }
                             if let Some(what) = asking {
                                 div { class: "flex flex-wrap items-center gap-2 rounded-lg bg-inset px-2 py-1.5", "data-computer-confirm": "{what}",
@@ -279,6 +285,48 @@ pub fn ComputersSettings() -> Element {
         } }
         if let Some((bot_id, name, at_boat)) = watching() {
             ComputerView { bot_id, name, at_boat, on_close: move |_| watching.set(None) }
+        }
+    }
+}
+
+/// A computer's way to the internet (stage 36.4): open, listed sites only, or offline. A change
+/// to a computer that's on remakes it at once, its files kept.
+#[component]
+fn Internet(bot_id: String, name: String, network: String, sites: Vec<String>, on_change: EventHandler<Value>) -> Element {
+    let mut typed = use_signal(|| sites.join("\n"));
+    let listed = network == "listed";
+    rsx! {
+        div { class: "flex flex-col gap-1.5", "data-computer-internet": "{bot_id}",
+            div { class: "flex flex-wrap items-center gap-2",
+                span { class: "text-[12px] text-ink-secondary", "Internet" }
+                select {
+                    "data-computer-network": true,
+                    "aria-label": "What {name}'s computer can reach",
+                    class: "rounded-lg border border-hairline/60 bg-raised px-2 py-1 text-[12px] text-ink",
+                    onchange: move |e| on_change.call(json!({ "network": e.value() })),
+                    option { value: "open", selected: network == "open", "Open" }
+                    option { value: "listed", selected: listed, "Listed sites only" }
+                    option { value: "offline", selected: network == "offline", "Offline" }
+                }
+            }
+            if listed {
+                textarea {
+                    "data-computer-sites": true,
+                    "aria-label": "Sites {name}'s computer may reach",
+                    rows: 3,
+                    placeholder: "github.com\ndocs.rs",
+                    class: "w-full rounded-lg border border-hairline/60 bg-inset px-2 py-1.5 font-mono text-[12px] text-ink",
+                    value: "{typed}",
+                    oninput: move |e| typed.set(e.value()),
+                    onblur: move |_| {
+                        let list: Vec<String> = typed.peek().split([',', '\n', ' ']).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string).collect();
+                        on_change.call(json!({ "sites": list }));
+                    },
+                }
+                p { class: "text-[12px] text-ink-tertiary", "One site a line. A site lets through its subdomains too (github.com covers api.github.com). Everything else is refused." }
+            } else if network == "offline" {
+                p { class: "text-[12px] text-ink-tertiary", "{name}'s computer can't reach the internet. You can still watch and use it." }
+            }
         }
     }
 }

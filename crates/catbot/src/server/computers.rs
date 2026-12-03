@@ -36,9 +36,11 @@ use super::{Answer, App, bad};
 
 const SETTING: &str = "computers";
 /// The image's name; the number goes up when the Dockerfile changes.
-pub const IMAGE: &str = "catbot-computer:1";
+/// Version 2 (stage 36.4) adds the gate (`computer/gate.py`).
+pub const IMAGE: &str = "catbot-computer:2";
 const DOCKERFILE: &str = include_str!("../../computer/Dockerfile");
 const START: &str = include_str!("../../computer/start.sh");
+const GATE: &str = include_str!("../../computer/gate.py");
 /// The live view's files, copied out of the image (the number follows the image's).
 const VIEW_DIR: &str = "novnc-1";
 /// The screen's size.
@@ -60,11 +62,40 @@ pub struct Entry {
     pub since: String,
     /// Its sandbox at Boat, once it has one.
     pub sandbox: String,
+    /// Its way to the internet (stage 36.4): "open" (or empty, as before), "listed" (only
+    /// `sites`) or "offline". A container's only; a computer at Boat is always open.
+    pub network: String,
+    /// The sites a "listed" computer may reach: "github.com" lets through its subdomains too.
+    pub sites: Vec<String>,
+    /// What its container was made with (`way()`); a change remakes it, its home kept.
+    pub made_as: String,
 }
 
 impl Entry {
     fn boat(&self) -> bool {
         self.kind == "boat"
+    }
+
+    /// "open", "listed" or "offline".
+    pub fn mode(&self) -> &str {
+        match self.network.as_str() {
+            "listed" if !self.boat() => "listed",
+            "offline" if !self.boat() => "offline",
+            _ => "open",
+        }
+    }
+
+    /// The mode and its sites, as the container is made with them.
+    fn way(&self) -> String {
+        match self.mode() {
+            "listed" => format!("listed:{}", self.sites.join(",")),
+            mode => mode.to_string(),
+        }
+    }
+
+    /// Whether it sits behind the gate.
+    fn gated(&self) -> bool {
+        self.mode() != "open"
     }
 
     /// Its screen's size.
@@ -278,6 +309,80 @@ pub fn container(bot_id: &str) -> String {
     format!("catbot-computer-{}", id.to_lowercase())
 }
 
+/// A site as it's listed: its host alone, lowercase ("https://GitHub.com/x" is "github.com").
+pub fn site(text: &str) -> Result<String, String> {
+    let text = text.trim().to_lowercase();
+    let text = text.split("://").last().unwrap_or_default();
+    let host = text.split(['/', '?', '#']).next().unwrap_or_default();
+    let host = host.rsplit('@').next().unwrap_or_default();
+    let host = host.split(':').next().unwrap_or_default().trim_start_matches("*.").trim_matches('.');
+    let fine = !host.is_empty() && host.len() <= 253 && host.contains('.') && host.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '.');
+    if fine { Ok(host.to_string()) } else { Err(format!("{text:?} isn't a site's address")) }
+}
+
+/// A gated computer's own network (stage 36.4), and its gate.
+fn network(bot_id: &str) -> String {
+    format!("{}-net", container(bot_id))
+}
+
+fn gate(bot_id: &str) -> String {
+    format!("{}-gate", container(bot_id))
+}
+
+/// Starts a gated computer's gate afresh (it keeps nothing, and its list may have changed):
+/// on the ordinary network, its screen port published, and joined to the computer's own one.
+async fn start_gate(bot_id: &str, e: &Entry) -> Result<(), String> {
+    let net = network(bot_id);
+    if !run(&["network", "inspect", &net], Duration::from_secs(20)).await.is_ok_and(|r| r.ok()) {
+        must(&["network", "create", "--internal", &net], Duration::from_secs(30)).await.map_err(|e| format!("its network couldn't be made: {e}"))?;
+    }
+    let name = gate(bot_id);
+    let _ = run(&["rm", "-f", &name], Duration::from_secs(30)).await;
+    let sites = format!("CATBOT_SITES={}", if e.mode() == "listed" { e.sites.join(",") } else { String::new() });
+    let label = format!("catbot.bot={bot_id}");
+    let args = [
+        "run", "-d", "--name", &name, "--label", &label, "-p", "127.0.0.1::6080",
+        "-e", &sites, "-e", "CATBOT_SCREEN=computer:6080",
+        "--memory", "256m", "--pids-limit", "128", IMAGE, "python3", "/usr/local/bin/catbot-gate",
+    ];
+    must(&args, Duration::from_secs(60)).await.map_err(|e| format!("its gate didn't start: {e}"))?;
+    must(&["network", "connect", "--alias", "gate", &net, &name], Duration::from_secs(30)).await.map_err(|e| format!("its gate couldn't join its network: {e}"))?;
+    Ok(())
+}
+
+/// Takes a gate and its network away, if there are any.
+async fn drop_gate(bot_id: &str) {
+    if running(&gate(bot_id)).await.is_some() {
+        let _ = run(&["rm", "-f", &gate(bot_id)], Duration::from_secs(30)).await;
+    }
+    if run(&["network", "inspect", &network(bot_id)], Duration::from_secs(20)).await.is_ok_and(|r| r.ok()) {
+        let _ = run(&["network", "rm", &network(bot_id)], Duration::from_secs(30)).await;
+    }
+}
+
+/// Copies a computer's home folder out and removes the container, so it can be made again for
+/// another way to the internet. The folder's place is returned.
+async fn save_home(app: &App, bot_id: &str) -> Result<PathBuf, String> {
+    let name = container(bot_id);
+    let dir = home(app).ok_or("no place for the computer's files")?.join("moving").join(&name);
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).map_err(|e| format!("couldn't make {}: {e}", dir.display()))?;
+    let _ = run(&["stop", "-t", "5", &name], Duration::from_secs(60)).await;
+    let into = dir.join("home").to_string_lossy().into_owned();
+    must(&["cp", &format!("{name}:/home/bot"), &into], Duration::from_secs(30 * 60)).await.map_err(|e| format!("its files couldn't be kept: {e}"))?;
+    must(&["rm", "-f", &name], Duration::from_secs(60)).await.map_err(|e| format!("it couldn't be remade: {e}"))?;
+    Ok(dir)
+}
+
+/// Puts a kept home folder into the remade computer, as the bot's own.
+async fn restore_home(name: &str, dir: &Path) -> Result<(), String> {
+    let from = format!("{}/.", dir.join("home").to_string_lossy());
+    must(&["cp", &from, &format!("{name}:/home/bot")], Duration::from_secs(30 * 60)).await.map_err(|e| format!("its files couldn't be put back: {e}"))?;
+    let _ = run(&["exec", "-u", "root", name, "chown", "-R", "bot:bot", "/home/bot"], Duration::from_secs(10 * 60)).await;
+    let _ = std::fs::remove_dir_all(dir);
+    Ok(())
+}
+
 /// Whether a container runs: None when there's no such container.
 async fn running(name: &str) -> Option<bool> {
     let ran = run(&["inspect", "--format", "{{.State.Running}}", name], Duration::from_secs(20)).await.ok()?;
@@ -340,6 +445,7 @@ async fn build(app: &App) -> Result<(), String> {
         std::fs::create_dir_all(&context).map_err(|e| format!("couldn't make {}: {e}", context.display()))?;
         std::fs::write(context.join("Dockerfile"), DOCKERFILE).map_err(|e| e.to_string())?;
         std::fs::write(context.join("start.sh"), START).map_err(|e| e.to_string())?;
+        std::fs::write(context.join("gate.py"), GATE).map_err(|e| e.to_string())?;
         let context = context.to_string_lossy().into_owned();
         must(&["build", "-t", IMAGE, &context], Duration::from_secs(45 * 60)).await.map_err(|e| format!("the computer's image didn't build: {e}"))?;
     }
@@ -427,6 +533,16 @@ async fn bring_up(app: &Arc<App>, bot_id: &str) -> Result<Option<u16>, String> {
 async fn bring_up_container(app: &Arc<App>, bot_id: &str) -> Result<u16, String> {
     ensure_image(app).await?;
     let name = container(bot_id);
+    let e = entry(app, bot_id).ok_or("this bot has no computer")?;
+    // Made for another way to the internet: made again, its home folder kept (stage 36.4). One
+    // from before network modes counts as open.
+    let made_as = if e.made_as.is_empty() { "open".to_string() } else { e.made_as.clone() };
+    let saved = if running(&name).await.is_some() && made_as != e.way() { Some(save_home(app, bot_id).await?) } else { None };
+    if e.gated() {
+        start_gate(bot_id, &e).await?;
+    } else {
+        drop_gate(bot_id).await;
+    }
     match running(&name).await {
         Some(true) => {}
         Some(false) => {
@@ -434,16 +550,30 @@ async fn bring_up_container(app: &Arc<App>, bot_id: &str) -> Result<u16, String>
         }
         None => {
             let label = format!("catbot.bot={bot_id}");
-            let args = [
-                "run", "-d", "--name", &name, "--hostname", "computer", "--label", &label,
-                "-p", "127.0.0.1::6080", "--shm-size", "512m",
-                "--memory", "4g", "--cpus", "2", "--pids-limit", "512",
-                IMAGE,
-            ];
+            let net = network(bot_id);
+            let mut args: Vec<&str> = vec!["run", "-d", "--name", &name, "--hostname", "computer", "--label", &label];
+            if e.gated() {
+                // On its own network with no way out: the gate carries its screen and is its
+                // only road to the sites it may reach.
+                args.extend(["--network", &net, "--network-alias", "computer"]);
+                args.extend(["-e", "HTTP_PROXY=http://gate:3128", "-e", "HTTPS_PROXY=http://gate:3128", "-e", "http_proxy=http://gate:3128", "-e", "https_proxy=http://gate:3128", "-e", "NO_PROXY=localhost,127.0.0.1", "-e", "no_proxy=localhost,127.0.0.1"]);
+            } else {
+                args.extend(["-p", "127.0.0.1::6080"]);
+            }
+            args.extend(["--shm-size", "512m", "--memory", "4g", "--cpus", "2", "--pids-limit", "512", IMAGE]);
             must(&args, Duration::from_secs(120)).await.map_err(|e| format!("it didn't start: {e}"))?;
+            let mut all = entries(app);
+            if let Some(kept) = all.get_mut(bot_id) {
+                kept.made_as = e.way();
+                keep(app, &all);
+            }
+            if let Some(dir) = &saved {
+                restore_home(&name, dir).await?;
+            }
         }
     }
-    let port = parse_port(&must(&["port", &name, "6080/tcp"], Duration::from_secs(20)).await?).ok_or("its screen has no port")?;
+    let shown_by = if e.gated() { gate(bot_id) } else { name.clone() };
+    let port = parse_port(&must(&["port", &shown_by, "6080/tcp"], Duration::from_secs(20)).await?).ok_or("its screen has no port")?;
     // Its screen answers once the desktop is up.
     for _ in 0..100 {
         if tokio::net::TcpStream::connect(("127.0.0.1", port)).await.is_ok() {
@@ -462,6 +592,9 @@ pub async fn stop(app: &Arc<App>, bot_id: &str) -> Result<(), String> {
         Some(e) if e.boat() => super::boat::stop(app, &e.sandbox).await,
         _ => {
             let name = container(bot_id);
+            if running(&gate(bot_id)).await == Some(true) {
+                let _ = run(&["stop", "-t", "2", &gate(bot_id)], Duration::from_secs(30)).await;
+            }
             match running(&name).await {
                 Some(true) => must(&["stop", "-t", "5", &name], Duration::from_secs(60)).await.map(|_| ()),
                 _ => Ok(()),
@@ -508,7 +641,10 @@ async fn throw_away(app: &App, bot_id: &str) -> Result<(), String> {
             set_sandbox(app, bot_id, "");
             Ok(())
         }
-        _ if engine().is_some() => must(&["rm", "-f", &container(bot_id)], Duration::from_secs(60)).await.map(|_| ()),
+        _ if engine().is_some() => {
+            drop_gate(bot_id).await;
+            must(&["rm", "-f", &container(bot_id)], Duration::from_secs(60)).await.map(|_| ())
+        }
         _ => Ok(()),
     }
 }
@@ -531,8 +667,8 @@ pub async fn keep_tidy(app: Arc<App>) {
             if !e.boat() && engine().is_none() {
                 continue;
             }
-            let (busy, viewers, last_used) = app.computers.with_box(&bot_id, |live| (live.busy, live.viewers, live.last_used));
-            if busy.is_some() || viewers > 0 {
+            let (busy, viewers, last_used, held) = app.computers.with_box(&bot_id, |live| (live.busy, live.viewers, live.last_used, live.held));
+            if busy.is_some() || viewers > 0 || held {
                 continue;
             }
             if !is_on(&app, &bot_id).await {
@@ -560,7 +696,13 @@ fn about(e: &Entry) -> String {
     } else {
         format!("a Debian Linux desktop ({w}×{h} screen, Chromium, user `bot` with sudo)")
     };
-    format!("your own computer: {what}. It's yours alone: none of the person's files are on it, and nothing you do on it needs asking. The person can watch it live.")
+    let reach = match e.mode() {
+        "listed" if e.sites.is_empty() => " It can't reach the internet.".to_string(),
+        "listed" => format!(" It can reach only these sites (and their subdomains), through its proxy: {}. Others are refused.", e.sites.join(", ")),
+        "offline" => " It can't reach the internet.".to_string(),
+        _ => String::new(),
+    };
+    format!("your own computer: {what}. It's yours alone: none of the person's files are on it, and nothing you do on it needs asking. The person can watch it live.{reach}")
 }
 
 // ---- handing over (stage 36.3) ------------------------------------------------------------
@@ -1050,7 +1192,7 @@ async fn shown(app: &App, bot_id: &str, entry: &Entry) -> Value {
         None if is_on(app, bot_id).await => "on",
         None => "off",
     };
-    json!({ "botId": bot_id, "kind": entry.kind, "since": entry.since, "state": state, "problem": live.problem, "watching": live.viewers, "held": live.held, "helpReason": live.help })
+    json!({ "botId": bot_id, "kind": entry.kind, "since": entry.since, "state": state, "problem": live.problem, "watching": live.viewers, "held": live.held, "helpReason": live.help, "network": entry.mode(), "sites": entry.sites })
 }
 
 /// Where a bot's screen is watched: Catbot's own view for a container, Boat's for Boat.
@@ -1110,6 +1252,43 @@ pub async fn route(app: &Arc<App>, method: &Method, rest: &[&str], body: Option<
                 return Err((StatusCode::NOT_FOUND, "no such bot".into()));
             }
             let had = entry(app, bot_id);
+            // Its way to the internet (stage 36.4): kept now, used when it next starts.
+            if body.get("network").is_some() || body.get("sites").is_some() {
+                let Some(mut e) = had.clone() else { return Err(bad("this bot has no computer")) };
+                if let Some(mode) = body["network"].as_str() {
+                    if !matches!(mode, "open" | "listed" | "offline") {
+                        return Err(bad("a computer's internet is open, listed sites only, or offline"));
+                    }
+                    if mode != "open" && e.boat() {
+                        return Err(bad("a computer at Boat is always open"));
+                    }
+                    e.network = mode.to_string();
+                }
+                if let Some(list) = body["sites"].as_array() {
+                    let mut sites: Vec<String> = Vec::new();
+                    for one in list.iter().filter_map(Value::as_str) {
+                        let one = site(one).map_err(bad)?;
+                        if !sites.contains(&one) {
+                            sites.push(one);
+                        }
+                    }
+                    e.sites = sites;
+                }
+                let mut all = entries(app);
+                all.insert(bot_id.to_string(), e.clone());
+                keep(app, &all);
+                // On now and made another way: made again at once, its files kept.
+                let made_as = if e.made_as.is_empty() { "open" } else { e.made_as.as_str() };
+                if !e.boat() && made_as != e.way() && running(&container(bot_id)).await == Some(true) {
+                    let (app2, bot) = (app.clone(), bot_id.to_string());
+                    tokio::spawn(async move {
+                        let _ = stop(&app2, &bot).await;
+                        let _ = start(&app2, &bot).await;
+                    });
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                return Ok((StatusCode::OK, json!({ "computer": shown(app, bot_id, &e).await })));
+            }
             if body["on"] == true {
                 let kind = match body["kind"].as_str() {
                     Some(kind @ ("container" | "boat")) => kind.to_string(),
