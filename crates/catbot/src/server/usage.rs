@@ -49,7 +49,7 @@ pub fn record(app: &App, bot: &Bot, thread: &str, engine: &str, model: &str, tok
 pub fn billing(engine: &str) -> &'static str {
     match engines::find(engine) {
         Some(e) if e.id == engines::CLAUDE => {
-            if std::env::var_os("ANTHROPIC_API_KEY").is_some() { "key" } else { "plan" }
+            if engines::claude_uses_key() { "key" } else { "plan" }
         }
         Some(e) if e.kind == engines::Kind::Api && e.needs_key => "key",
         Some(e) if e.kind == engines::Kind::Api => "free",

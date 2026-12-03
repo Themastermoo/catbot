@@ -539,6 +539,11 @@ pub async fn start(turn: &Turn) -> std::io::Result<Running> {
         command_args.extend(broker.args());
     }
     let mut command = Command::new(program);
+    // The subscription wins over a stray key (stage 36.1): with a sign-in of its own, Claude
+    // Code never sees an Anthropic key, so it can't bill by use what the plan covers.
+    if crate::engines::claude_subscription() {
+        command.env_remove("ANTHROPIC_API_KEY");
+    }
     // No console window flashing up for each turn on Windows.
     #[cfg(windows)]
     command.creation_flags(0x0800_0000);

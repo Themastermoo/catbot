@@ -657,6 +657,26 @@ pub fn agent_signed_in(engine: &Engine) -> Option<bool> {
     }
 }
 
+/// Whether Claude Code has a subscription sign-in of its own (stage 36.1): its credentials file
+/// or a long-lived token. A Mac keeps them in its keychain, where Catbot can't look: false there.
+pub fn claude_subscription() -> bool {
+    if std::env::var_os("CLAUDE_CODE_OAUTH_TOKEN").is_some_and(|t| !t.is_empty()) {
+        return true;
+    }
+    if cfg!(target_os = "macos") {
+        return false;
+    }
+    let dir = std::env::var_os("CLAUDE_CONFIG_DIR").filter(|d| !d.is_empty()).map(std::path::PathBuf::from).unwrap_or_else(|| crate::store::user_home().join(".claude"));
+    dir.join(".credentials.json").metadata().is_ok_and(|m| m.len() > 0)
+}
+
+/// Whether Claude bots pay by use with an Anthropic key (stage 36.1, Moo's choice: the
+/// subscription wins). The key is used only when it's the sole sign-in, so a key left in the
+/// environment never quietly bills turns a subscription would have covered.
+pub fn claude_uses_key() -> bool {
+    std::env::var_os("ANTHROPIC_API_KEY").is_some_and(|k| !k.is_empty()) && !claude_subscription()
+}
+
 /// Whether Claude Code is signed in on this computer (stage 29.3): its credentials file, or an
 /// Anthropic key in the environment. None when it keeps them where Catbot can't look (a Mac's
 /// keychain).
