@@ -69,6 +69,9 @@ async fn setup() -> Setup {
     // Grok's own folder is one of the tests', never the person's ~/.grok (Catbot may write its
     // config: stage 32.11). SAFETY: every test sets the same value.
     unsafe { std::env::set_var("GROK_HOME", std::env::temp_dir().join(format!("catbot-tests-grok-{}", std::process::id()))) };
+    // MausBot's data folder is one of the tests' too, never the person's ~/.openmausbot (stage 36.10).
+    // SAFETY: every test sets the same value.
+    unsafe { std::env::set_var("CATBOT_MAUSBOT_DIR", mausbot_dir()) };
     let reference = listen(reference_server()).await;
     let dir = tempfile::tempdir().unwrap();
     let store = Store::open(&dir.path().join("home")).unwrap();
@@ -5374,6 +5377,115 @@ async fn a_grok_bot_comes_over_from_its_export() {
     assert_eq!(again["bots"][0]["skills"], json!(["weekly-digest"]));
     let (_, library) = s.call("GET", "/api/skills", None).await;
     assert_eq!(library["skills"].as_array().unwrap().iter().filter(|k| k["name"].as_str().unwrap().starts_with("weekly-digest")).count(), 1);
+}
+
+fn mausbot_dir() -> std::path::PathBuf {
+    std::env::temp_dir().join(format!("catbot-tests-mausbot-{}", std::process::id()))
+}
+
+/// Stage 36.10: the bots of a MausBot on this computer, and what surrounds them, brought over.
+#[tokio::test]
+async fn a_mausbot_installation_comes_over() {
+    let s = setup().await;
+    let dir = mausbot_dir();
+    let _ = std::fs::remove_dir_all(&dir);
+    let (_, none) = s.call("GET", "/api/mausbot", None).await;
+    assert_eq!(none["found"], false, "{none}");
+
+    // A MausBot: two bots in a section (one its chief), a Chief of Staff outside any, a bot that
+    // lives elsewhere, a room, routines, skills, memory, a picture and files that hold keys.
+    std::fs::create_dir_all(dir.join("attachments")).unwrap();
+    let png = [&[0x89u8, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a][..], &[0u8; 64]].concat();
+    std::fs::write(dir.join("attachments/pic-1.png"), &png).unwrap();
+    let bots = json!([
+        { "id": "b1", "name": "Scout", "title": "Researcher", "description": "Finds things out.", "soul": "Cite your sources.", "color": "teal",
+          "avatarUrl": "/api/attachments/pic-1.png", "modelSelection": { "instanceId": "claude", "model": "opus" }, "section": "Garden", "chiefOfStaff": true, "approvalMode": "full" },
+        { "id": "b2", "name": "Quill", "title": "Writer", "soul": "Write drafts.", "modelSelection": { "instanceId": "nowhere-ai", "model": "m" }, "section": "Garden" },
+        { "id": "b3", "name": "Boss", "title": "Chief of Staff", "soul": "Keep everyone on track.", "chiefOfStaff": true },
+        { "id": "b4", "name": "Faraway", "soul": "x", "home": { "place": "p", "placeName": "Work", "botId": "z" } }
+    ]);
+    std::fs::write(dir.join("bots.json"), bots.to_string()).unwrap();
+    std::fs::write(dir.join("groups.json"), json!([
+        { "id": "g1", "name": "Planting", "memberIds": ["b1", "b2", "b4"], "defaultResponder": { "kind": "member", "botId": "b2" }, "bulletin": "Plan the beds." },
+        { "id": "g2", "name": "dm", "memberIds": ["b1", "b2"], "dm": true, "defaultResponder": { "kind": "mentions" }, "bulletin": "" }
+    ]).to_string()).unwrap();
+    std::fs::write(dir.join("routines.json"), json!({ "routines": [
+        { "id": "r1", "name": "Morning brief", "prompt": "Write the morning brief.", "botId": "b1", "enabled": true, "schedule": { "type": "daily", "time": "08:30", "weekdays": [1, 2, 3, 4, 5] } },
+        { "id": "r2", "name": "Reset check", "prompt": "Carry on.", "botId": "b1", "enabled": true, "schedule": { "type": "limit-reset" } },
+        { "id": "r3", "name": "Room goal", "prompt": "Push the plan.", "botId": "b2", "groupId": "g1", "enabled": false, "schedule": { "type": "daily", "time": "10:00", "weekdays": [] } }
+    ] }).to_string()).unwrap();
+    std::fs::write(dir.join("team-memory.json"), json!({ "version": 2, "sections": { "Garden": [
+        { "id": "t1", "kind": "place", "name": "Bed 3", "detail": "Shady, clay soil.", "aliases": [], "status": "accepted", "source": {}, "updatedAt": 1 },
+        { "id": "t2", "kind": "term", "name": "Guess", "detail": "", "aliases": [], "status": "proposed", "source": {}, "updatedAt": 1 }
+    ] } }).to_string()).unwrap();
+    std::fs::create_dir_all(dir.join("people/me")).unwrap();
+    std::fs::write(dir.join("people/me/about.json"), json!({ "version": 1, "aboutMe": "Goes by Moo." }).to_string()).unwrap();
+    let ws = dir.join("workspaces/b1");
+    for folder in ["notes", ".claude/skills/weekly-digest/scripts", ".browser-profiles/default", "memory"] {
+        std::fs::create_dir_all(ws.join(folder)).unwrap();
+    }
+    std::fs::write(ws.join("MEMORY.md"), "- The garden is in zone 8a").unwrap();
+    std::fs::write(ws.join("memory/soil.md"), "Clay.").unwrap();
+    std::fs::write(ws.join("notes/plan.md"), "Beds 1-4.").unwrap();
+    std::fs::write(ws.join(".env"), "KEY=secret").unwrap();
+    std::fs::write(ws.join("sessions.json"), "{}").unwrap();
+    std::fs::write(ws.join(".browser-profiles/default/Cookies"), "c").unwrap();
+    std::fs::write(ws.join(".claude/skills/weekly-digest/SKILL.md"), "---\nname: weekly-digest\ndescription: Sum up the week\n---\n\nFive bullets.\n").unwrap();
+    std::fs::write(ws.join(".claude/skills/weekly-digest/scripts/run.sh"), "echo hi").unwrap();
+
+    // The review.
+    let (_, look) = s.call("GET", "/api/mausbot", None).await;
+    assert_eq!(look["found"], true, "{look}");
+    let names: Vec<&str> = look["bots"].as_array().unwrap().iter().filter_map(|b| b["name"].as_str()).collect();
+    assert_eq!(names, ["Scout", "Quill", "Boss"], "a bot that lives elsewhere isn't this computer's");
+    let scout = &look["bots"][0];
+    assert_eq!((scout["ai"].as_str(), scout["files"].as_u64(), scout["keyFiles"].as_u64(), scout["picture"].as_bool()), (Some("Claude (opus)"), Some(3), Some(1), Some(true)), "{scout}");
+    assert_eq!((scout["skills"].clone(), scout["schedules"][0]["when"].as_str(), scout["otherRoutines"].as_u64()), (json!(["weekly-digest"]), Some("weekdays at 08:30"), Some(1)));
+    assert!(look["bots"][1]["ai"].as_str().unwrap().starts_with("Catbot's default AI"), "{look}");
+    assert_eq!((look["channels"].as_array().unwrap().len(), look["teams"].clone(), look["chief"]["name"].as_str()), (1, json!(["Garden"]), Some("Boss")));
+    // The phone can't reach it.
+    let away = reqwest::Client::new().get(format!("{}/api/mausbot", s.away)).send().await.unwrap();
+    assert_ne!(away.status(), 200);
+
+    // Bringing them over.
+    let (status, made) = s.call("POST", "/api/mausbot/import", Some(json!({ "leaveOut": [], "makeChief": true }))).await;
+    assert_eq!(status, 201, "{made}");
+    assert_eq!((made["bots"].as_array().unwrap().len(), made["channels"].clone(), made["departments"].clone(), made["chief"].as_str()), (3, json!(["Planting"]), json!(["Garden"]), Some("Boss")), "{made}");
+    let id = made["bots"][0]["id"].as_str().unwrap().to_string();
+    let (_, bot) = s.call("GET", &format!("/api/bots/{id}"), None).await;
+    let bot = &bot["bot"];
+    assert_eq!((bot["name"].as_str(), bot["title"].as_str(), bot["approvalMode"].as_str(), bot["skills"].clone()), (Some("Scout"), Some("Researcher"), Some("ask"), json!(["weekly-digest"])), "asks first, skill on: {bot}");
+    assert_eq!(bot["soul"], "Cite your sources.");
+    let folder = std::path::PathBuf::from(bot["folder"].as_str().unwrap());
+    assert_eq!(std::fs::read_to_string(folder.join("notes/plan.md")).unwrap(), "Beds 1-4.");
+    assert!(folder.join("memory/soil.md").is_file());
+    for left in [".env", "sessions.json", ".browser-profiles", ".claude/skills/weekly-digest"] {
+        assert!(!folder.join(left).exists(), "{left} stays behind");
+    }
+    assert!(ws.join(".env").is_file(), "MausBot's own folder is untouched");
+    let (_, library) = s.call("GET", "/api/skills", None).await;
+    assert!(library["skills"].as_array().unwrap().iter().any(|k| k["name"] == "weekly-digest"), "{library}");
+    let (_, listed) = s.call("GET", "/api/triggers", None).await;
+    let brief = listed["triggers"].as_array().unwrap().iter().find(|t| t["botId"] == id.as_str()).unwrap().clone();
+    assert_eq!((brief["enabled"].as_bool(), brief["schedule"]["time"].as_str()), (Some(false), Some("08:30")), "paused: {brief}");
+    let note = std::fs::read_to_string(s.memory.join("Bots/Scout.md")).unwrap();
+    for wanted in ["## Brought over from MausBot", "zone 8a", "**Reset check** (when a usage limit resets)"] {
+        assert!(note.contains(wanted), "{wanted} in {note}");
+    }
+    let quill_note = std::fs::read_to_string(s.memory.join("Bots/Quill.md")).unwrap();
+    assert!(quill_note.contains("**Room goal** (ran in a room; paused in MausBot)"), "{quill_note}");
+    let garden = std::fs::read_to_string(s.memory.join("Departments/Garden.md")).unwrap();
+    assert!(garden.contains("**Bed 3** (place): Shady, clay soil.") && !garden.contains("Guess"), "{garden}");
+    assert!(std::fs::read_to_string(s.memory.join("About me.md")).unwrap().contains("Goes by Moo."));
+    let (_, depts) = s.call("GET", "/api/departments", None).await;
+    assert!(depts.to_string().contains("Garden"), "{depts}");
+
+    // Again: nothing new to bring.
+    let (status, again) = s.call("POST", "/api/mausbot/import", Some(json!({}))).await;
+    assert_eq!((status, again["bots"].as_array().map(Vec::len), again["channels"].clone()), (201, Some(0), json!([])), "{again}");
+    let (_, look) = s.call("GET", "/api/mausbot", None).await;
+    assert!(look["bots"].as_array().unwrap().iter().all(|b| b["imported"] == true), "{look}");
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[tokio::test]

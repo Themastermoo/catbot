@@ -144,6 +144,33 @@ pub fn memory_note(name: &str) -> String {
     format!("Departments/{name}.md")
 }
 
+/// Bots into a department, made when there's none of that name (stage 36.10, a MausBot section
+/// brought over), and its chief when one is given. Returns its name as kept.
+pub fn bring_in(app: &App, name: &str, bots: &[String], chief: Option<&str>) -> Result<String, (StatusCode, String)> {
+    let name = check_name(name).map_err(bad)?;
+    let mut kept_name = name.clone();
+    change(app, |store, kept| {
+        known_bots(store, bots)?;
+        let at = match kept.find(&name) {
+            Some(at) => at,
+            None => {
+                kept.list.push(Department { name: name.clone(), ..Department::default() });
+                kept.list.len() - 1
+            }
+        };
+        kept_name = kept.list[at].name.clone();
+        for id in bots {
+            kept.put(id, Some(&kept_name));
+        }
+        if let Some(chief) = chief.filter(|c| bots.iter().any(|b| b == c)) {
+            kept.list[at].chief = Some(chief.to_string());
+        }
+        Ok(())
+    })?;
+    ensure_memory_note(app, &kept_name);
+    Ok(kept_name)
+}
+
 fn ensure_memory_note(app: &App, dept: &str) {
     let Some(vault) = &app.memory else { return };
     let path = vault.join(memory_note(dept));

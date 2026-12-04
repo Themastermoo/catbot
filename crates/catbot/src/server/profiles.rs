@@ -27,8 +27,8 @@ use super::{Answer, App, bad, fail};
 use crate::store::{Bot, Profile};
 
 const PICTURE_MAX: usize = 8 * 1024 * 1024;
-const TITLE_MAX: usize = 80;
-const DESCRIPTION_MAX: usize = 1000;
+pub const TITLE_MAX: usize = 80;
+pub const DESCRIPTION_MAX: usize = 1000;
 const DIRECTION_MAX: usize = 400;
 
 pub fn of(app: &App, bot_id: &str) -> Profile {

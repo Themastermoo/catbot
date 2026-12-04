@@ -209,6 +209,20 @@ pub(super) fn save(store: &Store, text: &str, replace: bool) -> Result<Skill, St
     Ok(skill)
 }
 
+/// A skill's whole folder into the library (stage 36.10, brought over from MausBot): its SKILL.md
+/// and the files beside it, links left out. Refuses a name the library already has.
+pub(super) fn save_folder(store: &Store, from: &Path) -> Result<Skill, String> {
+    let text = std::fs::read_to_string(from.join("SKILL.md")).map_err(|e| e.to_string())?;
+    let skill = parse(&text)?;
+    let dir = library_dir(store).join(&skill.name);
+    if dir.join("SKILL.md").exists() {
+        return Err(format!("there's already a skill called {}", skill.name));
+    }
+    copy_dir(from, &dir).map_err(|e| e.to_string())?;
+    std::fs::write(dir.join("SKILL.md"), text.trim_start_matches('\u{feff}').trim().to_string() + "\n").map_err(|e| e.to_string())?;
+    Ok(skill)
+}
+
 fn wire(store: &Store) -> Value {
     let bots = store.bots().unwrap_or_default();
     let skills: Vec<Value> = library(store)
