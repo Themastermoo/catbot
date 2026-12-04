@@ -25,6 +25,7 @@ mod team;
 mod burst;
 mod teams;
 mod grok;
+mod mausbot;
 mod triggers;
 mod chief;
 mod handoffs;

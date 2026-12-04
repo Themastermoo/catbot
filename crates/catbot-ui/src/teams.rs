@@ -17,6 +17,10 @@ pub fn TeamFiles() -> Element {
     // Grok Bot's exports are read at home (they're in this computer's Downloads).
     let at_home = crate::link::active().is_none();
     rsx! {
+        // So is MausBot's data folder (stage 36.11); a phone has none.
+        if at_home && !crate::link::is_phone() {
+            crate::mausbot::MausBotImport {}
+        }
         if at_home {
             crate::grok::GrokMove {}
         }
