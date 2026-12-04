@@ -190,6 +190,9 @@ svg.catbot-mark .cat-ask { font-family: ui-rounded, system-ui, sans-serif; }
 .catbot-robot[data-state="waiting"] .robot-looks { --look: -75%; }
 .catbot-robot[data-state="idle"][data-glance="near"] .robot-looks { --look: -25%; }
 .catbot-robot[data-state="idle"][data-glance="far"] .robot-looks { --look: -37.5%; }
+/* Baked (stage 36.12, mascots.rs ROBOT_TINT): one picture, no blending; the layers stand aside. */
+.robot-looks[data-baked] { -webkit-mask: none !important; mask: none !important; isolation: auto !important; background: var(--robot-baked) 0 0 / 100% 100% no-repeat; }
+.robot-looks[data-baked] > div { display: none; }
 
 /* ---- A pet sprite sheet, small: the box shows part of one frame, the strip steps under it. ---- */
 .cat-strip-box { position: relative; display: inline-block; flex: none; overflow: hidden; width: var(--bw); height: var(--bh); pointer-events: none; }

@@ -1623,7 +1623,12 @@ fn ChatHead(
     let bot_id = bot.id.clone();
     rsx! {
         div { class: "relative z-[25] shrink-0 bg-app/85 px-5 py-3 backdrop-blur-md",
-            div { class: "flex items-center justify-center px-10",
+            // Three parts in a row (stage 36.12): the pill stays centred while there's room, and
+            // gives way (its name cut short) before it would run under the model pill, as it did
+            // in a narrow window with the right panel open.
+            div { class: "flex items-center gap-2",
+                // Room for the phone's back button.
+                div { class: "flex-1", style: "min-width:40px" }
                 button {
                     r#type: "button",
                     "data-chathead-pill": true,
@@ -1656,6 +1661,26 @@ fn ChatHead(
                         span { role: "img", "data-chathead-elsewhere": true, "aria-label": "Another chat is busy", title: "Another chat is busy", class: "size-1.5 shrink-0 rounded-full bg-accent" }
                     }
                 }
+                // The right side (their header): the model pill, the bot's computer, a new chat.
+                div { class: "flex flex-1 items-center justify-end gap-2",
+                    if bot.channel.is_none() {
+                        crate::model_menu::ModelPill { bot: bot.clone() }
+                        ComputerButton { bot_id: bot.id.clone(), name: bot.name.clone() }
+                    }
+                    button {
+                        r#type: "button",
+                        "data-new-chat": true,
+                        "aria-label": "New chat with {bot.name}",
+                        title: "New chat (Ctrl+Shift+N)",
+                        class: "flex size-8 shrink-0 items-center justify-center rounded-full text-ink-secondary hover:bg-raised hover:text-ink",
+                        onclick: move |_| crate::chats::start(state, ui, bot_id.clone()),
+                        // Lucide `SquarePen` (ISC).
+                        svg { "aria-hidden": "true", width: "17", height: "17", view_box: "0 0 24 24", fill: "none", stroke: "currentColor", stroke_width: "2", stroke_linecap: "round", stroke_linejoin: "round",
+                            path { d: "M12 3H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7" }
+                            path { d: "M18.375 2.625a1 1 0 0 1 3 3l-9.013 9.014a2 2 0 0 1-.853.505l-2.873.84a.5.5 0 0 1-.62-.62l.84-2.873a2 2 0 0 1 .506-.852z" }
+                        }
+                    }
+                }
             }
             // On a phone: back to the bot list.
             button {
@@ -1667,26 +1692,6 @@ fn ChatHead(
                 svg { "aria-hidden": "true", width: "20", height: "20", view_box: "0 0 24 24", fill: "none", stroke: "currentColor", stroke_width: "2", stroke_linecap: "round", stroke_linejoin: "round",
                     path { d: "m15 18-6-6 6-6" }
                 }
-            }
-            // The right side (their header): the model pill, the bot's computer, a new chat.
-            div { class: "absolute right-4 top-1/2 flex -translate-y-1/2 items-center gap-2",
-                if bot.channel.is_none() {
-                    crate::model_menu::ModelPill { bot: bot.clone() }
-                    ComputerButton { bot_id: bot.id.clone(), name: bot.name.clone() }
-                }
-            button {
-                r#type: "button",
-                "data-new-chat": true,
-                "aria-label": "New chat with {bot.name}",
-                title: "New chat (Ctrl+Shift+N)",
-                class: "flex size-8 items-center justify-center rounded-full text-ink-secondary hover:bg-raised hover:text-ink",
-                onclick: move |_| crate::chats::start(state, ui, bot_id.clone()),
-                // Lucide `SquarePen` (ISC).
-                svg { "aria-hidden": "true", width: "17", height: "17", view_box: "0 0 24 24", fill: "none", stroke: "currentColor", stroke_width: "2", stroke_linecap: "round", stroke_linejoin: "round",
-                    path { d: "M12 3H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7" }
-                    path { d: "M18.375 2.625a1 1 0 0 1 3 3l-9.013 9.014a2 2 0 0 1-.853.505l-2.873.84a.5.5 0 0 1-.62-.62l.84-2.873a2 2 0 0 1 .506-.852z" }
-                }
-            }
             }
         }
     }

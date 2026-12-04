@@ -159,6 +159,7 @@ fn Root() -> Element {
     use_hook(move || {
         looks::apply_skin(&looks.peek().skin);
         document::eval(mascots::MASCOT_LIFE);
+        document::eval(mascots::ROBOT_TINT);
         document::eval(NEW_CHAT_KEY);
     });
     // Whether this app is paired with Catbot: always, for the web and desktop apps. The phone

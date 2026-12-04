@@ -210,6 +210,96 @@ pub const MASCOT_LIFE: &str = r#"
 })();
 "#;
 
+/// The robot cat's colour, baked (stage 36.12). A robot cat is three renders: the cat with a grey
+/// shell, the shell's mask (the bot's colour, multiplied in) and its gloss (screened on top). Drawn
+/// as three layers with CSS blending, Windows' WebView left the colour layer out in the sidebar
+/// and the chat's name pill (Moxie was silver there, teal in the right panel), and WebKit has
+/// failed to repaint it before. So the page bakes the three into one picture per render and
+/// colour with a canvas, once, and shows that; the layers stay underneath only until it's ready,
+/// or for good if baking fails. A skin change bakes again in the skin's own colours.
+///
+/// It watches for robot cats (`data-robot-base`, `-mask`, `-gloss`, `-color` on the picture) as
+/// they come and change, coalesced to one look per frame.
+pub const ROBOT_TINT: &str = r#"
+(() => {
+    if (window.__catbotRobotTint) return;
+    window.__catbotRobotTint = true;
+    const images = new Map();
+    const load = (url) => {
+        if (!images.has(url)) images.set(url, new Promise((ok, no) => {
+            const image = new Image();
+            image.onload = () => ok(image);
+            image.onerror = no;
+            image.src = url;
+        }));
+        return images.get(url);
+    };
+    const baked = new Map();
+    const bake = (base, mask, gloss, colour) => {
+        const key = base + "|" + colour;
+        if (!baked.has(key)) baked.set(key, Promise.all([load(base), load(mask), load(gloss)]).then(([b, m, g]) => {
+            const w = b.naturalWidth, h = b.naturalHeight;
+            if (!w || !h) return null;
+            const tint = document.createElement("canvas");
+            tint.width = w; tint.height = h;
+            const t = tint.getContext("2d");
+            t.fillStyle = colour;
+            t.fillRect(0, 0, w, h);
+            t.globalCompositeOperation = "destination-in";
+            t.drawImage(m, 0, 0, w, h);
+            const out = document.createElement("canvas");
+            out.width = w; out.height = h;
+            const o = out.getContext("2d");
+            o.drawImage(b, 0, 0, w, h);
+            o.globalCompositeOperation = "multiply";
+            o.drawImage(tint, 0, 0);
+            o.globalCompositeOperation = "screen";
+            o.drawImage(g, 0, 0, w, h);
+            o.globalCompositeOperation = "destination-in";
+            o.drawImage(b, 0, 0, w, h);
+            return out.toDataURL("image/png");
+        }).catch(() => null));
+        return baked.get(key);
+    };
+    const robots = document.getElementsByClassName("catbot-robot");
+    let skin = 0, frame = 0;
+    const look = () => {
+        frame = 0;
+        for (const cat of robots) {
+            const { robotBase: base, robotMask: mask, robotGloss: gloss, robotColor: name } = cat.dataset;
+            const strip = cat.querySelector(".robot-looks");
+            if (!base || !mask || !gloss || !name || !strip) continue;
+            const want = base + "|" + name + "|" + skin;
+            if (cat.__tintFor === want) continue;
+            cat.__tintFor = want;
+            const colour = getComputedStyle(cat).getPropertyValue("--identity-" + name).trim();
+            if (!colour) continue;
+            bake(base, mask, gloss, colour).then((url) => {
+                if (cat.__tintFor !== want) return;
+                if (url) {
+                    strip.style.setProperty("--robot-baked", `url("${url}")`);
+                    strip.setAttribute("data-baked", "");
+                } else {
+                    strip.removeAttribute("data-baked");
+                }
+            });
+        }
+    };
+    const soon = () => { if (!frame) frame = requestAnimationFrame(look); };
+    new MutationObserver((changes) => {
+        for (const change of changes) {
+            if (change.type === "childList" ? change.addedNodes.length : change.attributeName === "data-robot-color" || change.attributeName === "data-robot-base") {
+                soon();
+                return;
+            }
+        }
+    }).observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ["data-robot-color", "data-robot-base"] });
+    // A skin changes the colours: bake again.
+    new MutationObserver(() => { skin += 1; soon(); }).observe(document.documentElement, { attributes: true, attributeFilter: ["data-skin", "class", "style"] });
+    soon();
+})();
+"#;
+
 /// What makes one picture's body move unlike the next: a tempo and a starting point, as CSS
 /// variables (read by `mascots.css`). Fixed for the picture's life, so the `style` they go in
 /// never changes after the first render. (Blinks and glances keep their own random clocks.)
@@ -339,6 +429,10 @@ fn RobotMark(mark: String, color: String, size: u32, state: String, #[props(defa
             "data-mark": "{mark}",
             "data-state": "{state}",
             "data-hop": hop.then_some("true"),
+            "data-robot-base": "{base}",
+            "data-robot-mask": "{mask}",
+            "data-robot-gloss": "{gloss}",
+            "data-robot-color": "{color}",
             style: "{vary};width:{size}px;height:{size}px",
             // The strip is clipped to one look here, not on the picture, so the "?" may sit
             // past its corner.
