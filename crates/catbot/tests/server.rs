@@ -6317,3 +6317,28 @@ async fn streamed_text_goes_out_in_batches() {
     assert_eq!(deltas.concat(), words);
     assert!(deltas.len() > 1 && deltas.len() < words.len() / 4, "{} frames for {} pieces", deltas.len(), words.len());
 }
+
+#[tokio::test]
+async fn pictures_a_reply_points_at_are_shown_with_it() {
+    let s = setup().await;
+    let mut events = s.events().await;
+    until(&mut events, "hello", |f| f["kind"] == "hello").await;
+    let (_, made) = s.call("POST", "/api/bots", Some(json!({ "name": "Palette" }))).await;
+    let bot = made["bot"]["id"].as_str().unwrap().to_string();
+    let folder = s.app.with_store(|store| store.bot_by_id(&bot)).flatten().unwrap().folder;
+    let png = b"\x89PNG\r\n\x1a\n0000IHDRrest".to_vec();
+    std::fs::create_dir_all(folder.join("attachments")).unwrap();
+    std::fs::write(folder.join("attachments/goblin_A.png"), &png).unwrap();
+    std::fs::write(folder.join("attachments/not-a-picture.png"), b"#!/bin/sh\necho hi\n").unwrap();
+    // The stand-in says "Hello, " and the message back.
+    let text = "![Goblin A, grounded](attachments/goblin_A.png) ![fake](attachments/not-a-picture.png) ![missing](attachments/gone.png) ![web](https://example.com/a.png)";
+    s.call("POST", &format!("/api/bots/{bot}/messages"), Some(json!({ "text": text }))).await;
+    let said = until(&mut events, "reply", |f| f["kind"] == "message" && f["message"]["role"] == "bot" && f["message"]["kind"] == "text").await;
+    let attached = said["message"]["attachments"].as_array().cloned().unwrap_or_default();
+    assert_eq!(attached.len(), 1, "only the real picture in its folder: {said}");
+    assert_eq!((attached[0]["name"].as_str(), attached[0]["mime"].as_str()), (Some("goblin_A.png"), Some("image/png")));
+    let url = attached[0]["url"].as_str().unwrap();
+    let got = reqwest::get(format!("{}{url}", s.base)).await.unwrap();
+    assert_eq!(got.status(), 200);
+    assert_eq!(got.bytes().await.unwrap().to_vec(), png, "served as it is, from its folder");
+}

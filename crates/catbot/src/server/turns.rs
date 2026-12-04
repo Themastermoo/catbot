@@ -478,7 +478,7 @@ async fn run(
     }
     if !result.reply.is_empty() {
         let outcome = result.outcome.as_ref();
-        let detail = json!({
+        let mut detail = json!({
             "item_id": item_id,
             "turn_id": turn_id,
             "request_message_id": wire::message_id(request_id),
@@ -486,6 +486,12 @@ async fn run(
             "cost_usd": outcome.and_then(|o| o.cost_usd),
             "duration_ms": outcome.and_then(|o| o.duration_ms),
         });
+        // Pictures it points at in its folder, shown with the reply (stage 36.7).
+        let pictures = super::attachments::reply_pictures(app, bot, &result.reply);
+        if !pictures.is_empty() {
+            detail["attachments"] = json!(pictures);
+            detail["picture"] = json!(true);
+        }
         save_and_send(app, thread, Role::Bot, &result.reply, Some(&detail));
         super::inbox::answered_in(app, thread);
     }

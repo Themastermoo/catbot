@@ -233,8 +233,137 @@ fn decode(value: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+// ---- pictures a reply points at (stage 36.7) -------------------------------------------------
+
+/// The most pictures one reply brings into the chat, and the largest.
+const MOST_PICTURES: usize = 8;
+const LARGEST_PICTURE: u64 = 25 * 1024 * 1024;
+
+/// The places a reply's Markdown pictures point at (`![words](place)`), in order, outside ones
+/// (http, data) left out: the chat shows no outside pictures.
+pub fn picture_places(reply: &str) -> Vec<String> {
+    let mut places = Vec::new();
+    let mut rest = reply;
+    while let Some(start) = rest.find("![") {
+        rest = &rest[start + 2..];
+        let Some(close) = rest.find("](") else { break };
+        if rest[..close].contains('\n') {
+            continue;
+        }
+        let after = &rest[close + 2..];
+        let (place, used) = if let Some(inner) = after.strip_prefix('<') {
+            match inner.find('>') {
+                Some(end) => (inner[..end].to_string(), end + 2),
+                None => continue,
+            }
+        } else {
+            match after.find(')') {
+                Some(end) => {
+                    let inside = &after[..end];
+                    (inside.split_once(" \"").map(|(p, _)| p).unwrap_or(inside).trim().to_string(), end + 1)
+                }
+                None => continue,
+            }
+        };
+        rest = &after[used.min(after.len())..];
+        let lower = place.to_lowercase();
+        if place.is_empty() || lower.starts_with("http:") || lower.starts_with("https:") || lower.starts_with("data:") || places.contains(&place) {
+            continue;
+        }
+        places.push(place);
+    }
+    places
+}
+
+/// A picture's type by its first bytes, so a name alone can't pass something else off.
+fn picture_kind(head: &[u8]) -> Option<&'static str> {
+    if head.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Some("image/png")
+    } else if head.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        Some("image/jpeg")
+    } else if head.starts_with(b"GIF87a") || head.starts_with(b"GIF89a") {
+        Some("image/gif")
+    } else if head.len() >= 12 && &head[..4] == b"RIFF" && &head[8..12] == b"WEBP" {
+        Some("image/webp")
+    } else {
+        None
+    }
+}
+
+/// The pictures a bot's reply points at, as attachments to show with it (stage 36.7: a bot
+/// writing `![Goblin A](attachments/goblin_A.png)` showed only its words). Inside the bot's
+/// folder a picture is shown where it is; elsewhere in the person's home (outside hidden
+/// folders) it's copied into the bot's `attachments/` first. Real pictures only, at most 25 MB,
+/// eight to a reply.
+pub fn reply_pictures(app: &App, bot: &Bot, reply: &str) -> Vec<Value> {
+    let Ok(folder) = bot.folder.canonicalize() else { return Vec::new() };
+    let home = crate::store::user_home().canonicalize().unwrap_or_else(|_| crate::store::user_home());
+    let mut shown = Vec::new();
+    for place in picture_places(reply).into_iter().take(MOST_PICTURES) {
+        let place = place.strip_prefix("file://").unwrap_or(&place).replace("%20", " ");
+        let path = if let Some(under_home) = place.strip_prefix("~/") {
+            home.join(under_home)
+        } else if Path::new(&place).is_absolute() {
+            PathBuf::from(&place)
+        } else {
+            folder.join(&place)
+        };
+        let Ok(path) = path.canonicalize() else { continue };
+        let Ok(meta) = std::fs::metadata(&path) else { continue };
+        if !meta.is_file() || meta.len() == 0 || meta.len() > LARGEST_PICTURE {
+            continue;
+        }
+        let inside = path.starts_with(&folder);
+        let at_home = path.strip_prefix(&home).is_ok_and(|rel| !rel.components().any(|c| c.as_os_str().to_string_lossy().starts_with('.')));
+        if !inside && !at_home {
+            continue;
+        }
+        let mut head = [0u8; 16];
+        let read = std::fs::File::open(&path).and_then(|mut f| std::io::Read::read(&mut f, &mut head)).unwrap_or(0);
+        let Some(mime) = picture_kind(&head[..read]) else { continue };
+        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "picture".into());
+        let kept = if inside {
+            path.clone()
+        } else {
+            let dir = folder.join("attachments");
+            if std::fs::create_dir_all(&dir).is_err() {
+                continue;
+            }
+            let copy = free_copy(&dir, &clean(&name));
+            if std::fs::copy(&path, &copy).is_err() {
+                continue;
+            }
+            copy
+        };
+        if let Some(attachment) = app.with_store(|store| store.add_attachment(&bot.id, &name, &kept, mime, meta.len())) {
+            shown.push(describe(&attachment));
+        }
+    }
+    shown
+}
+
+/// A free name for a copy in `dir`: the name itself, or "name (2).png" and on.
+fn free_copy(dir: &Path, name: &str) -> PathBuf {
+    let first = dir.join(name);
+    if !first.exists() {
+        return first;
+    }
+    let (stem, ext) = name.rsplit_once('.').map(|(s, e)| (s.to_string(), format!(".{e}"))).unwrap_or((name.to_string(), String::new()));
+    (2..).map(|n| dir.join(format!("{stem} ({n}){ext}"))).find(|p| !p.exists()).unwrap_or(first)
+}
+
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_reply_s_pictures_are_found_by_their_places() {
+        let reply = "Here:\n\n![Goblin A, grounded](attachments/goblin_A.png)\n![B](<my pics/b c.png>)\n![C](/abs/c.png \"title\")\n![web](https://x.com/a.png) ![again](attachments/goblin_A.png) ![x](data:image/png;base64,AA)";
+        assert_eq!(super::picture_places(reply), ["attachments/goblin_A.png", "my pics/b c.png", "/abs/c.png"]);
+        assert!(super::picture_places("no pictures [link](a.png)").is_empty());
+        assert_eq!(super::picture_kind(b"\x89PNG\r\n\x1a\nrest"), Some("image/png"));
+        assert_eq!(super::picture_kind(b"#!/bin/sh\n"), None);
+    }
+
     use super::*;
 
     #[test]
