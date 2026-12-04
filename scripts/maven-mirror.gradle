@@ -1,0 +1,21 @@
+// Catbot's phone build on GitHub's machines (stage 36.8): Maven Central's own address answers
+// "429 Too Many Requests" to busy build machines (v0.2.9's release failed on it twice), so
+// Gradle fetches from Google's mirror of Maven Central instead: the same files, checked the same
+// way. scripts/build-android.sh puts this in ~/.gradle/init.d on GitHub only.
+def central = ['https://repo.maven.apache.org/maven2', 'https://repo1.maven.org/maven2']
+def mirror = 'https://maven-central.storage-download.googleapis.com/maven2/'
+def redirect = { repos ->
+    repos.withType(MavenArtifactRepository).configureEach { repo ->
+        if (central.contains(repo.url.toString().replaceAll('/+$', ''))) {
+            repo.url = mirror
+        }
+    }
+}
+beforeSettings { settings ->
+    redirect(settings.pluginManagement.repositories)
+    redirect(settings.dependencyResolutionManagement.repositories)
+}
+allprojects { project ->
+    redirect(project.buildscript.repositories)
+    redirect(project.repositories)
+}

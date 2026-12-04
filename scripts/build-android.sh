@@ -42,8 +42,23 @@ command -v dx >/dev/null || stop "dx (the Dioxus tool) isn't installed; see READ
 BUILD_TOOLS="$(ls -d "$ANDROID_HOME"/build-tools/*/ 2>/dev/null | sort -V | tail -1)"
 [[ -n "$BUILD_TOOLS" ]] || stop "No Android build-tools in $ANDROID_HOME/build-tools."
 
+# On GitHub's machines Maven Central turns busy builders away ("429 Too Many Requests"), so Gradle
+# goes to Google's mirror of it (scripts/maven-mirror.gradle), and a refused build tries again.
+if [[ "${GITHUB_ACTIONS:-}" == true || -n "${CATBOT_MAVEN_MIRROR:-}" ]]; then
+  mkdir -p "${GRADLE_USER_HOME:-$HOME/.gradle}/init.d"
+  cp scripts/maven-mirror.gradle "${GRADLE_USER_HOME:-$HOME/.gradle}/init.d/catbot-maven-mirror.gradle"
+  say "Fetching Gradle's parts from Google's mirror of Maven Central…"
+fi
+
 say "Building the app's Rust and its Android project…"
-dx build -p catbot-ui --platform android --release --target aarch64-linux-android
+for attempt in 1 2 3; do
+  if dx build -p catbot-ui --platform android --release --target aarch64-linux-android; then
+    break
+  fi
+  [[ $attempt -lt 3 ]] || stop "The Android build failed three times."
+  say "It failed (attempt $attempt); trying again in a minute…"
+  sleep 60
+done
 
 say "Naming it Catbot and giving it the teal cat icon…"
 # dx names the app after the crate (CatbotUi) and uses Dioxus's own adaptive icon.
@@ -93,7 +108,14 @@ grep -q REQUEST_INSTALL_PACKAGES "$MANIFEST" && grep -q catbot_updates "$MANIFES
 sed -i 's/isMinifyEnabled = true/isMinifyEnabled = false/' "$APP/app/build.gradle.kts"
 
 say "Packing the release build…"
-(cd "$APP" && ./gradlew --quiet assembleRelease)
+for attempt in 1 2 3; do
+  if (cd "$APP" && ./gradlew --quiet assembleRelease); then
+    break
+  fi
+  [[ $attempt -lt 3 ]] || stop "Gradle failed three times."
+  say "Gradle failed (attempt $attempt); trying again in a minute…"
+  sleep 60
+done
 UNSIGNED="$(ls "$APP"/app/build/outputs/apk/release/*-unsigned.apk 2>/dev/null | head -1)"
 [[ -n "$UNSIGNED" ]] || stop "Gradle didn't make a release APK."
 
