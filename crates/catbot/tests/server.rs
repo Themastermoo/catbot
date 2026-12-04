@@ -6064,10 +6064,12 @@ async fn an_update_is_downloaded_checked_installed_and_can_go_back() {
     // A release whose download isn't what release.json says is thrown away.
     publish(gh, &release, &files, "9.0.0", store + 1, "new", Some("0000"));
     assert_eq!(s.call("PUT", "/api/version", Some(json!({ "repo": "moo/catbot" }))).await.0, 200);
+    let mut events = s.events().await;
     let (_, checked) = s.call("POST", "/api/version/check", Some(json!({}))).await;
     assert_eq!((checked["newer"].as_bool(), checked["offer"]["version"].as_str(), checked["offer"]["canInstall"].as_bool()), (Some(true), Some("9.0.0"), Some(true)), "{checked}");
     assert_eq!(checked["offer"]["notes"], "Faster cats.");
-    let mut events = s.events().await;
+    // The banner hears of a check at once (stage 36.9).
+    until(&mut events, "the check told", |f| f["kind"] == "update").await;
     assert_eq!(s.call("POST", "/api/version/download", None).await.0, 202);
     let failed = until(&mut events, "the failed download", |f| f["kind"] == "update" && f["update"]["error"].is_string()).await;
     assert!(failed["update"]["error"].as_str().unwrap().contains("checksum"), "{failed}");

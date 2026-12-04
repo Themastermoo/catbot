@@ -125,6 +125,9 @@ pub async fn check(app: &App) -> Answer {
     let mut kept = saved(app);
     kept["checked"] = checked.clone();
     app.try_store(|store| store.set_setting(KEY, &kept)).map_err(fail)?;
+    // The banner hears of it at once (stage 36.9: a check in Settings found v0.2.10, and the
+    // banner didn't show it until the window was reloaded).
+    super::updates::tell(app, json!({}));
     Ok((StatusCode::OK, checked))
 }
 

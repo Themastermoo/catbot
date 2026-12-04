@@ -219,7 +219,7 @@ fn save(app: &App, change: impl FnOnce(&mut Value)) -> Result<(), String> {
 }
 
 /// Tells every window what's going on.
-fn tell(app: &App, extra: Value) {
+pub(super) fn tell(app: &App, extra: Value) {
     let mut frame = json!({ "kind": "update", "update": wire(app) });
     if let (Some(frame), Some(extra)) = (frame.as_object_mut(), extra.as_object()) {
         frame.extend(extra.clone());
