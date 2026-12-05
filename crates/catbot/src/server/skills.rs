@@ -69,7 +69,11 @@ fn library_dir(store: &Store) -> PathBuf {
 
 /// Every skill in the library, by name.
 pub fn library(store: &Store) -> Vec<Skill> {
-    let mut skills: Vec<Skill> = std::fs::read_dir(library_dir(store))
+    read_library(&library_dir(store))
+}
+
+fn read_library(dir: &Path) -> Vec<Skill> {
+    let mut skills: Vec<Skill> = std::fs::read_dir(dir)
         .into_iter()
         .flatten()
         .flatten()
@@ -82,9 +86,19 @@ pub fn library(store: &Store) -> Vec<Skill> {
 
 /// The skills a bot uses (settings key `skills:<bot>`), as still in the library.
 pub fn of(store: &Store, bot_id: &str) -> Vec<String> {
-    let wanted: Vec<String> = store.setting(&format!("skills:{bot_id}")).ok().flatten().and_then(|v| serde_json::from_value(v).ok()).unwrap_or_default();
-    let have: Vec<String> = library(store).into_iter().map(|s| s.name).collect();
-    wanted.into_iter().filter(|n| have.contains(n)).collect()
+    let wanted = selected_names(store, bot_id);
+    if wanted.is_empty() {
+        return wanted;
+    }
+    available_names(wanted, &library(store))
+}
+
+fn selected_names(store: &Store, bot_id: &str) -> Vec<String> {
+    store.setting(&format!("skills:{bot_id}")).ok().flatten().and_then(|v| serde_json::from_value(v).ok()).unwrap_or_default()
+}
+
+fn available_names(wanted: Vec<String>, skills: &[Skill]) -> Vec<String> {
+    wanted.into_iter().filter(|name| skills.iter().any(|s| &s.name == name)).collect()
 }
 
 /// Sets the skills a bot uses (from a bot PATCH's `skills`).
@@ -141,7 +155,9 @@ fn already_placed(from: &Path, to: &Path) -> bool {
 /// any Catbot put there before that the bot no longer uses taken away. Returns what the bot is
 /// told about them (nothing for Claude, which finds them itself).
 pub fn place(app: &App, bot: &Bot, folder: &Path) -> String {
-    let Some((library_dir, names, skills)) = app.with_store(|store| Ok((library_dir(store), of(store, &bot.id), library(store)))) else { return String::new() };
+    let Some((library_dir, wanted)) = app.with_store(|store| Ok((library_dir(store), selected_names(store, &bot.id)))) else { return String::new() };
+    let skills = if wanted.is_empty() { Vec::new() } else { read_library(&library_dir) };
+    let names = available_names(wanted, &skills);
     let target = folder.join(".claude").join("skills");
     if let Ok(entries) = std::fs::read_dir(&target) {
         for entry in entries.flatten() {

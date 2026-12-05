@@ -40,6 +40,9 @@ pub fn system_prompt(bot: &Bot, codex: Option<&Path>, memory: Option<&Path>) -> 
         "\n\nYour own working folder is {}. Keep your files there; other bots have their own folders.",
         bot.folder.display()
     ));
+    prompt.push_str("\n\nAnswer quick questions directly. For longer work in a conversation with the person, say briefly what \
+        you are starting before the first slow step. While working, share a short update when you have a result, change \
+        direction, or hit a blocker. If the person asks for quiet or a specific output format, follow that request.");
     if let Some(codex) = codex {
         prompt.push_str(&format!(
             "\n\nCodex, the shared memory of all the person's bots, is an Obsidian vault of Markdown notes at {path}. \

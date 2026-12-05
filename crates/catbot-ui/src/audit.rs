@@ -9,7 +9,7 @@ use crate::api;
 const HEADING: &str = "text-[17px] font-semibold text-ink";
 
 /// The kinds of line, as the filter names them.
-const KINDS: [(&str, &str); 8] = [
+const KINDS: [(&str, &str); 9] = [
     ("", "Everything"),
     ("tool", "Tools used"),
     ("tool.failed", "Tools that failed"),
@@ -18,12 +18,14 @@ const KINDS: [(&str, &str); 8] = [
     ("answered", "Your answers"),
     ("allowed", "Allowed by a rule"),
     ("handover", "Computer handed over"),
+    // Stage 36.17: an old conversation the AI turned down at once, gone on afresh.
+    ("session.fresh", "Fresh conversation"),
 ];
 
 fn kind_dot(kind: &str) -> &'static str {
     match kind {
         "tool.failed" => "bg-danger",
-        "asked" | "handover" => "bg-warning",
+        "asked" | "handover" | "session.fresh" => "bg-warning",
         "answered" | "network" => "bg-accent",
         _ => "bg-ink/30",
     }

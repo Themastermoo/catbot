@@ -268,6 +268,22 @@ fn register(app: &App, thread: &str, bot_id: &str) -> Result<(String, Arc<Notify
 /// What one run of the CLI produced.
 /// How long an AI that didn't answer gets before it's tried once more (stage 27).
 const RETRY_SECONDS: u64 = 5;
+/// A turn turned down within this many seconds counts as failing at once (stage 36.17).
+const QUICK_FAILURE_SECONDS: u64 = 10;
+
+/// A turn that failed going on with an old conversation, with nothing done, for a reason that
+/// a fresh conversation might get past: not stopped, no reply, no tool run, and not a usage
+/// limit or an outage (those have their own way on).
+fn fails_on_resume(result: &Result_) -> bool {
+    if result.stopped || !result.reply.trim().is_empty() || result.steps.iter().any(|s| !matches!(s, Step::Error { .. })) {
+        return false;
+    }
+    let failed = result.outcome.as_ref().is_some_and(|o| !o.ok) || !result.errors.is_empty();
+    let said: String = result.outcome.as_ref().and_then(|o| o.result.clone()).into_iter().chain(result.errors.iter().cloned()).collect::<Vec<_>>().join(" ");
+    let lower = said.to_lowercase();
+    let elsewhere = super::backups::says_limit(&said) || ["overloaded", "rate limit", "529", "503", "502", "timed out", "network", "connection", "login", "api key", "unauthorized", "401", "403"].iter().any(|w| lower.contains(w));
+    failed && !elsewhere
+}
 
 #[derive(Default)]
 struct Result_ {
@@ -328,6 +344,8 @@ async fn run(
         record.push(&event);
         app.hub.send(runtime(thread, turn_id, event))
     };
+    // Which bot answers, for "Kiwi is working…" in a chat with several (stage 29.12).
+    emit(json!({ "type": "turn.started", "botId": bot.id }));
     // The Chief of Staff is told its role and the whole team, wherever it answers.
     let mut dressed = bot.clone();
     if let Some(chief) = super::chief::chief(app).filter(|c| c.id == bot.id) {
@@ -346,8 +364,6 @@ async fn run(
     let open = super::bot_tools::open(app, &dressed, thread);
     let bot = &dressed;
     app.announce_bot(&bot.id);
-    // Which bot answers, for "Kiwi is working…" in a chat with several (stage 29.12).
-    emit(json!({ "type": "turn.started", "botId": bot.id }));
 
     let codex = chat::codex_dir(bot, &app.codex);
     app.seed_memory(bot);
@@ -373,7 +389,9 @@ async fn run(
         Session::New(_) if who.engine == engines::CLAUDE => format!("{}{text}", so_far(app, thread, if fresh { i64::MAX } else { request_id }, who)),
         _ => text.to_string(),
     };
+    let tried = std::time::Instant::now();
     let mut result = drive(app, bot, &session, &prompt_for(bot, &session), codex.clone(), thread, &item_id, &cancel, &emit, open.as_ref(), !guest).await;
+    let quick = tried.elapsed() < std::time::Duration::from_secs(QUICK_FAILURE_SECONDS);
     let lost = result.outcome.as_ref().is_some_and(|o| !o.ok && o.result.as_deref().is_some_and(chat::says_lost))
         || result.errors.iter().any(|e| chat::says_lost(e));
     if matches!(session, Session::Resume(_)) && lost && !result.stopped {
@@ -382,6 +400,20 @@ async fn run(
         app.with_store(|store| store.set_session(thread, &id));
         let note = "Claude no longer had this conversation, so it continued in a fresh one.";
         save_and_send(app, thread, Role::Note, note, None);
+        session = Session::New(id);
+        result = drive(app, bot, &session, &prompt_for(bot, &session), codex.clone(), thread, &item_id, &cancel, &emit, open.as_ref(), !guest).await;
+    } else if matches!(session, Session::Resume(_)) && quick && fails_on_resume(&result) {
+        // Stage 36.17 (Moo's ask, 2026-12-05): a turn going on with an old conversation that the
+        // AI turned down at once, for no reason Catbot knows (not a limit, not an outage), goes
+        // again in a fresh conversation, shown what was said. Church Center Upgrades' turns all
+        // failed in 0.7 s until Moo switched its AI and back, which did just that. Each time is
+        // in the audit log ("Fresh conversation"), to see whether it happens a lot.
+        let said = result.outcome.as_ref().and_then(|o| o.result.clone()).into_iter().chain(result.errors.iter().cloned()).collect::<Vec<_>>().join(" ");
+        let said: String = said.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(300).collect();
+        let id = uuid::Uuid::new_v4().to_string();
+        app.with_store(|store| store.set_session(thread, &id));
+        super::audit::note(app, &bot.id, thread, "session.fresh", &format!("Its conversation with {} failed at once, so it started a fresh one: {}", engines::find(&bot.engine).map(|e| e.name).unwrap_or(&bot.engine), if said.is_empty() { "no reason given" } else { said.as_str() }), json!({ "engine": bot.engine, "said": said, "seconds": tried.elapsed().as_secs_f64() }));
+        save_and_send(app, thread, Role::Note, "Its AI turned this conversation down straight away, so it went on in a fresh one, shown what was said here.", None);
         session = Session::New(id);
         result = drive(app, bot, &session, &prompt_for(bot, &session), codex.clone(), thread, &item_id, &cancel, &emit, open.as_ref(), !guest).await;
     }
@@ -1174,10 +1206,24 @@ pub fn save_and_send(app: &App, thread: &str, role: Role, body: &str, detail: Op
 
 #[cfg(test)]
 mod tests {
-    use super::{Outcome, Result_, Step, doing_of, silent_failure};
+    use super::{Outcome, Result_, Step, doing_of, fails_on_resume, silent_failure};
 
     fn ended(ok: bool, said: Option<&str>) -> Result_ {
         Result_ { outcome: Some(Outcome { ok, result: said.map(str::to_string), ..Outcome::default() }), ..Result_::default() }
+    }
+
+    #[test]
+    fn a_conversation_turned_down_at_once_goes_on_afresh() {
+        assert!(fails_on_resume(&ended(false, Some("Prompt is too long"))));
+        assert!(fails_on_resume(&ended(false, None)));
+        assert!(fails_on_resume(&Result_ { steps: vec![Step::Error { message: "invalid request".into() }], errors: vec!["invalid request".into()], ..Result_::default() }));
+        // Not for a limit, an outage or a sign-in, nor once it has done something, nor when stopped.
+        assert!(!fails_on_resume(&ended(false, Some("You've hit your usage limit"))));
+        assert!(!fails_on_resume(&ended(false, Some("API Error: 529 Overloaded"))));
+        assert!(!fails_on_resume(&ended(false, Some("Invalid API key · Please run /login"))));
+        assert!(!fails_on_resume(&Result_ { reply: "Hi".into(), ..ended(false, Some("x")) }));
+        assert!(!fails_on_resume(&Result_ { stopped: true, ..ended(false, Some("x")) }));
+        assert!(!fails_on_resume(&ended(true, Some(""))));
     }
 
     #[test]

@@ -466,8 +466,13 @@ async fn notice(method: &str, params: &Value, tx: &mpsc::Sender<Event>, heard: &
     match method {
         "item/agentMessage/delta" => {
             if let Some(text) = params["delta"].as_str().filter(|t| !t.is_empty()) {
-                heard.lock().expect("heard lock").text.push_str(text);
-                let _ = tx.send(Event::TextDelta { text: text.to_string() }).await;
+                let delta = {
+                    let mut heard = heard.lock().expect("heard lock");
+                    let starts_paragraph = heard.text.is_empty() && !heard.said.is_empty();
+                    heard.text.push_str(text);
+                    if starts_paragraph { format!("\n\n{text}") } else { text.to_string() }
+                };
+                let _ = tx.send(Event::TextDelta { text: delta }).await;
             }
         }
         "item/reasoning/summaryTextDelta" | "item/reasoning/textDelta" => {
@@ -492,10 +497,21 @@ async fn notice(method: &str, params: &Value, tx: &mpsc::Sender<Event>, heard: &
             let id = item["id"].as_str().unwrap_or("item").to_string();
             if item["type"] == "agentMessage" {
                 let text = item["text"].as_str().unwrap_or_default().to_string();
-                let mut heard = heard.lock().expect("heard lock");
-                heard.text.clear();
-                if !text.trim().is_empty() {
-                    heard.said.push(text);
+                let delta = {
+                    let mut heard = heard.lock().expect("heard lock");
+                    let streamed = std::mem::take(&mut heard.text);
+                    let completed = if text.is_empty() { &streamed } else { &text };
+                    let mut delta = completed.strip_prefix(&streamed).unwrap_or_default().to_string();
+                    if !completed.trim().is_empty() {
+                        if streamed.is_empty() && !heard.said.is_empty() {
+                            delta.insert_str(0, "\n\n");
+                        }
+                        heard.said.push(completed.clone());
+                    }
+                    delta
+                };
+                if !delta.is_empty() {
+                    let _ = tx.send(Event::TextDelta { text: delta }).await;
                 }
                 return;
             }
@@ -832,6 +848,25 @@ pub async fn sign_in(program: &Path, how: &str, finished: impl FnOnce(Value) + S
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn commentary_reaches_the_chat_before_the_next_item_without_echoing_tokens() {
+        let (tx, mut rx) = mpsc::channel(8);
+        let heard = Mutex::new(Heard::default());
+        let complete = |text: &str| json!({ "item": { "type": "agentMessage", "text": text } });
+
+        notice("item/completed", &complete("Checking the logs."), &tx, &heard).await;
+        assert!(matches!(rx.try_recv(), Ok(Event::TextDelta { text }) if text == "Checking the logs."));
+        notice("item/agentMessage/delta", &json!({ "delta": "Found" }), &tx, &heard).await;
+        notice("item/completed", &complete("Found the cause."), &tx, &heard).await;
+        assert!(matches!(rx.try_recv(), Ok(Event::TextDelta { text }) if text == "\n\nFound"));
+        assert!(matches!(rx.try_recv(), Ok(Event::TextDelta { text }) if text == " the cause."));
+        notice("item/agentMessage/delta", &json!({ "delta": "Fixed." }), &tx, &heard).await;
+        notice("item/completed", &complete("Fixed."), &tx, &heard).await;
+        assert!(matches!(rx.try_recv(), Ok(Event::TextDelta { text }) if text == "\n\nFixed."));
+        assert!(rx.try_recv().is_err());
+        assert_eq!(heard.lock().unwrap().said, ["Checking the logs.", "Found the cause.", "Fixed."]);
+    }
 
     #[test]
     fn approval_levels() {
