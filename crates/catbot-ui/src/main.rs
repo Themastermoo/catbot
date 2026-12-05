@@ -25,6 +25,7 @@ mod team;
 mod burst;
 mod teams;
 mod grok;
+mod terminal;
 mod mausbot;
 mod triggers;
 mod chief;
@@ -161,6 +162,20 @@ fn Root() -> Element {
         document::eval(mascots::MASCOT_LIFE);
         document::eval(mascots::ROBOT_TINT);
         document::eval(NEW_CHAT_KEY);
+    });
+    // "Open in Konsole" on a shell code block (stage 36.13): the desktop app on Linux only.
+    #[cfg(all(feature = "desktop", target_os = "linux"))]
+    use_future(|| async {
+        if !terminal::available() {
+            return;
+        }
+        let mut clicks = document::eval(terminal::CLICKS);
+        while let Ok(block) = clicks.recv::<serde_json::Value>().await {
+            let (language, text) = (block["language"].as_str().unwrap_or_default(), block["text"].as_str().unwrap_or_default());
+            if let Err(err) = terminal::open(language, text) {
+                eprintln!("catbot: couldn't open Konsole: {err}");
+            }
+        }
     });
     // Whether this app is paired with Catbot: always, for the web and desktop apps. The phone
     // app starts unpaired, and goes back to the pairing screen if home removes it.

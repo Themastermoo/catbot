@@ -11,7 +11,7 @@ const LINK: &str = "break-words text-accent underline decoration-accent/40 hover
 
 /// Markdown → HTML for the inside of a `.chat-md` block.
 pub fn to_html(text: &str) -> String {
-    render(text, false)
+    render(text, false, crate::terminal::available())
 }
 
 /// Cached `(is_formatted, html)` for historical chat replies so re-renders never re-parse
@@ -27,7 +27,7 @@ pub fn to_html_cached(text: &str) -> (bool, String) {
             return hit.clone();
         }
         let formatted = is_formatted(text);
-        let html = render(text, false);
+        let html = render(text, false, crate::terminal::available());
         let mut map = cell.borrow_mut();
         if map.len() >= 512 {
             map.clear();
@@ -40,10 +40,11 @@ pub fn to_html_cached(text: &str) -> (bool, String) {
 /// A memory note as HTML: like a reply, with its `[[wikilinks]]` as links to other notes
 /// (`<a data-note="target">`, opened by the memory viewer).
 pub fn note_html(text: &str) -> String {
-    render(&wikilinks(text), true)
+    render(&wikilinks(text), true, false)
 }
 
-fn render(text: &str, notes: bool) -> String {
+/// `terminal`: shell code blocks get an "Open in Konsole" button (stage 36.13; `terminal.rs`).
+fn render(text: &str, notes: bool, terminal: bool) -> String {
     let options = Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS;
     let mut out = String::with_capacity(text.len() * 2);
     // Links whose address wasn't safe: their closing tag is skipped too.
@@ -51,6 +52,8 @@ fn render(text: &str, notes: bool) -> String {
     let mut table: Vec<Alignment> = Vec::new();
     let mut in_head = false;
     let mut cell = 0;
+    // The code block being written: where its header goes, its language, and its text so far.
+    let mut code: Option<(usize, String, String)> = None;
     for event in Parser::new_ext(text, options) {
         match event {
             Event::Start(tag) => match tag {
@@ -63,11 +66,8 @@ fn render(text: &str, notes: bool) -> String {
                         CodeBlockKind::Indented => String::new(),
                     };
                     out.push_str(r#"<div dir="ltr" class="chat-code-block my-2 overflow-hidden rounded-lg border border-hairline/40 bg-inset">"#);
-                    if !language.is_empty() {
-                        out.push_str(r#"<div class="flex items-center gap-2 border-b border-hairline/30 bg-raised/30 px-3 py-1.5 text-xs"><span class="min-w-0 truncate rounded border border-hairline/40 bg-raised px-1.5 py-0.5 text-[11px] font-medium tracking-wide text-ink select-none">"#);
-                        escape_into(&mut out, &language);
-                        out.push_str("</span></div>");
-                    }
+                    // The header goes in at the end, once the block's text says whether it's a command.
+                    code = Some((out.len(), language, String::new()));
                     out.push_str(r#"<pre class="overflow-x-auto p-3 text-[13px] leading-relaxed text-ink"><code>"#);
                 }
                 Tag::List(Some(start)) => {
@@ -130,7 +130,13 @@ fn render(text: &str, notes: bool) -> String {
                 TagEnd::Paragraph => out.push_str("</p>"),
                 TagEnd::Heading(_) => out.push_str("</div>"),
                 TagEnd::BlockQuote(_) => out.push_str("</blockquote>"),
-                TagEnd::CodeBlock => out.push_str("</code></pre></div>"),
+                TagEnd::CodeBlock => {
+                    out.push_str("</code></pre></div>");
+                    if let Some((at, language, text)) = code.take() {
+                        let header = code_header(&language, &text, terminal);
+                        out.insert_str(at, &header);
+                    }
+                }
                 TagEnd::List(true) => out.push_str("</ol>"),
                 TagEnd::List(false) => out.push_str("</ul>"),
                 TagEnd::Item => out.push_str("</li>"),
@@ -155,7 +161,12 @@ fn render(text: &str, notes: bool) -> String {
                 }
                 _ => {}
             },
-            Event::Text(text) => escape_into(&mut out, &text),
+            Event::Text(text) => {
+                if let Some((_, _, kept)) = code.as_mut() {
+                    kept.push_str(&text);
+                }
+                escape_into(&mut out, &text)
+            }
             Event::Code(code) => {
                 out.push_str(r#"<code dir="ltr" class="ui-code-chip break-words [unicode-bidi:isolate]">"#);
                 escape_into(&mut out, &code);
@@ -172,6 +183,29 @@ fn render(text: &str, notes: bool) -> String {
             _ => {}
         }
     }
+    out
+}
+
+/// A code block's header: its language, and for a shell command the "Open in Konsole" button
+/// (when this app can open one). Nothing when there's neither.
+fn code_header(language: &str, text: &str, terminal: bool) -> String {
+    let button = terminal && crate::terminal::is_shell(language, text);
+    if language.is_empty() && !button {
+        return String::new();
+    }
+    let mut out = String::from(r#"<div class="flex items-center gap-2 border-b border-hairline/30 bg-raised/30 px-3 py-1.5 text-xs">"#);
+    if !language.is_empty() {
+        out.push_str(r#"<span class="min-w-0 truncate rounded border border-hairline/40 bg-raised px-1.5 py-0.5 text-[11px] font-medium tracking-wide text-ink select-none">"#);
+        escape_into(&mut out, language);
+        out.push_str("</span>");
+    }
+    if button {
+        out.push_str(r#"<button type="button" data-run-in-terminal=""#);
+        escape_into(&mut out, language);
+        out.push_str(r#"" title="Opens Konsole on this computer with this typed in. Nothing runs until you press Enter." class="ms-auto flex shrink-0 items-center gap-1 rounded border border-hairline/40 bg-raised px-1.5 py-0.5 text-[11px] font-medium text-ink-secondary hover:bg-control hover:text-ink">"#);
+        out.push_str(r#"<svg aria-hidden="true" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m4 17 6-6-6-6"/><path d="M12 19h8"/></svg>Open in Konsole</button>"#);
+    }
+    out.push_str("</div>");
     out
 }
 
@@ -388,5 +422,20 @@ mod tests {
         assert!(is_formatted("| a | b |\n|---|---|"));
         assert!(!is_formatted("Just a sentence with a - dash and #hashtag."));
         assert!(!is_formatted("-not a list"));
+    }
+
+    #[test]
+    fn shell_blocks_get_the_konsole_button_only_when_the_app_can_open_one() {
+        let html = render("```bash\nsudo apt install -y docker-buildx\n```", false, true);
+        assert!(html.contains(r#"data-run-in-terminal="bash""#) && html.contains(">bash</span>") && html.contains("Open in Konsole"), "{html}");
+        assert!(html.find("<button").unwrap() < html.find("<pre").unwrap(), "the header is above the code: {html}");
+        // Unlabelled, but a command.
+        assert!(render("```\nsudo usermod -aG docker moo\n```", false, true).contains("data-run-in-terminal"));
+        // Not a command, or no Konsole: no button.
+        assert!(!render("```rust\nfn main() {}\n```", false, true).contains("data-run-in-terminal"));
+        assert!(!render("```\nhello there\n```", false, true).contains("<div class=\"flex items-center"));
+        assert!(!render("```bash\nls\n```", false, false).contains("data-run-in-terminal"));
+        // The text a bot wrote can't break out of the attribute.
+        assert!(!render("```bash\"><img>\nls\n```", false, true).contains("<img>"));
     }
 }
