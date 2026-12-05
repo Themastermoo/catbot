@@ -338,8 +338,13 @@ fn Internet(bot_id: String, name: String, network: String, sites: Vec<String>, o
 #[component]
 pub fn ComputerView(bot_id: String, name: String, at_boat: bool, on_close: EventHandler<()>) -> Element {
     let mut use_it = use_signal(|| false);
+    let mut url = use_signal(|| None::<Result<Option<String>, String>>);
     // Whether the person has it, and why the bot asked.
     let mut control = use_signal(|| (false, None::<String>));
+    // Whether it's on, off, or on its way (stage 36.14: it may have been put to sleep while
+    // idle), and a count that asks for the view again once it's on.
+    let mut power = use_signal(|| None::<String>);
+    let mut tries = use_signal(|| 0u32);
     let id = bot_id.clone();
     use_future(move || {
         let id = id.clone();
@@ -355,6 +360,14 @@ pub fn ComputerView(bot_id: String, name: String, at_boat: bool, on_close: Event
                     }
                     if *control.peek() != (held, reason.clone()) {
                         control.set((held, reason));
+                    }
+                    let now = me["state"].as_str().map(str::to_string);
+                    if *power.peek() != now {
+                        // Just come on, with no view yet: ask for it again.
+                        if now.as_deref() == Some("on") && matches!(*url.peek(), Some(Err(_))) {
+                            *tries.write() += 1;
+                        }
+                        power.set(now);
                     }
                 }
                 crate::events::pause(2_000).await;
@@ -379,10 +392,10 @@ pub fn ComputerView(bot_id: String, name: String, at_boat: bool, on_close: Event
     };
     let mut hand_switch = hand.clone();
     let mut hand_button = hand;
-    let mut url = use_signal(|| None::<Result<Option<String>, String>>);
     let id = bot_id.clone();
     use_effect(move || {
         let how = if use_it() { "use" } else { "watch" };
+        let _ = tries();
         let id = id.clone();
         url.set(None);
         spawn(async move {
@@ -456,6 +469,30 @@ pub fn ComputerView(bot_id: String, name: String, at_boat: bool, on_close: Event
                     },
                     Some(Ok(None)) => rsx! {
                         p { class: "text-[13px] text-ink-secondary", "The live view is at home only: open Catbot on the computer it runs on." }
+                    },
+                    // Off (asleep after being idle, or never started): say so, and start it here.
+                    Some(Err(_)) if power().as_deref() == Some("off") => rsx! {
+                        div { class: "flex aspect-[16/10] w-full flex-col items-center justify-center gap-3 rounded-lg border border-hairline/40 bg-black text-[13px] text-white/70", "data-computer-off": true,
+                            span { "{name}'s computer is off." }
+                            button { r#type: "button", "data-computer-start": true, class: "rounded-full bg-accent px-4 py-1.5 text-[13px] font-semibold text-white hover:opacity-90",
+                                onclick: {
+                                    let id = bot_id.clone();
+                                    move |_| {
+                                        let id = id.clone();
+                                        power.set(Some("starting".into()));
+                                        spawn(async move {
+                                            let _ = api::call("POST", &format!("/api/computers/{id}/start"), None).await;
+                                        });
+                                    }
+                                },
+                                "Start it"
+                            }
+                        }
+                    },
+                    Some(Err(_)) if matches!(power().as_deref(), Some("starting" | "setting up")) => rsx! {
+                        div { class: "flex aspect-[16/10] w-full items-center justify-center rounded-lg border border-hairline/40 bg-black text-[13px] text-white/70", "data-computer-starting": true,
+                            "Starting {name}'s computer… (the first time can take a few minutes)"
+                        }
                     },
                     Some(Err(err)) => rsx! {
                         p { role: "alert", class: "text-[13px] text-danger", "{err}" }
