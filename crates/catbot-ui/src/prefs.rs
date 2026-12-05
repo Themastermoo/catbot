@@ -467,8 +467,10 @@ fn AppPage() -> Element {
     rsx! {
         h3 { class: SECTION, "Updates" }
         Updates { version: version.to_string() }
-        h3 { class: SECTION, "Desktop pets" }
-        div { class: CARD, crate::pets::PetsSettings {} }
+        if !crate::link::is_phone() {
+            h3 { class: SECTION, "Desktop pets" }
+            div { class: CARD, crate::pets::PetsSettings {} }
+        }
         if crate::notify::AVAILABLE {
             h3 { class: SECTION, "Notifications" }
             crate::notify::NotificationSettings {}
@@ -486,6 +488,19 @@ fn AppPage() -> Element {
     }
 }
 
+/// This device's own Catbot, whichever place is open (stage 36.18): Settings › This app is about
+/// the app here. On the phone in Home PC mode it asked home's Catbot, which answered for the home
+/// PC ("your helper builds…"), so the phone never heard of its own updates.
+async fn mine(method: &str, path: &str, body: Option<&Value>) -> Result<Value, String> {
+    if !crate::link::has_own() {
+        return api::call(method, path, body).await;
+    }
+    match api::own(method, path, body).await? {
+        (200..=299, answer) => Ok(answer),
+        (_, answer) => Err(answer["error"].as_str().map(str::to_string).unwrap_or_else(|| "this device's Catbot said no".into())),
+    }
+}
+
 /// The version, and the update check (stage 19.7.4): against Catbot's GitHub repository (its
 /// latest release, or its newest commit when it has no releases). Installing and going back are
 /// stage 28: the banner (`update.rs`) and the versions kept on this PC.
@@ -496,10 +511,11 @@ fn Updates(version: String) -> Element {
     let mut editing = use_signal(|| false);
     let mut checking = use_signal(|| false);
     let mut outcome = use_signal(|| None::<Result<Value, String>>);
-    let at_home = crate::link::active().is_none();
+    // This device's own Catbot (the phone's, the Windows app's) is always "at home" here.
+    let at_home = crate::link::active().is_none() || crate::link::has_own();
     use_effect(move || {
         spawn(async move {
-            if let Ok(answer) = api::get("/api/version").await {
+            if let Ok(answer) = mine("GET", "/api/version", None).await {
                 typed.set(answer["repo"].as_str().unwrap_or_default().to_string());
                 if !answer["checked"].is_null() {
                     outcome.set(Some(Ok(answer["checked"].clone())));
@@ -517,7 +533,7 @@ fn Updates(version: String) -> Element {
     let repo = info().and_then(|i| i["repo"].as_str().map(str::to_string));
     let save = move |_| {
         spawn(async move {
-            match api::call("PUT", "/api/version", Some(&serde_json::json!({ "repo": typed.peek().trim() }))).await {
+            match mine("PUT", "/api/version", Some(&serde_json::json!({ "repo": typed.peek().trim() }))).await {
                 Ok(answer) => {
                     info.set(Some(answer));
                     editing.set(false);
@@ -530,7 +546,7 @@ fn Updates(version: String) -> Element {
     let check = move |_| {
         checking.set(true);
         spawn(async move {
-            outcome.set(Some(api::post("/api/version/check", &serde_json::json!({})).await));
+            outcome.set(Some(mine("POST", "/api/version/check", Some(&serde_json::json!({}))).await));
             checking.set(false);
         });
     };
@@ -557,7 +573,14 @@ fn Updates(version: String) -> Element {
     };
     rsx! {
         div { class: CARD, "data-updates": true,
-            Row { label: format!("Catbot {version}"), line: built.unwrap_or_else(|| "Your helper builds each new stage and restarts Catbot; reopen this window to get it.".to_string()) }
+            Row { label: format!("Catbot {version}"), line: built.unwrap_or_else(|| {
+                // An installed app updates from releases; only the helper's build is rebuilt by it.
+                if info().is_some_and(|i| matches!(i["update"]["platform"].as_str(), Some("android" | "windows" | "linux_deb" | "linux_appimage"))) {
+                    "Updates come from Catbot's releases on GitHub.".to_string()
+                } else {
+                    "Your helper builds each new stage and restarts Catbot; reopen this window to get it.".to_string()
+                }
+            }) }
             if at_home {
                 Row { label: "GitHub repository".to_string(), line: match &repo { Some(r) => format!("Updates are checked at github.com/{r}."), None => "Where updates are checked, once Catbot is on GitHub.".to_string() },
                     button { r#type: "button", "data-edit-repo": true, class: "shrink-0 rounded-full bg-control px-3 py-1 text-[13px] font-medium text-ink hover:bg-raised", onclick: move |_| editing.toggle(),

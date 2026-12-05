@@ -151,6 +151,11 @@ pub fn PetPicture(
 ) -> Element {
     let mut open = use_signal(|| false);
     let name = bot.name.clone();
+    // A phone has no desktop for pets (stage 36.18, Moo: "remove the desktop pet from the phone
+    // version"): just the picture.
+    if crate::link::is_phone() {
+        return rsx! { span { class: "relative flex", {children} } };
+    }
     // The card is 248px; under the 60px tile picture it's centred, otherwise it starts at the picture.
     let place = if centered { "-left-[94px]" } else { "-left-1" };
     rsx! {
