@@ -1798,7 +1798,6 @@ fn FindBar() -> Element {
 #[component]
 fn ComputerButton(bot_id: String, name: String) -> Element {
     let ui = use_context::<crate::settings::Ui>();
-    let mut showing = use_signal(|| None::<bool>);
     let id = bot_id.clone();
     rsx! {
         button {
@@ -1813,7 +1812,12 @@ fn ComputerButton(bot_id: String, name: String) -> Element {
                     let list = crate::api::get("/api/computers").await.ok();
                     let entry = list.as_ref().and_then(|l| l["bots"].as_array()).and_then(|all| all.iter().find(|e| e["botId"] == id.as_str()).cloned());
                     match entry {
-                        Some(entry) => showing.set(Some(entry["kind"] == "boat")),
+                        // In the side panel, on its Computer tab (stage 36.15).
+                        Some(_) => {
+                            let (mut computer, mut open) = (ui.computer, ui.settings_open);
+                            computer.set(Some(id.clone()));
+                            open.set(true);
+                        }
                         None => {
                             let mut prefs = ui.prefs;
                             prefs.set(Some("computers".into()));
@@ -1822,9 +1826,6 @@ fn ComputerButton(bot_id: String, name: String) -> Element {
                 });
             },
             crate::sidebar::Icon { name: "monitor", size: 16 }
-        }
-        if let Some(at_boat) = showing() {
-            crate::computers::ComputerView { bot_id: bot_id.clone(), name: name.clone(), at_boat, on_close: move |_| showing.set(None) }
         }
     }
 }

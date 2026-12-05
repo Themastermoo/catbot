@@ -55,12 +55,23 @@ pub fn BotPanel(bot: Bot) -> Element {
     let mut ui = use_context::<Ui>();
     let mut tab = use_signal(|| Tab::Details);
     let mut page = use_signal(|| None::<Page>);
+    // Asked to show this bot's screen (the chat's computer button): the Computer tab, on top.
+    let me = bot.id.clone();
+    use_effect(move || {
+        if ui.computer.read().as_deref() == Some(me.as_str()) {
+            page.set(None);
+            tab.set(Tab::Computer);
+        }
+    });
+    let screen = ui.computer.read().as_deref() == Some(bot.id.as_str()) && tab() == Tab::Computer && page().is_none();
     let close = move |_| ui.settings_open.set(false);
     rsx! {
         aside {
             "aria-label": "{bot.name}",
             "data-bot-panel": true,
             class: "animate-panel-in absolute inset-0 z-40 flex h-full min-w-0 flex-col border-l border-hairline/40 bg-app md:relative md:z-20 md:w-[380px] md:shrink-0",
+            // Wider while a screen shows in it.
+            style: if screen { "width:min(580px,100%)" } else { "" },
             onkeydown: move |e| {
                 if e.key() == Key::Escape {
                     if page().is_some() { page.set(None) } else { ui.settings_open.set(false) }
@@ -614,8 +625,8 @@ fn Computer(bot: Bot, on_approvals: EventHandler<()>) -> Element {
     let state = use_context::<Signal<State>>();
     let mut ui = use_context::<Ui>();
     let mut computers = use_signal(|| None::<Value>);
-    let mut watching = use_signal(|| false);
     let mut problem = use_signal(|| None::<String>);
+    let watching = ui.computer.read().as_deref() == Some(bot.id.as_str());
     use_hook(move || {
         spawn(async move {
             if let Ok(found) = api::get("/api/computers").await {
@@ -630,6 +641,9 @@ fn Computer(bot: Bot, on_approvals: EventHandler<()>) -> Element {
     let (id, codex, codex_here) = (bot.id.clone(), bot.codex, bot.codex_here);
     rsx! {
         div { "data-panel-tabpanel": "computer", class: "pt-2",
+            if watching {
+                crate::computers::ComputerView { bot_id: bot.id.clone(), name: bot.name.clone(), at_boat, docked: true, on_close: move |_| ui.computer.set(None) }
+            } else {
             div { class: "mx-2 flex aspect-video flex-col items-center justify-center gap-2 rounded-xl bg-ink/[0.05] p-4 text-center", "data-panel-screen": true,
                 if computers().is_none() {
                     span { class: "text-[13px] text-ink-secondary", "Looking…" }
@@ -641,7 +655,7 @@ fn Computer(bot: Bot, on_approvals: EventHandler<()>) -> Element {
                     span { class: "text-[12px] text-ink-secondary",
                         if running { "On" } else { "{entry[\"state\"].as_str().unwrap_or(\"Off\")}" }
                     }
-                    button { r#type: "button", "data-panel-watch": true, class: "mt-1 rounded-full bg-composer px-3.5 py-1.5 text-[13px] font-medium text-ink ring-1 ring-inset ring-ink/[0.07] hover:bg-[color-mix(in_srgb,var(--color-composer),var(--color-ink)_7%)]", onclick: move |_| watching.set(true),
+                    button { r#type: "button", "data-panel-watch": true, class: "mt-1 rounded-full bg-composer px-3.5 py-1.5 text-[13px] font-medium text-ink ring-1 ring-inset ring-ink/[0.07] hover:bg-[color-mix(in_srgb,var(--color-composer),var(--color-ink)_7%)]", onclick: { let id = bot.id.clone(); move |_| ui.computer.set(Some(id.clone())) },
                         "Watch its screen"
                     }
                 } else {
@@ -652,6 +666,7 @@ fn Computer(bot: Bot, on_approvals: EventHandler<()>) -> Element {
                         "Give it a computer"
                     }
                 }
+            }
             }
             div { class: LABEL, span { "Where it works" } }
             NavRow { icon: "home", title: "Folder", value: short_path(&bot.folder), data: "where", onclick: move |_| ui.prefs.set(Some("computers".into())) }
@@ -673,9 +688,6 @@ fn Computer(bot: Bot, on_approvals: EventHandler<()>) -> Element {
             if let Some(err) = problem() {
                 p { role: "alert", class: "px-2 text-[12px] text-danger", "{err}" }
             }
-        }
-        if watching() {
-            crate::computers::ComputerView { bot_id: bot.id.clone(), name: bot.name.clone(), at_boat, on_close: move |_| watching.set(false) }
         }
     }
 }

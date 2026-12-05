@@ -336,7 +336,7 @@ fn Internet(bot_id: String, name: String, network: String, sites: Vec<String>, o
 /// from the bot, which is paused until it's handed back (stage 36.3); a bot that asked for help
 /// opens straight into using it.
 #[component]
-pub fn ComputerView(bot_id: String, name: String, at_boat: bool, on_close: EventHandler<()>) -> Element {
+pub fn ComputerView(bot_id: String, name: String, at_boat: bool, on_close: EventHandler<()>, #[props(default)] docked: bool) -> Element {
     let mut use_it = use_signal(|| false);
     let mut url = use_signal(|| None::<Result<Option<String>, String>>);
     // Whether the person has it, and why the bot asked.
@@ -414,6 +414,95 @@ pub fn ComputerView(bot_id: String, name: String, at_boat: bool, on_close: Event
             }
         }
     });
+    // The screen: as wide as there's room for, and never taller than the window leaves.
+    let screen = "aspect-[16/10] w-full rounded-lg border border-hairline/40 bg-black";
+    let fit = if docked { "" } else { "max-height:calc(100vh - 13rem)" };
+    let blank = "flex w-full items-center justify-center rounded-lg border border-hairline/40 bg-black text-[13px] text-white/70";
+    let body = rsx! {
+        if control().0 {
+            div { role: "status", "data-computer-held": true, class: if docked { "flex flex-col gap-2 rounded-lg bg-warning/15 px-3 py-2 text-[13px] text-ink" } else { "flex items-center gap-3 rounded-lg bg-warning/15 px-3 py-2 text-[13px] text-ink" },
+                span { class: "min-w-0 flex-1",
+                    if let Some(reason) = control().1 {
+                        span { class: "font-medium", "{name} asks you to: {reason}. " }
+                    }
+                    "You have the computer; {name} is paused until you hand it back."
+                }
+                button { r#type: "button", "data-computer-hand-back": true, class: "shrink-0 self-start rounded-full bg-accent px-3 py-1 text-[13px] font-semibold text-white hover:opacity-90",
+                    onclick: move |_| hand_button(false), "Hand back to {name}" }
+            }
+        }
+        match url() {
+            None => rsx! {
+                div { class: "{blank} aspect-[16/10]", style: fit, "Connecting…" }
+            },
+            Some(Ok(Some(link))) => rsx! {
+                iframe {
+                    key: "{link}",
+                    title: "{name}'s screen",
+                    src: "{link}",
+                    class: screen,
+                    style: fit,
+                }
+            },
+            Some(Ok(None)) => rsx! {
+                p { class: "text-[13px] text-ink-secondary", "The live view is at home only: open Catbot on the computer it runs on." }
+            },
+            // Off (asleep after being idle, or never started): say so, and start it here.
+            Some(Err(_)) if power().as_deref() == Some("off") => rsx! {
+                div { class: "{blank} aspect-[16/10] flex-col gap-3", style: fit, "data-computer-off": true,
+                    span { "{name}'s computer is off." }
+                    button { r#type: "button", "data-computer-start": true, class: "rounded-full bg-accent px-4 py-1.5 text-[13px] font-semibold text-white hover:opacity-90",
+                        onclick: {
+                            let id = bot_id.clone();
+                            move |_| {
+                                let id = id.clone();
+                                power.set(Some("starting".into()));
+                                spawn(async move {
+                                    let _ = api::call("POST", &format!("/api/computers/{id}/start"), None).await;
+                                });
+                            }
+                        },
+                        "Start it"
+                    }
+                }
+            },
+            Some(Err(_)) if matches!(power().as_deref(), Some("starting" | "setting up")) => rsx! {
+                div { class: "{blank} aspect-[16/10] px-4 text-center", style: fit, "data-computer-starting": true,
+                    "Starting {name}'s computer… (the first time can take a few minutes)"
+                }
+            },
+            Some(Err(err)) => rsx! {
+                p { role: "alert", class: "text-[13px] text-danger", "{err}" }
+            },
+        }
+        p { class: "text-[12px] text-ink-tertiary",
+            if use_it() { "Your clicks and typing go to the bot's computer, and the bot waits. It can see what you did once you hand it back." } else { "Watching only: your clicks don't reach it." }
+        }
+    };
+    let switch = rsx! {
+        label { class: "flex items-center gap-2 text-[13px] text-ink-secondary",
+            crate::settings::Switch { checked: use_it(), disabled: false, label: "Let me use it".to_string(), on_toggle: move |_| hand_switch(!use_it()) }
+            "Let me use it"
+        }
+    };
+    if docked {
+        // In the side panel (stage 36.15): no cover over the chat.
+        return rsx! {
+            div { "data-computer-view": "{bot_id}", "data-computer-docked": true, class: "flex flex-col gap-3",
+                div { class: "flex items-center gap-2",
+                    span { class: "min-w-0 flex-1 truncate text-[14px] font-medium text-ink", "Its screen" }
+                    if let Some(Ok(Some(link))) = url() {
+                        a { class: "text-[12px] text-accent underline", href: "{link}", target: "_blank", rel: "noopener", "Open in a new tab" }
+                    }
+                    button { r#type: "button", "aria-label": "Close the screen", title: "Close the screen",
+                        class: "flex size-7 items-center justify-center rounded-md text-ink-secondary hover:bg-control hover:text-ink",
+                        onclick: move |_| on_close.call(()), "×" }
+                }
+                {switch}
+                {body}
+            }
+        };
+    }
     rsx! {
         div {
             class: "fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4",
@@ -422,7 +511,7 @@ pub fn ComputerView(bot_id: String, name: String, at_boat: bool, on_close: Event
                 role: "dialog",
                 "aria-label": "{name}'s computer",
                 "data-computer-view": "{bot_id}",
-                class: "flex w-full max-w-[1100px] flex-col gap-3 rounded-2xl bg-panel p-4 shadow-2xl",
+                class: "flex max-h-full w-full max-w-[1100px] flex-col gap-3 overflow-y-auto rounded-2xl bg-panel p-4 shadow-2xl",
                 onclick: move |e| e.stop_propagation(),
                 div { class: "flex items-center gap-3",
                     span { class: "min-w-0 flex-1 truncate text-[15px] font-semibold text-ink", "{name}'s computer" }
@@ -431,10 +520,7 @@ pub fn ComputerView(bot_id: String, name: String, at_boat: bool, on_close: Event
                             a { class: "text-[12px] text-accent underline", href: "{link}", target: "_blank", rel: "noopener", "Open in a new tab" }
                         }
                     }
-                    label { class: "flex items-center gap-2 text-[13px] text-ink-secondary",
-                        crate::settings::Switch { checked: use_it(), disabled: false, label: "Let me use it".to_string(), on_toggle: move |_| hand_switch(!use_it()) }
-                        "Let me use it"
-                    }
+                    {switch}
                     button {
                         r#type: "button",
                         "aria-label": "Close",
@@ -443,64 +529,7 @@ pub fn ComputerView(bot_id: String, name: String, at_boat: bool, on_close: Event
                         "×"
                     }
                 }
-                if control().0 {
-                    div { role: "status", "data-computer-held": true, class: "flex items-center gap-3 rounded-lg bg-warning/15 px-3 py-2 text-[13px] text-ink",
-                        span { class: "min-w-0 flex-1",
-                            if let Some(reason) = control().1 {
-                                span { class: "font-medium", "{name} asks you to: {reason}. " }
-                            }
-                            "You have the computer; {name} is paused until you hand it back."
-                        }
-                        button { r#type: "button", "data-computer-hand-back": true, class: "shrink-0 rounded-full bg-accent px-3 py-1 text-[13px] font-semibold text-white hover:opacity-90",
-                            onclick: move |_| hand_button(false), "Hand back to {name}" }
-                    }
-                }
-                match url() {
-                    None => rsx! {
-                        div { class: "flex aspect-[16/10] w-full items-center justify-center rounded-lg border border-hairline/40 bg-black text-[13px] text-white/70", "Connecting…" }
-                    },
-                    Some(Ok(Some(link))) => rsx! {
-                        iframe {
-                            key: "{link}",
-                            title: "{name}'s screen",
-                            src: "{link}",
-                            class: "aspect-[16/10] w-full rounded-lg border border-hairline/40 bg-black",
-                        }
-                    },
-                    Some(Ok(None)) => rsx! {
-                        p { class: "text-[13px] text-ink-secondary", "The live view is at home only: open Catbot on the computer it runs on." }
-                    },
-                    // Off (asleep after being idle, or never started): say so, and start it here.
-                    Some(Err(_)) if power().as_deref() == Some("off") => rsx! {
-                        div { class: "flex aspect-[16/10] w-full flex-col items-center justify-center gap-3 rounded-lg border border-hairline/40 bg-black text-[13px] text-white/70", "data-computer-off": true,
-                            span { "{name}'s computer is off." }
-                            button { r#type: "button", "data-computer-start": true, class: "rounded-full bg-accent px-4 py-1.5 text-[13px] font-semibold text-white hover:opacity-90",
-                                onclick: {
-                                    let id = bot_id.clone();
-                                    move |_| {
-                                        let id = id.clone();
-                                        power.set(Some("starting".into()));
-                                        spawn(async move {
-                                            let _ = api::call("POST", &format!("/api/computers/{id}/start"), None).await;
-                                        });
-                                    }
-                                },
-                                "Start it"
-                            }
-                        }
-                    },
-                    Some(Err(_)) if matches!(power().as_deref(), Some("starting" | "setting up")) => rsx! {
-                        div { class: "flex aspect-[16/10] w-full items-center justify-center rounded-lg border border-hairline/40 bg-black text-[13px] text-white/70", "data-computer-starting": true,
-                            "Starting {name}'s computer… (the first time can take a few minutes)"
-                        }
-                    },
-                    Some(Err(err)) => rsx! {
-                        p { role: "alert", class: "text-[13px] text-danger", "{err}" }
-                    },
-                }
-                p { class: "text-[12px] text-ink-tertiary",
-                    if use_it() { "Your clicks and typing go to the bot's computer, and the bot waits. It can see what you did once you hand it back." } else { "Watching only: your clicks don't reach it." }
-                }
+                {body}
             }
         }
     }

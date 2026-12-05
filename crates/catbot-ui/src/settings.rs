@@ -35,6 +35,9 @@ pub struct Ui {
     pub map: Signal<bool>,
     /// The task board shows in place of the chat (stage 30.3).
     pub board: Signal<bool>,
+    /// The bot whose computer screen shows in the side panel (stage 36.15: in the panel, not
+    /// over the chat).
+    pub computer: Signal<Option<String>>,
 }
 
 /// Their approval levels, in their words.
