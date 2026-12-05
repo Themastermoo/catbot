@@ -283,6 +283,31 @@ struct Result_ {
     context: (Option<u64>, Option<u64>),
 }
 
+/// What to tell the chat when a turn ended badly and nothing it did is shown: no reply, no
+/// error row, not stopped by the person. Its AI's own words when it gave any; a full
+/// conversation is said plainly, with what to do.
+fn silent_failure(name: &str, result: &Result_) -> Option<String> {
+    if result.stopped || !result.reply.trim().is_empty() || result.steps.iter().any(|s| matches!(s, Step::Error { .. })) {
+        return None;
+    }
+    let failed = match &result.outcome {
+        Some(outcome) => !outcome.ok,
+        // It ended without finishing: nothing shown means nothing happened.
+        None => result.steps.is_empty(),
+    };
+    if !failed {
+        return None;
+    }
+    let said: String = result.outcome.as_ref().and_then(|o| o.result.clone()).into_iter().chain(result.errors.iter().cloned()).collect::<Vec<_>>().join(" ");
+    let said = said.split_whitespace().collect::<Vec<_>>().join(" ");
+    let lower = said.to_lowercase();
+    if ["prompt is too long", "context length", "context window", "too many tokens", "maximum context"].iter().any(|w| lower.contains(w)) {
+        return Some(format!("{name}'s conversation is too long for its AI to read any more, so it couldn't answer. Type /compact to have it summed up and carry on, or start a new chat with it."));
+    }
+    let said: String = said.chars().take(400).collect();
+    Some(if said.is_empty() { format!("{name} couldn't answer: its AI stopped without saying why.") } else { format!("{name} couldn't answer: {said}") })
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run(
     app: &Arc<App>,
@@ -433,6 +458,11 @@ async fn run(
     // Keep what happened, and show the kept rows (they replace the live ones).
     for step in &result.steps {
         save_step(app, thread, step);
+    }
+    // A turn that ended badly with nothing to show for it says why (stage 36.16: Church Center
+    // Upgrades failed in 0.7 s, again and again, and its chat showed nothing at all).
+    if let Some(note) = silent_failure(&bot.name, &result) {
+        save_and_send(app, thread, Role::Note, &note, None);
     }
     // Pictures the bot asked for come out of its reply, each with a card asking which AI draws it.
     let (reply, pictures) = super::images::take_requests(&result.reply);
@@ -1144,7 +1174,24 @@ pub fn save_and_send(app: &App, thread: &str, role: Role, body: &str, detail: Op
 
 #[cfg(test)]
 mod tests {
-    use super::doing_of;
+    use super::{Outcome, Result_, Step, doing_of, silent_failure};
+
+    fn ended(ok: bool, said: Option<&str>) -> Result_ {
+        Result_ { outcome: Some(Outcome { ok, result: said.map(str::to_string), ..Outcome::default() }), ..Result_::default() }
+    }
+
+    #[test]
+    fn a_turn_that_failed_silently_says_why() {
+        assert_eq!(silent_failure("Ivy", &ended(false, Some("API Error: 500 overloaded"))).as_deref(), Some("Ivy couldn't answer: API Error: 500 overloaded"));
+        assert!(silent_failure("Ivy", &ended(false, Some("Prompt is too long"))).unwrap().contains("/compact"));
+        assert_eq!(silent_failure("Ivy", &ended(false, None)).as_deref(), Some("Ivy couldn't answer: its AI stopped without saying why."));
+        assert_eq!(silent_failure("Ivy", &Result_::default()).as_deref(), Some("Ivy couldn't answer: its AI stopped without saying why."));
+        // Answered, shown already, stopped by the person, or fine with nothing to say: nothing more.
+        assert_eq!(silent_failure("Ivy", &Result_ { reply: "Hi".into(), ..ended(false, Some("x")) }), None);
+        assert_eq!(silent_failure("Ivy", &Result_ { steps: vec![Step::Error { message: "boom".into() }], ..ended(false, Some("x")) }), None);
+        assert_eq!(silent_failure("Ivy", &Result_ { stopped: true, ..ended(false, Some("x")) }), None);
+        assert_eq!(silent_failure("Ivy", &ended(true, Some(""))), None);
+    }
 
     #[test]
     fn a_tool_says_what_the_bot_is_at() {
