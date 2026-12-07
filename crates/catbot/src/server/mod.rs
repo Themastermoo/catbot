@@ -148,8 +148,9 @@ pub struct App {
     pub turn_by: std::sync::Mutex<std::collections::HashMap<String, Value>>,
     /// The ChatGPT plan's sign-in (stage 29.10), kept in Catbot's own folder.
     pub chatgpt: Arc<crate::chatgpt::Plan>,
-    /// AIs that turned a turn away for their usage limit, and until when (`backups.rs`).
-    pub limited_until: std::sync::Mutex<std::collections::HashMap<String, chrono::DateTime<chrono::Utc>>>,
+    /// AIs that turned a turn away for their usage limit (`backups.rs`): until when, and whether
+    /// the AI said so (or Catbot guessed, stage 36.20).
+    pub limited_until: std::sync::Mutex<std::collections::HashMap<String, (chrono::DateTime<chrono::Utc>, bool)>>,
     /// AIs that stopped working, by engine id: what went wrong and its fix (`health.rs`).
     pub troubles: std::sync::Mutex<std::collections::BTreeMap<String, Value>>,
     /// When each AI last answered or was fixed, and a nudge when one is (stage 32.6): messages it

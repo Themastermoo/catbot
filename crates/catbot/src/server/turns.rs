@@ -423,9 +423,15 @@ async fn run(
     let mut ran_on = bot.clone();
     let said: String = result.errors.iter().cloned().chain(result.outcome.as_ref().and_then(|o| o.result.clone())).collect::<Vec<_>>().join(" ");
     if !result.stopped && result.reply.trim().is_empty() && super::backups::says_limit(&said) {
-        let until = super::backups::lifts_at(&said).unwrap_or_else(|| super::backups::lifts_guess(&said));
-        app.limited_until.lock().unwrap_or_else(|e| e.into_inner()).insert(bot.engine.clone(), until);
+        let stated = super::backups::lifts_at(&said);
+        let until = stated.unwrap_or_else(|| super::backups::lifts_guess(&said));
+        app.limited_until.lock().unwrap_or_else(|e| e.into_inner()).insert(bot.engine.clone(), (until, stated.is_some()));
         super::usage::forget(app);
+        // Claude didn't say when (stage 36.20): its plan is read now, for the reset the Claude
+        // app shows, before the note says when.
+        if stated.is_none() && bot.engine == engines::CLAUDE && super::usage::billing(&bot.engine) == "plan" {
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(15), super::usage::plans(app)).await;
+        }
         if let Ok(Some((stand_in, why))) = super::backups::choose(app, bot) {
             save_and_send(app, thread, Role::Note, &why, None);
             if !guest {

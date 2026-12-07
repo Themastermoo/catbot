@@ -148,3 +148,15 @@ async fn the_approval_folder_is_private_and_removed_after_the_turn() {
     drop(running);
     assert!(!dir.exists(), "{} should be gone", dir.display());
 }
+
+#[tokio::test]
+async fn a_turn_that_fails_without_words_says_why_from_what_claude_code_wrote() {
+    // Only in its error output (stage 36.20).
+    let events = run(turn("fail quietly")).await;
+    assert!(!outcome(&events).ok);
+    assert!(events.contains(&Event::Error { message: "API Error: Connection error.".into() }), "{events:?}");
+    // In the result's `errors`.
+    let events = run(turn("fail with errors")).await;
+    assert!(events.contains(&Event::Error { message: "No conversation found to resume".into() }), "{events:?}");
+    assert_eq!(events.iter().filter(|e| matches!(e, Event::Error { .. })).count(), 1, "said once: {events:?}");
+}

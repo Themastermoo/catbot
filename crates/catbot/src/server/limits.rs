@@ -199,16 +199,22 @@ pub fn blocked(app: &App, bot: &Bot, engine: &str) -> Option<(String, Option<Dat
             return Some((format!("{name} is at Catbot's weekly limit"), w.resets));
         }
     }
-    if let Some(until) = app.limited_until.lock().expect("limited lock").get(engine).copied()
+    if let Some((until, stated)) = app.limited_until.lock().expect("limited lock").get(engine).copied()
         && until > now
     {
-        return Some((format!("{name} turned the last turn away at its usage limit"), Some(until)));
+        let turned = format!("{name} turned the last turn away at its usage limit");
+        if stated {
+            return Some((turned, Some(until)));
+        }
+        // It didn't say when (stage 36.20): the plan's own reset, the one the Claude app shows,
+        // if the plan has been read since; else Catbot's guess, said to be one.
+        if let Some(resets) = plan_reset(app, engine, now) {
+            return Some((turned, Some(resets)));
+        }
+        return Some((format!("{turned} and didn't say for how long (Catbot tries it again at {})", super::backups::clock(until)), None));
     }
     // A plan that says it's full (Claude's, or Codex's on ChatGPT).
-    if (engine == engines::CLAUDE || engine == engines::CODEX)
-        && let Some(plan) = app.plan_usage.lock().expect("plan usage lock").as_ref().map(|(_, v)| v.clone())
-        && let Some(row) = plan["plans"].as_array().into_iter().flatten().find(|p| p["engine"] == engine)
-    {
+    if let Some(row) = plan_row(app, engine) {
         let who = if engine == engines::CLAUDE { "Claude" } else { "Codex" };
         for window in row["windows"].as_array().into_iter().flatten() {
             if window["usedPercent"].as_f64().is_some_and(|u| u >= 100.0) {
@@ -220,6 +226,37 @@ pub fn blocked(app: &App, bot: &Bot, engine: &str) -> Option<(String, Option<Dat
         }
     }
     None
+}
+
+/// The last reading of the plan of this AI (Claude's, or Codex's on ChatGPT), if there is one.
+fn plan_row(app: &App, engine: &str) -> Option<Value> {
+    if engine != engines::CLAUDE && engine != engines::CODEX {
+        return None;
+    }
+    let plan = app.plan_usage.lock().expect("plan usage lock").as_ref().map(|(_, v)| v.clone())?;
+    plan["plans"].as_array().into_iter().flatten().find(|p| p["engine"] == engine).cloned()
+}
+
+/// When the plan's fullest window resets, for an AI that said it's at its limit but not until
+/// when: the most used of its windows (the session, the week, or one model's) that's nearly or
+/// quite full, as the plan read since says.
+pub fn plan_reset(app: &App, engine: &str, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
+    fullest_reset(&plan_row(app, engine)?, now)
+}
+
+fn fullest_reset(row: &Value, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
+    row["windows"]
+        .as_array()
+        .into_iter()
+        .chain(row["extra"].as_array())
+        .flatten()
+        .filter_map(|w| {
+            let used = w["usedPercent"].as_f64().filter(|u| *u >= 90.0)?;
+            let resets = w["resetsAt"].as_str().and_then(|r| DateTime::parse_from_rfc3339(r).ok())?.with_timezone(&Utc);
+            (resets > now).then_some((used, resets))
+        })
+        .max_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)))
+        .map(|(_, resets)| resets)
 }
 
 pub async fn route(app: &Arc<App>, method: &axum::http::Method, body: Option<Value>, home: bool) -> Answer {
@@ -321,5 +358,20 @@ mod tests {
         assert_eq!(priced(&limits, "openai", &r), Some(2.0 + 4.0 + 0.2));
         assert_eq!(priced(&limits, "xai", &r), None);
         assert!(limited("openai") && !limited("ollama"));
+    }
+
+    #[test]
+    fn an_ai_that_didnt_say_when_lifts_with_its_fullest_window() {
+        let now = Utc::now();
+        let at = |hours: i64| (now + Duration::hours(hours)).to_rfc3339();
+        let plan = json!({
+            "windows": [{ "usedPercent": 100.0, "resetsAt": at(3) }, { "usedPercent": 61.0, "resetsAt": at(90) }],
+            "extra": [{ "usedPercent": 40.0, "resetsAt": at(100) }],
+        });
+        assert_eq!(fullest_reset(&plan, now).map(|t| t.to_rfc3339()), Some(at(3)), "the session");
+        let week = json!({ "windows": [{ "usedPercent": 92.0, "resetsAt": at(3) }, { "usedPercent": 99.5, "resetsAt": at(90) }] });
+        assert_eq!(fullest_reset(&week, now).map(|t| t.to_rfc3339()), Some(at(90)), "the week, nearly full");
+        let roomy = json!({ "windows": [{ "usedPercent": 60.0, "resetsAt": at(3) }], "extra": [{ "usedPercent": 100.0, "resetsAt": at(-1) }] });
+        assert_eq!(fullest_reset(&roomy, now), None, "none full, and one gone by");
     }
 }

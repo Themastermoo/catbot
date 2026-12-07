@@ -8,7 +8,9 @@ The prompt picks the behaviour:
                user lines written meanwhile (steering) end its reply as "Steered: …"
   "draw me <what>" -> asks Catbot for a picture of it in its reply
   (asked as Catbot's drawer, for SVG or a Blender script) -> answers with one
-  "limit"  -> turns the turn away at the plan's usage limit, as the real CLI does
+  "fail quietly"/"fail with errors" -> fails with no words in its result
+  "limit"  -> turns the turn away at the plan's usage limit, as the real CLI does (with when it
+             lifts, in the old CLI's form; "limit quietly": without saying when)
   "write <file>: <words>" -> writes the words to that file in its folder (as a bot's edit would)
   "Name the conversation…" -> a chat's name, the way Catbot asks for one
   anything else -> streams "Hello, <prompt>" back (ending "@Name, over to you." for a bot
@@ -102,9 +104,21 @@ if last_line.startswith("draw me "):
     out({"type": "result", "is_error": False, "result": said, "session_id": session})
     sys.exit(0)
 
+# A turn that fails with no words in its result (stage 36.20): saying why only in its error
+# output ("fail quietly"), or in the result's `errors` ("fail with errors").
+if prompt.startswith("fail quietly") or prompt.startswith("fail with errors"):
+    out({"type": "system", "subtype": "init", "session_id": session, "model": "claude-fake"})
+    if prompt.startswith("fail quietly"):
+        print("API Error: Connection error.", file=sys.stderr, flush=True)
+        out({"type": "result", "subtype": "error_during_execution", "is_error": True, "session_id": session})
+    else:
+        out({"type": "result", "subtype": "error_during_execution", "is_error": True, "errors": ["No conversation found to resume"], "session_id": session})
+    sys.exit(1)
+
 if prompt.startswith("limit"):
     out({"type": "system", "subtype": "init", "session_id": session, "model": "claude-fake"})
-    out({"type": "result", "is_error": True, "result": "Claude AI usage limit reached|4102444800", "session_id": session})
+    said = "You've hit your limit" if prompt.startswith("limit quietly") else "Claude AI usage limit reached|4102444800"
+    out({"type": "result", "is_error": True, "result": said, "session_id": session})
     sys.exit(1)
 
 # A burst part (stage 32.15) whose item says "fail" breaks, as a CLI that fell over would.

@@ -310,6 +310,14 @@ pub fn parse_line(line: &str) -> Vec<Event> {
             // How much the model holds, where Claude Code says (`modelUsage`, one per model used).
             let window = o["modelUsage"].as_object().and_then(|models| models.values().filter_map(|m| m["contextWindow"].as_u64()).max());
             let mut events: Vec<Event> = window.map(|w| Event::Context { tokens: None, window: Some(w) }).into_iter().collect();
+            // A failed turn with no words may say why in `errors` (stage 36.20: Moo's turns failed
+            // "without saying why" after a limit, 2026-12-07); else see `failed_kind`.
+            if o["is_error"] == true && s(&o["result"]).is_none_or(|r| r.trim().is_empty()) {
+                let errors: Vec<String> = o["errors"].as_array().into_iter().flatten().filter_map(|e| e.as_str().or_else(|| e["message"].as_str())).map(str::trim).filter(|e| !e.is_empty()).map(str::to_string).collect();
+                if !errors.is_empty() {
+                    events.push(Event::Error { message: errors.join("; ") });
+                }
+            }
             events.push(Event::Finished(Outcome {
             ok: o["is_error"] != true,
             session_id: s(&o["session_id"]),
@@ -329,6 +337,19 @@ pub fn parse_line(line: &str) -> Vec<Event> {
             events
         }
         _ => Vec::new(),
+    }
+}
+
+/// What kind of failure a result line with no words was, if it says (`subtype`): the last word
+/// on a failed turn, when Claude Code wrote nothing to its error output either.
+fn failed_kind(line: &str) -> Option<String> {
+    let o: Value = serde_json::from_str(line).ok()?;
+    match o["subtype"].as_str()? {
+        "error_max_turns" => Some("Claude Code reached the most steps it takes in one turn".into()),
+        "error_max_budget_usd" => Some("Claude Code reached its spending cap for the turn".into()),
+        "error_during_execution" => Some("Claude Code hit an error while working, and gave no details (error_during_execution)".into()),
+        other if other.starts_with("error") => Some(format!("Claude Code ended the turn with {other}, and gave no details")),
+        _ => None,
     }
 }
 
@@ -593,12 +614,23 @@ pub async fn start(turn: &Turn) -> std::io::Result<Running> {
         let mut stderr_tail = AbortOnDrop(tokio::spawn(read_stderr_tail(stderr, 2000)));
         let mut lines = BufReader::new(stdout).lines();
         let mut finished = false;
+        let mut said_why = false;
         while let Ok(Some(line)) = lines.next_line().await {
             for event in parse_line(&line) {
-                if matches!(event, Event::Finished(_)) {
+                said_why |= matches!(event, Event::Error { .. });
+                if let Event::Finished(outcome) = &event {
                     finished = true;
                     // End of input: the CLI answers what it has (a steer included) and exits.
                     input.lock().await.take();
+                    // Failed without a word: what it wrote to its error output, as it exits.
+                    if !outcome.ok && !said_why && outcome.result.as_deref().is_none_or(|r| r.trim().is_empty()) {
+                        let tail = tokio::time::timeout(std::time::Duration::from_secs(3), &mut stderr_tail.0).await.ok().and_then(|r| r.ok()).unwrap_or_default();
+                        let why = Some(tail.trim().to_string()).filter(|t| !t.is_empty()).or_else(|| failed_kind(&line));
+                        if let Some(message) = why {
+                            said_why = true;
+                            let _ = tx.send(Event::Error { message }).await;
+                        }
+                    }
                 }
                 if tx.send(event).await.is_err() {
                     return; // nobody is listening any more
@@ -606,7 +638,7 @@ pub async fn start(turn: &Turn) -> std::io::Result<Running> {
             }
         }
         input.lock().await.take();
-        if !finished {
+        if !finished && !said_why {
             // The CLI ended without a result line: crashed, killed, or refused its arguments.
             let tail = tokio::time::timeout(std::time::Duration::from_secs(2), &mut stderr_tail.0)
                 .await
@@ -716,6 +748,20 @@ mod tests {
             parse_line(line),
             vec![Event::Error { message: "Authentication error · This may be a temporary network issue, please try again".into() }]
         );
+    }
+
+    #[test]
+    fn a_failed_result_without_words_says_why() {
+        let events = parse_line(r#"{"type":"result","subtype":"error_during_execution","is_error":true,"errors":["API Error: 529 Overloaded"],"session_id":"s"}"#);
+        assert!(matches!(events.as_slice(), [Event::Error { message }, Event::Finished(o)] if message == "API Error: 529 Overloaded" && !o.ok), "{events:?}");
+        let quiet = r#"{"type":"result","subtype":"error_max_turns","is_error":true,"session_id":"s"}"#;
+        assert!(matches!(parse_line(quiet).as_slice(), [Event::Finished(_)]), "its error output is read first");
+        assert!(failed_kind(quiet).is_some_and(|k| k.contains("most steps")));
+        assert_eq!(failed_kind(r#"{"type":"result","subtype":"success"}"#), None);
+        // Words in the result say it already (a limit's, say), and a turn that went well says nothing.
+        let events = parse_line(r#"{"type":"result","is_error":true,"result":"You've hit your limit","session_id":"s"}"#);
+        assert!(matches!(events.as_slice(), [Event::Finished(_)]), "{events:?}");
+        assert!(matches!(parse_line(r#"{"type":"result","subtype":"success","is_error":false,"session_id":"s"}"#).as_slice(), [Event::Finished(_)]));
     }
 
     #[test]

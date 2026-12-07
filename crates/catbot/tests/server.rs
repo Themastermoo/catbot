@@ -72,6 +72,19 @@ async fn setup() -> Setup {
     // MausBot's data folder is one of the tests' too, never the person's ~/.openmausbot (stage 36.10).
     // SAFETY: every test sets the same value.
     unsafe { std::env::set_var("CATBOT_MAUSBOT_DIR", mausbot_dir()) };
+    // Claude Code's sign-in is the tests' (none), never the person's ~/.claude, and Claude's plan
+    // is never asked of Anthropic: Catbot reads it when a Claude bot is messaged (stage 36.20).
+    // Set once, so the test that stands in for both can set its own.
+    static CLAUDE_KEPT_IN: std::sync::Once = std::sync::Once::new();
+    CLAUDE_KEPT_IN.call_once(|| {
+        let config = std::env::temp_dir().join(format!("catbot-tests-claude-{}", std::process::id()));
+        std::fs::create_dir_all(&config).unwrap();
+        // SAFETY: set once, before any test reads them.
+        unsafe {
+            std::env::set_var("CLAUDE_CONFIG_DIR", config);
+            std::env::set_var("CATBOT_CLAUDE_USAGE_URL", "http://127.0.0.1:9/usage");
+        }
+    });
     let reference = listen(reference_server()).await;
     let dir = tempfile::tempdir().unwrap();
     let store = Store::open(&dir.path().join("home")).unwrap();
@@ -2145,6 +2158,27 @@ async fn a_backup_ai_answers_when_the_bots_own_is_at_a_limit() {
     let (status, refused) = s.call("POST", &format!("/api/bots/{bot}/messages"), Some(json!({ "text": "Once more", "threadId": thread }))).await;
     assert_eq!(status, 429);
     assert!(refused["error"].as_str().unwrap().contains("its backups can't go either"), "{refused}");
+}
+
+#[tokio::test]
+async fn a_limit_that_doesnt_say_when_lifts_is_said_to_be_guessed() {
+    let s = setup().await;
+    let mut events = s.events().await;
+    until(&mut events, "hello", |f| f["kind"] == "hello").await;
+    let (_, made) = s.call("POST", "/api/bots", Some(json!({ "name": "Scout" }))).await;
+    let bot = made["bot"]["id"].as_str().unwrap().to_string();
+    let thread = made["bot"]["threadId"].as_str().unwrap().to_string();
+    let api = listen(fake_api(std::sync::Arc::new(std::sync::Mutex::new(Vec::new())))).await;
+    s.call("PUT", "/api/engines/openai/key", Some(json!({ "key": "sk-test", "url": format!("http://{api}/v1") }))).await;
+    s.call("PATCH", &format!("/api/bots/{bot}"), Some(json!({ "backups": [{ "engine": "openai", "model": "gpt-test" }] }))).await;
+
+    // Claude says it's at its limit but not until when, and its plan can't be read here: the
+    // note says Catbot's time is a guess (stage 36.20), not when the limit lifts.
+    s.call("POST", &format!("/api/bots/{bot}/messages"), Some(json!({ "text": "limit quietly", "threadId": thread }))).await;
+    let note = until(&mut events, "note", |f| f["kind"] == "message" && f["message"]["kind"] == "activity" && f["message"]["tool"]["name"].as_str().is_some_and(|n| n.contains("backup"))).await;
+    let said = note["message"]["tool"]["name"].as_str().unwrap();
+    assert!(said.contains("Claude turned the last turn away at its usage limit and didn't say for how long (Catbot tries it again at "), "{said}");
+    assert!(said.contains("OpenAI · gpt-test (a backup) is answering") && !said.contains(" until "), "{said}");
 }
 
 #[tokio::test]
