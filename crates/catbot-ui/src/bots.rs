@@ -72,6 +72,8 @@ pub struct Bot {
     pub effort: String,
     /// The AIs that take over when its own is at a limit, in order: (engine, model).
     pub backups: Vec<(String, String)>,
+    /// Whether it carries on by itself when a usage limit lifts (stage 36.21).
+    pub carry_on: bool,
     /// Set when this "bot" is a channel: a group chat of several bots.
     pub channel: Option<ChannelInfo>,
     /// What it may do without asking: "ask", "edits", "auto" or "full".
@@ -216,6 +218,7 @@ impl Bot {
             engine: wire["modelSelection"]["instanceId"].as_str().filter(|e| !e.is_empty()).unwrap_or("claude").to_string(),
             model: wire["modelSelection"]["model"].as_str().unwrap_or_default().to_string(),
             channel: ChannelInfo::from_wire(&wire["channel"]),
+            carry_on: wire["carryOn"] == true,
             backups: wire["backups"]
                 .as_array()
                 .map(|list| {

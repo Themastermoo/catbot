@@ -10,6 +10,7 @@ pub mod allowed;
 pub mod apps;
 pub mod attachments;
 pub mod backups;
+pub mod carry_on;
 pub mod bot_tools;
 pub mod changes;
 pub mod blender;
@@ -1121,6 +1122,9 @@ pub(super) fn patch_bot_as(app: &Arc<App>, mut bot: Bot, body: Value, undo: bool
     if let Some(list) = body.get("backups") {
         app.try_store(|store| backups::set(store, &bot, list)).map_err(bad)?;
     }
+    if let Some(on) = body.get("carryOn") {
+        carry_on::set(app, &bot.id, on).map_err(bad)?;
+    }
     if let Some(list) = body.get("skills") {
         app.try_store(|store| skills::set(store, &bot.id, list).map_err(Into::into)).map_err(bad)?;
     }
@@ -1718,6 +1722,11 @@ async fn thread_route(app: &Arc<App>, thread: &str, rest: &[String], req: Reques
             } else {
                 Err((StatusCode::NOT_FOUND, "that hand-off isn't running any more".into()))
             }
+        }
+        // Continue under a task that was cut short (stage 36.21).
+        (Method::POST, ["continue"]) => {
+            let body = json_body(req).await?;
+            carry_on::route(app, thread, &body)
         }
         (Method::POST, ["unsend"]) => {
             let body = json_body(req).await?;

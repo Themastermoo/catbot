@@ -486,6 +486,19 @@ async fn run(
     if !failed(&result) && !result.stopped {
         super::health::works(app, &ran_on.engine);
     }
+    // How the task was cut short, if it was, for the note with Continue (stage 36.21): the bot as
+    // kept, since a backup may have been given the turn before it began.
+    let own = app.with_store(|store| store.bot_by_id(&bot.id)).flatten().unwrap_or_else(|| bot.clone());
+    let cut = if guest || conversation.channel_id.is_some() || result.stopped {
+        None
+    } else if result.reply.trim().is_empty() && (result.outcome.as_ref().is_none_or(|o| !o.ok) || !result.errors.is_empty()) {
+        let said: String = result.errors.iter().cloned().chain(result.outcome.as_ref().and_then(|o| o.result.clone())).collect::<Vec<_>>().join(" ");
+        Some(if super::backups::says_limit(&said) { super::carry_on::Cut::Limit(super::limits::lifts(app, &ran_on.engine)) } else { super::carry_on::Cut::Failed })
+    } else if ran_on.engine != own.engine || ran_on.model != own.model {
+        Some(super::carry_on::Cut::Backup)
+    } else {
+        None
+    };
     let bot = &ran_on;
 
     // Close the cards of questions nobody answered before the turn ended.
@@ -595,6 +608,9 @@ async fn run(
     }
     if result.stopped {
         save_and_send(app, thread, Role::Note, "Stopped.", None);
+    }
+    if let Some(cut) = cut {
+        super::carry_on::offer(app, thread, &own, cut);
     }
     let model = result.model.clone().or_else(|| bot.model.clone()).unwrap_or_default();
     let outcome = result.outcome.unwrap_or_default();

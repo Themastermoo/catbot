@@ -228,6 +228,13 @@ pub fn blocked(app: &App, bot: &Bot, engine: &str) -> Option<(String, Option<Dat
     None
 }
 
+/// When an AI that turned a turn away at its limit can go again: when it said, or its plan's
+/// reset, or Catbot's guess (stage 36.21, for a bot that carries on by itself).
+pub fn lifts(app: &App, engine: &str) -> Option<DateTime<Utc>> {
+    let (until, stated) = app.limited_until.lock().expect("limited lock").get(engine).copied()?;
+    if stated { Some(until) } else { plan_reset(app, engine, Utc::now()).or(Some(until)) }
+}
+
 /// The last reading of the plan of this AI (Claude's, or Codex's on ChatGPT), if there is one.
 fn plan_row(app: &App, engine: &str) -> Option<Value> {
     if engine != engines::CLAUDE && engine != engines::CODEX {

@@ -2182,6 +2182,44 @@ async fn a_limit_that_doesnt_say_when_lifts_is_said_to_be_guessed() {
 }
 
 #[tokio::test]
+async fn a_task_cut_short_can_be_continued() {
+    let s = setup().await;
+    let mut events = s.events().await;
+    until(&mut events, "hello", |f| f["kind"] == "hello").await;
+    let (_, made) = s.call("POST", "/api/bots", Some(json!({ "name": "Scout" }))).await;
+    let bot = made["bot"]["id"].as_str().unwrap().to_string();
+    let thread = made["bot"]["threadId"].as_str().unwrap().to_string();
+    assert_eq!(made["bot"]["carryOn"], false, "it doesn't carry on by itself unless switched on");
+    let (_, changed) = s.call("PATCH", &format!("/api/bots/{bot}"), Some(json!({ "carryOn": true }))).await;
+    assert_eq!(changed["bot"]["carryOn"], true);
+
+    // The turn fails: it says why, and a note under it offers Continue (stage 36.21).
+    s.call("POST", &format!("/api/bots/{bot}/messages"), Some(json!({ "text": "fail quietly", "threadId": thread }))).await;
+    let note = until(&mut events, "note", |f| f["kind"] == "message" && f["message"]["continue"].is_object()).await;
+    assert_eq!(note["message"]["continue"]["state"], "open");
+    assert!(note["message"]["tool"]["name"].as_str().unwrap().contains("Scout's task stopped before it finished"), "{note}");
+    let id = note["message"]["id"].as_str().unwrap().to_string();
+    until(&mut events, "done", |f| runtime(f, "turn.completed")).await;
+    let (_, messages) = s.call("GET", &format!("/api/threads/{thread}/messages"), None).await;
+    assert!(messages.to_string().contains("API Error: Connection error."), "it said why: {messages}");
+
+    // Continue: the bot is told to pick up where it stopped, and the button is spent.
+    let (status, went) = s.call("POST", &format!("/api/threads/{thread}/continue"), Some(json!({ "messageId": id }))).await;
+    assert_eq!(status, 202, "{went}");
+    let spent = until(&mut events, "spent", |f| f["kind"] == "message.patch" && f["message"]["id"] == id.as_str()).await;
+    assert_eq!(spent["message"]["continue"]["state"], "continued");
+    let told = until(&mut events, "told", |f| f["kind"] == "message" && f["message"]["fromCatbot"] == "continue").await;
+    assert!(told["message"]["text"].as_str().unwrap().contains("carry on from where you stopped"));
+    let reply = until(&mut events, "reply", |f| f["kind"] == "message" && f["message"]["role"] == "bot" && f["message"]["kind"] == "text").await;
+    assert!(reply["message"]["text"].as_str().unwrap().contains("Your last turn was cut short"), "{reply}");
+    until(&mut events, "done", |f| runtime(f, "turn.completed")).await;
+    let (status, _) = s.call("POST", &format!("/api/threads/{thread}/continue"), Some(json!({ "messageId": id }))).await;
+    assert_eq!(status, 409, "once");
+    let (status, _) = s.call("POST", &format!("/api/threads/{thread}/continue"), Some(json!({ "messageId": told["message"]["id"] }))).await;
+    assert_eq!(status, 404, "only a note with Continue");
+}
+
+#[tokio::test]
 async fn pictures_are_asked_for_drawn_and_kept() {
     let s = setup().await;
     let mut events = s.events().await;

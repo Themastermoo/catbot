@@ -175,6 +175,8 @@ pub fn bot(store: &Store, bot: &Bot, activity: Activity<'_>, messages: Option<us
         "effort": bot.effort,
         // Catbot's own: the AIs that take over when this one is at a limit, in order.
         "backups": super::backups::wire(store, &bot.id),
+        // Catbot's own: whether it carries on by itself when a usage limit lifts (stage 36.21).
+        "carryOn": store.setting(&format!("carry-on:{}", bot.id)).ok().flatten().is_some_and(|v| v == true),
         "createdAt": created,
         "avatarUrl": null,
         "autoApprove": false,
@@ -363,6 +365,10 @@ pub fn message(m: &Message, parent: Option<i64>) -> Value {
             // A line about the team, in the Team Chat (stage 30.2): whose, and which chat it opens.
             if detail["teamUpdate"].is_object() {
                 note["teamUpdate"] = detail["teamUpdate"].clone();
+            }
+            // A task cut short, with Continue (stage 36.21): `{ state, auto }`.
+            if detail["continue"].is_object() {
+                note["continue"] = detail["continue"].clone();
             }
             // A hand-off held back by the limits: shown as a full line, not a folded step.
             if detail["handoffHeld"] == true {

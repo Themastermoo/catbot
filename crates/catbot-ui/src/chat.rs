@@ -73,6 +73,9 @@ pub enum Body {
     /// A hand-off the limits held back (stage 32.20): a full line, so the reason and where to
     /// change it can be read.
     Held(String),
+    /// A task cut short (stage 36.21), with Continue while `state` is "open"; `auto` when the bot
+    /// carries on by itself once the limit lifts.
+    Continue { text: String, state: String, auto: bool },
     /// One bot handing the work to another (stage 29.12), by name: drawn as a chip with both.
     Handoff { from: String, to: String },
     /// A line about the team in its team chat (stage 30.2): whose, what kind ("handoff",
@@ -161,6 +164,14 @@ impl Msg {
                 let field = |k: &str| update[k].as_str().unwrap_or_default().to_string();
                 let name = wire["tool"]["name"].as_str().unwrap_or_default();
                 Body::TeamUpdate { bot_id: field("botId"), kind: field("kind"), thread: field("threadId"), chat_of: field("chatOf"), text: name.strip_prefix("notice: ").unwrap_or(name).to_string() }
+            }
+            ("activity", _) if wire["continue"].is_object() => {
+                let name = wire["tool"]["name"].as_str().unwrap_or_default();
+                Body::Continue {
+                    text: name.strip_prefix("notice: ").unwrap_or(name).to_string(),
+                    state: wire["continue"]["state"].as_str().unwrap_or("open").to_string(),
+                    auto: wire["continue"]["auto"].is_string(),
+                }
             }
             ("activity", _) if wire["held"] == true => {
                 let name = wire["tool"]["name"].as_str().unwrap_or_default();
@@ -1993,6 +2004,9 @@ fn Row(
                 }
             }
         },
+        Body::Continue { text, state, auto } => rsx! {
+            ContinueLine { thread: thread.clone(), message: message.id.clone(), text: text.clone(), state: state.clone(), auto: *auto }
+        },
         Body::Handoff { from, to } => rsx! { HandoffChip { from: from.clone(), to: to.clone(), going: handing, at: full_time.clone() } },
         Body::TeamUpdate { bot_id: whose, kind, thread: there, chat_of, text } => rsx! {
             TeamUpdateLine { bot_id: whose.clone(), kind: kind.clone(), thread: there.clone(), chat_of: chat_of.clone(), text: text.clone(), at: full_time.clone(), when: when.clone() }
@@ -2228,6 +2242,53 @@ fn SpeakerTag(
                         SpeakerName { who: one }
                         if i < last { span { class: "text-ink-tertiary", "," } }
                     }
+                }
+            }
+        }
+    }
+}
+
+/// A task cut short, and Continue (stage 36.21): the bot, or a backup if its AI can't go yet,
+/// picks up where it stopped.
+#[component]
+fn ContinueLine(thread: String, message: String, text: String, state: String, auto: bool) -> Element {
+    let mut going = use_signal(|| false);
+    let mut problem = use_signal(|| None::<String>);
+    let open = state == "open";
+    let after = match state.as_str() {
+        "continued" => "Continued.",
+        "carried-on" => "Carried on by itself.",
+        _ if auto => "It carries on by itself when the limit lifts.",
+        _ => "",
+    };
+    let press = move |_| {
+        let (thread, message) = (thread.clone(), message.clone());
+        going.set(true);
+        problem.set(None);
+        spawn(async move {
+            if let Err(err) = api::post(&format!("/api/threads/{thread}/continue"), &serde_json::json!({ "messageId": message })).await {
+                problem.set(Some(err));
+            }
+            going.set(false);
+        });
+    };
+    rsx! {
+        div { class: "flex w-full justify-start", "data-continue": "{state}",
+            div { class: "flex max-w-[min(var(--chat-prose-max),var(--chat-card-pct))] flex-wrap items-center gap-x-2 gap-y-1 rounded-lg bg-inset px-3 py-1.5 text-[13px] leading-snug text-ink-secondary",
+                span { class: "shrink-0 text-warning", "aria-hidden": "true", "⏸" }
+                span { class: "min-w-0", "{text}" }
+                if !after.is_empty() {
+                    span { class: "text-ink-tertiary", "{after}" }
+                }
+                if open {
+                    button { r#type: "button", "data-continue-go": true, disabled: going(),
+                        class: "shrink-0 rounded-lg bg-accent px-2.5 py-0.5 text-[13px] font-semibold text-white disabled:opacity-40",
+                        onclick: press,
+                        if going() { "Continuing…" } else { "Continue" }
+                    }
+                }
+                if let Some(err) = problem() {
+                    span { class: "basis-full text-[12px] text-danger", "{err}" }
                 }
             }
         }
@@ -3084,6 +3145,8 @@ mod tests {
     fn a_team_update_knows_its_bot_and_chat() {
         let held = Msg::from_wire(&json!({ "id": "n3", "at": 1.0, "role": "bot", "kind": "activity", "tool": { "name": "notice: Consultant asked Gamewright to help, but hand-offs go only 6 deep (Settings › Hand-offs).", "ok": true }, "held": true })).unwrap();
         assert_eq!(held.body, Body::Held("Consultant asked Gamewright to help, but hand-offs go only 6 deep (Settings › Hand-offs).".into()));
+        let cut = Msg::from_wire(&json!({ "id": "n3", "at": 1.0, "role": "bot", "kind": "activity", "tool": { "name": "notice: Scout's task stopped at its AI's usage limit.", "ok": true }, "continue": { "state": "open", "auto": "2026-12-07T21:41:00Z" } })).unwrap();
+        assert_eq!(cut.body, Body::Continue { text: "Scout's task stopped at its AI's usage limit.".into(), state: "open".into(), auto: true });
         let line = Msg::from_wire(&json!({ "id": "n2", "at": 1.0, "role": "bot", "kind": "activity", "tool": { "name": "notice: Kiwi is waiting for you in its chat: Bash echo hi.", "ok": true }, "teamUpdate": { "botId": "k", "kind": "waiting", "threadId": "t9", "chatOf": "k" } })).unwrap();
         assert_eq!(line.body, Body::TeamUpdate { bot_id: "k".into(), kind: "waiting".into(), thread: "t9".into(), chat_of: "k".into(), text: "Kiwi is waiting for you in its chat: Bash echo hi.".into() });
         assert!(!line.is_step());

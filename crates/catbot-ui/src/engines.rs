@@ -1011,6 +1011,16 @@ pub fn Backups(bot: Bot, saving: bool, change: Callback<Value>) -> Element {
                 }
             }
         }
+        // Carrying on by itself when a usage limit lifts (stage 36.21, Moo's ask).
+        label { class: "mt-3 flex items-start gap-2 text-[13px] text-ink",
+            input { r#type: "checkbox", class: "mt-0.5", checked: bot.carry_on, disabled: saving, "data-carry-on": true,
+                onchange: move |_| change.call(serde_json::json!({ "carryOn": !bot.carry_on })),
+            }
+            span {
+                "Carry on by itself after a usage limit"
+                span { class: "block text-[12px] text-ink-tertiary", "When its AI's limit stops a task and no backup takes it, {bot.name} picks up where it stopped once the limit lifts. A Continue button shows under any task cut short either way." }
+            }
+        }
     }
 }
 
