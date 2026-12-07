@@ -150,15 +150,34 @@ pub async fn latest_release(app: &App, repo: &str) -> Result<Value, String> {
     }
 }
 
+/// A check as it stands for the version running now (stage 36.19): one made by an older Catbot
+/// (Moo's phone checked on 0.2.7, found v0.2.8, and was then given 0.2.12 by hand) offered
+/// v0.2.8 as "newer" until the next check. A release that isn't newer than this one isn't.
+fn as_now(mut checked: Value) -> Value {
+    let stale = |v: &Value| v.as_str().is_some_and(|v| !newer(v, VERSION));
+    if checked["latest"]["kind"] == "release" && stale(&checked["latest"]["name"]) {
+        checked["newer"] = json!(false);
+    }
+    if stale(&checked["offer"]["version"]) {
+        checked["offer"] = Value::Null;
+    }
+    checked
+}
+
 fn wire(app: &App) -> Value {
     let kept = saved(app);
+    let mut update = super::updates::wire(app);
+    // Nor is a download of one ready to install.
+    if update["ready"]["version"].as_str().is_some_and(|v| !newer(v, VERSION)) {
+        update["ready"] = Value::Null;
+    }
     json!({
         "version": VERSION,
         "built": built().map(|t| t.to_rfc3339()),
         "repo": repo(app),
         "own_repo": REPO,
-        "checked": kept["checked"],
-        "update": super::updates::wire(app),
+        "checked": if kept["checked"].is_null() { Value::Null } else { as_now(kept["checked"].clone()) },
+        "update": update,
     })
 }
 
@@ -191,6 +210,15 @@ pub async fn route(app: &std::sync::Arc<App>, method: &Method, rest: &[&str], bo
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_check_by_an_older_catbot_offers_nothing_older() {
+        let old = serde_json::json!({ "latest": { "kind": "release", "name": "v0.0.1" }, "newer": true, "offer": { "version": "0.0.1", "canInstall": true } });
+        let now = super::as_now(old);
+        assert_eq!((now["newer"].clone(), now["offer"].clone()), (serde_json::json!(false), serde_json::Value::Null));
+        let fresh = serde_json::json!({ "latest": { "kind": "release", "name": "v999.0.0" }, "newer": true, "offer": { "version": "999.0.0" } });
+        assert_eq!(super::as_now(fresh.clone()), fresh);
+    }
+
     use super::*;
 
     #[test]
