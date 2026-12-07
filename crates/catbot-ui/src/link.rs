@@ -164,6 +164,13 @@ pub fn forget() {
     *CURRENT.write().unwrap_or_else(|e| e.into_inner()) = Some(None);
 }
 
+/// Whether an answer from home's address came from something other than Catbot (stage 36.22:
+/// another service on the PC took that address, and answered `{"detail":"Endpoint not found"}`).
+pub fn not_catbot(said: &str) -> bool {
+    let lower = said.to_lowercase();
+    ["\"detail\"", "endpoint not found", "<html", "<!doctype", "404 page not found"].iter().any(|w| lower.contains(w))
+}
+
 /// What a pairing QR code says: `catbot://pair?url=…&code=…` → (address, code).
 pub fn parse_invite(text: &str) -> Option<(String, String)> {
     let query = text.trim().strip_prefix("catbot://pair?")?;
@@ -209,6 +216,14 @@ fn decode(text: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_answer_that_isnt_catbots_is_known() {
+        assert!(not_catbot(r#"{"detail":"Endpoint not found"}"#));
+        assert!(not_catbot("<!DOCTYPE html><html>…"));
+        assert!(!not_catbot("error sending request for url (https://home.example.ts.net/api/bots)"));
+        assert!(!not_catbot("that bot isn't here"));
+    }
 
     #[test]
     fn invites_read_back() {

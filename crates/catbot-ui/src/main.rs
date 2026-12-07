@@ -185,7 +185,10 @@ fn Root() -> Element {
     // Where the Windows app is talking (always "this PC" elsewhere, or home for the phone).
     let mut place = use_signal(link::place);
     let mut notice = use_signal(|| None::<String>);
-    use_context_provider(|| settings::Places { place, notice });
+    let mut pair_again = use_signal(|| false);
+    // Bumped when home is paired again, so the app starts afresh against the new address.
+    let mut paired_as = use_signal(|| 0u32);
+    use_context_provider(|| settings::Places { place, notice, pair_again });
     rsx! {
         document::Link { rel: "icon", r#type: "image/png", sizes: "256x256", href: ICON }
         document::Link { rel: "icon", r#type: "image/png", sizes: "32x32", href: ICON_SMALL }
@@ -193,10 +196,27 @@ fn Root() -> Element {
         document::Stylesheet { href: "{FONTS}/fonts.css" }
         document::Stylesheet { href: STYLES }
         document::Stylesheet { href: MASCOT_STYLES }
-        if paired() {
+        if pair_again() {
+            // Pairing with home again (stage 36.22): its address or code changed, or something
+            // else answers there now.
+            pair::PairScreen { removed: false, computer: true,
+                on_cancel: move |_| pair_again.set(false),
+                on_paired: move |_| {
+                    pair_again.set(false);
+                    if link::has_own() {
+                        link::set_place(link::Place::Home);
+                        place.set(link::Place::Home);
+                    }
+                    notice.set(None);
+                    removed.set(false);
+                    paired.set(true);
+                    paired_as += 1;
+                },
+            }
+        } else if paired() {
             // Keyed by place, so switching starts the app afresh against the other Catbot.
             for here in std::iter::once(place()) {
-                App { key: "{here:?}", place: here, on_unpaired: move |_| {
+                App { key: "{here:?}-{paired_as}", place: here, on_unpaired: move |_| {
                     if link::has_own() {
                         link::set_place(link::Place::ThisPc);
                         notice.set(Some("Home removed this computer. Pair it again to reach home.".into()));
@@ -455,12 +475,26 @@ fn Main(bots: ReadSignal<Vec<Bot>>, selected: ReadSignal<Option<String>>, proble
 #[component]
 fn MainView(open: Option<Bot>, no_bots: bool, problem: Option<String>) -> Element {
     let ui = use_context::<settings::Ui>();
+    let places = use_context::<settings::Places>();
     let inbox = use_context::<inbox::Inbox>();
     let mut skipped = use_context::<welcome::Skipped>().0;
     match (problem, open) {
         (Some(err), _) => rsx! {
-            main { class: "relative flex h-full min-w-0 flex-1 flex-col items-center justify-center bg-app",
+            main { class: "relative flex h-full min-w-0 flex-1 flex-col items-center justify-center gap-3 bg-app px-6 text-center",
                 p { role: "alert", class: "text-[13px] text-danger", "Can't reach Catbot: {err}" }
+                // At home's address (stage 36.22): it can be paired again from here.
+                if link::active().is_some() {
+                    if link::not_catbot(&err) {
+                        p { class: "max-w-[440px] text-[13px] text-ink-secondary",
+                            "Something other than Catbot answered at home's address, so Catbot there may have moved. Get a new code at home (Settings › Devices away from home) and pair again."
+                        }
+                    }
+                    button { r#type: "button", "data-pair-again": true,
+                        class: "rounded-lg bg-accent px-3 py-1.5 text-[13px] font-semibold text-white",
+                        onclick: move |_| { let mut again = places.pair_again; again.set(true); },
+                        "Pair again with home"
+                    }
+                }
             }
         },
         // One-item keyed lists so switching chats starts Chat fresh while keeping BotPanel/SettingsPanel

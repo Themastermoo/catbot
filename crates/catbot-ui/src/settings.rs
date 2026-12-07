@@ -18,6 +18,9 @@ use crate::mascots::{BotMark, COLORS, DOGBOT_ICON, MARKS, is_dog};
 pub struct Places {
     pub place: Signal<crate::link::Place>,
     pub notice: Signal<Option<String>>,
+    /// Pairing with home again is open (stage 36.22): from the menu, a right-click on Home PC,
+    /// or the "can't reach" screen.
+    pub pair_again: Signal<bool>,
 }
 
 /// Which bot is open, and whether its settings panel is: shared by the sidebar, chat and panel.

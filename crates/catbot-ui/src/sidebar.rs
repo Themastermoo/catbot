@@ -764,12 +764,43 @@ fn Footer(bot_count: usize, on_open: EventHandler<Open>) -> Element {
                                         go_to(places, place);
                                     }
                                 },
+                                // Right-click Home PC: pair with home again (stage 36.22).
+                                oncontextmenu: move |e| if place == crate::link::Place::Home {
+                                    e.prevent_default();
+                                    menu.set(false);
+                                    let mut again = places.pair_again;
+                                    again.set(true);
+                                },
                                 MenuIcon { name: glyph }
                                 span { class: "flex-1", "{name}" }
                                 if (places.place)() == place {
                                     span { class: "shrink-0 text-accent", Icon { name: "check", size: 15 } }
                                 }
                             }
+                        }
+                        if crate::link::current().is_some() {
+                            button { r#type: "button", role: "menuitem", "data-pair-again": true, class: MENU_ROW,
+                                onclick: move |_| {
+                                    menu.set(false);
+                                    let mut again = places.pair_again;
+                                    again.set(true);
+                                },
+                                MenuIcon { name: "home" }
+                                span { class: "flex-1", "Pair again with Home PC" }
+                            }
+                        }
+                    }
+                    // The phone paired with home only: pairing again is here too.
+                    if places.is_none() && crate::link::pairs() {
+                        div { role: "separator", class: MENU_SEPARATOR }
+                        button { r#type: "button", role: "menuitem", "data-pair-again": true, class: MENU_ROW,
+                            onclick: move |_| {
+                                menu.set(false);
+                                let mut again = all_places.pair_again;
+                                again.set(true);
+                            },
+                            MenuIcon { name: "home" }
+                            span { class: "flex-1", "Pair again with home" }
                         }
                     }
                 }
