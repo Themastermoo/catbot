@@ -288,10 +288,10 @@ pub fn in_channel(mut bot: Bot, channel: &Channel, members: &[Bot]) -> Bot {
     let mut note = format!(
         "\n\nYou're talking in the channel \"{}\", a group chat with the person and the bots {}.{lead_note} Others' messages \
          come marked with their names. The person picks who answers with @Name. Answer as yourself, briefly, \
-         without repeating what others have said. To hand part of the work to another bot here, end your reply \
-         with @Name and what you need from them.",
+         without repeating what others have said. To hand part of the work to another bot here, {}",
         channel.name,
         if others.is_empty() { "(none but you)".to_string() } else { others.join(", ") },
+        super::handoffs::HOW_TO_HAND,
     );
     if !channel.instructions.trim().is_empty() {
         note.push_str(&format!("\n\nThe channel's instructions:\n{}", channel.instructions.trim()));

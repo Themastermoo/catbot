@@ -70,13 +70,43 @@ pub fn route(app: &App, body: Option<Value>) -> Answer {
     Ok((StatusCode::OK, json!({ "handoffs": wanted })))
 }
 
-/// The bots a reply hands to: those it @names in its last paragraph, in the order named, never
-/// the bot that wrote it.
+/// The bots a reply hands to: those it @names anywhere in it outside code, in the order named,
+/// never the bot that wrote it. (Only the last paragraph counted until stage 36.23: Gamewright
+/// wrote "@Codemonkey Moo approved the ogre…" mid-reply, and nothing was handed on. Moo chose
+/// anywhere, 2026-12-08; the bots are told to leave the @ off a name they only mention.)
 pub fn named(reply: &str, candidates: &[Bot], writer: &str) -> Vec<Bot> {
-    let last = reply.trim_end().rsplit("\n\n").next().unwrap_or_default();
     let others: Vec<Bot> = candidates.iter().filter(|b| b.id != writer).cloned().collect();
-    channels::named(last, &others)
+    channels::named(&outside_code(reply), &others)
 }
+
+/// The text with fenced code blocks (```…```) and inline code (`…`) left out: an @ in code
+/// hands nothing on.
+fn outside_code(text: &str) -> String {
+    let mut out = String::new();
+    let mut fenced = false;
+    for line in text.lines() {
+        if line.trim_start().starts_with("```") {
+            fenced = !fenced;
+            continue;
+        }
+        if fenced {
+            continue;
+        }
+        let mut inline = false;
+        for part in line.split('`') {
+            if !inline {
+                out.push_str(part);
+            }
+            inline = !inline;
+        }
+        out.push('\n');
+    }
+    out
+}
+
+/// How a bot is told to hand work on (stage 36.23).
+pub const HOW_TO_HAND: &str = "write @Name and what you need from them: an @Name anywhere in your reply hands \
+     it on. To mention a bot without handing it work, write its name without the @.";
 
 /// One bot's turn in a chain.
 pub struct Turn {
@@ -155,8 +185,7 @@ pub fn roster_note(app: &App, bot: &Bot) -> String {
         return String::new();
     }
     format!(
-        "\n\nOther bots work alongside you: {}. To hand part of the work to one, end your reply with @Name and what \
-         you need from them. You'll talk in your department's team chat (or a direct chat, for a bot of \
+        "\n\nOther bots work alongside you: {}. To hand part of the work to one, {HOW_TO_HAND} You'll talk in your department's team chat (or a direct chat, for a bot of \
          another department), not in this chat; then you'll be told what they said, to report back here. \
          Only hand off when another bot is better placed to help.",
         others.join("; ")
@@ -201,7 +230,7 @@ fn as_guest(mut bot: Bot, owner: &str, from: &str) -> Bot {
     bot.instructions.push_str(&format!(
         "\n\n{from} has brought you into the person's chat with {owner} to help. Everything said there so far is \
          shown to you, others' words marked with their names. Answer as yourself, briefly, without repeating \
-         what's been said. To hand back or on, end your reply with @Name and what you need."
+         what's been said. To hand back or on, {HOW_TO_HAND}"
     ));
     bot
 }
@@ -218,7 +247,8 @@ pub fn next_after(app: &App, owner: &Bot, reply: &str) -> Vec<Bot> {
 /// other, closed once they're done. The person's chat gets a line saying where, then the asking
 /// bot's report of what came back.
 pub async fn after_reply(app: &Arc<App>, owner: &Bot, thread: &str, request_id: i64, reply: &str, next: Vec<Bot>) {
-    let ask = reply.trim_end().rsplit("\n\n").next().unwrap_or(reply).trim().to_string();
+    // The whole reply: the ask can be anywhere in it (stage 36.23).
+    let ask = reply.trim().to_string();
     let mut heard: Vec<String> = Vec::new();
     for target in next {
         if !app.channel_busy(thread) {
@@ -541,6 +571,8 @@ pub async fn follow(app: &Arc<App>, key: &str, thread: &str, request_id: i64, mu
         Place::Chat(_) => rules(app),
     };
     let mut first = true;
+    // Who has answered in this chain, and who handed to whom (stage 36.23).
+    let mut answered: Vec<String> = Vec::new();
     while let Some(turn) = queue.pop_front() {
         if !app.channel_busy(key) {
             break; // Stopped.
@@ -610,8 +642,16 @@ pub async fn follow(app: &Arc<App>, key: &str, thread: &str, request_id: i64, mu
             Place::Channel(id) => id,
             Place::Chat(owner) => owner,
         });
+        answered.push(turn.bot.id.clone());
         let Some(reply) = reply else { continue };
         for next in named(&reply, &candidates, &turn.bot.id) {
+            // A bot that has answered already gets the work again only when the bot it handed to
+            // hands it back: an @name a reply merely repeats (the person's "@Scout then @Kiwi",
+            // say) doesn't bring it round again (stage 36.23, since any @name now hands on).
+            let handed_back = turn.from.as_ref().is_some_and(|(from, _)| *from == next.name);
+            if answered.contains(&next.id) && !handed_back {
+                continue;
+            }
             let handed = Turn { bot: next, depth: turn.depth + 1, from: Some((turn.bot.name.clone(), reply.clone())), level: Some(ran_at) };
             hand(app, thread, &rules, &mut queue, done, asked, handed);
         }
@@ -632,23 +672,14 @@ mod tests {
     }
 
     #[test]
-    fn a_bot_says_done_on_a_line_of_its_own() {
-        assert!(says_done("Beds planned.\n\nDONE"));
-        assert!(says_done("All set.\n**Done.**\n"));
-        assert!(!says_done("Done with the first bed; the second next?"));
-        assert!(!says_done("DONE\n\nOne more thing: the shed."));
-        assert!(!says_done(""));
-    }
-
-    #[test]
-    fn only_the_last_paragraph_hands_on() {
+    fn a_reply_hands_on_to_a_bot_it_names_anywhere_outside_code() {
         let bot = |id: &str, name: &str| Bot {
             id: id.into(),
             name: name.into(),
             instructions: String::new(),
             engine: "claude".into(),
             model: None,
-            mode: crate::claude::PermissionMode::Default,
+            mode: PermissionMode::Default,
             codex: false,
             folder: std::path::PathBuf::new(),
             created_at: String::new(),
@@ -656,11 +687,24 @@ mod tests {
             color: None,
             effort: None,
         };
-        let all = [bot("a", "Scout"), bot("b", "Kiwi"), bot("c", "Moss")];
-        assert!(named("As @Kiwi said, beans.\n\nThat's all.", &all, "a").is_empty());
-        let next: Vec<String> = named("Beans.\n\n@Moss and @Kiwi, can you check the soil?", &all, "a").into_iter().map(|b| b.name).collect();
-        assert_eq!(next, ["Moss", "Kiwi"]);
-        assert!(named("Over to me, @Scout", &all, "a").is_empty(), "never hands to itself");
+        let team = vec![bot("g", "Gamewright"), bot("c", "Codemonkey"), bot("k", "Consultant")];
+        let names = |reply: &str| named(reply, &team, "g").into_iter().map(|b| b.name).collect::<Vec<_>>();
+        // Gamewright's reply in the Studio channel, 2026-12-08: the @ mid-reply.
+        let gamewright = "I've noted that you approved the ogre.\n\n@Codemonkey Moo approved the ogre. On `m4-step4`, please:\n\n- Remove `OGRE_MUDBLOOD`.\n\nSend me the commit hash, then go back to human heads.";
+        assert_eq!(names(gamewright), vec!["Codemonkey"]);
+        assert_eq!(names("Done.\n\n@Consultant check it, then @Codemonkey ship it"), vec!["Consultant", "Codemonkey"]);
+        assert!(names("Consultant said it's fine; nothing for anyone.").is_empty(), "a name without the @");
+        assert!(names("Run it:\n```\nmsg @Codemonkey\n```\nand `@Consultant` too.").is_empty(), "an @ in code");
+        assert!(names("@Gamewright, that's me.").is_empty(), "never the writer");
+    }
+
+    #[test]
+    fn a_bot_says_done_on_a_line_of_its_own() {
+        assert!(says_done("Beds planned.\n\nDONE"));
+        assert!(says_done("All set.\n**Done.**\n"));
+        assert!(!says_done("Done with the first bed; the second next?"));
+        assert!(!says_done("DONE\n\nOne more thing: the shed."));
+        assert!(!says_done(""));
     }
 
     #[test]
