@@ -1302,6 +1302,9 @@ fn Composer(bot: Bot, working: bool, pending: Vec<Pending>, after: Option<String
                 if let Some(err) = problem() {
                     div { role: "alert", class: "mb-2 flex items-center gap-2 rounded-lg border border-danger/30 bg-danger/10 px-3 py-2 text-[13px] text-danger",
                         span { class: "min-w-0 flex-1", "{err}" }
+                        if at_a_limit(&err) {
+                            LimitRetry { on_result: move |said: Option<String>| problem.set(said) }
+                        }
                         button { r#type: "button", class: "flex size-5 shrink-0 items-center justify-center rounded hover:bg-danger/10", "aria-label": "Dismiss", onclick: move |_| problem.set(None), "×" }
                     }
                 }
@@ -2248,6 +2251,45 @@ fn SpeakerTag(
     }
 }
 
+/// Whether a refusal is an AI's usage limit (Retry asks again: stage 36.25).
+pub fn at_a_limit(said: &str) -> bool {
+    ["turned the last turn away at its usage limit", "plan is at its limit"].iter().any(|w| said.contains(w))
+}
+
+/// Retry (stage 36.25, Moo's ask after a free reset Catbot didn't see): Catbot forgets the limits
+/// it holds and reads the plans afresh. `on_result`: None when there's room again, else what
+/// still holds.
+#[component]
+pub fn LimitRetry(on_result: EventHandler<Option<String>>) -> Element {
+    let mut asking = use_signal(|| false);
+    let press = move |_| {
+        asking.set(true);
+        spawn(async move {
+            let said = match api::post("/api/limits/retry", &serde_json::json!({})).await {
+                Ok(answer) => {
+                    let still: Vec<String> = answer["still"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .map(|s| format!("{} is still at its usage limit until {}.", s["name"].as_str().unwrap_or("The AI"), s["clock"].as_str().unwrap_or("later")))
+                        .collect();
+                    (!still.is_empty()).then(|| still.join(" "))
+                }
+                Err(err) => Some(format!("Couldn't ask again: {err}")),
+            };
+            asking.set(false);
+            on_result.call(said);
+        });
+    };
+    rsx! {
+        button { r#type: "button", "data-limit-retry": true, disabled: asking(),
+            class: "shrink-0 rounded-lg px-2 py-0.5 text-[13px] font-semibold text-danger ring-1 ring-inset ring-danger/40 hover:bg-danger/10 disabled:opacity-40",
+            onclick: press,
+            if asking() { "Asking…" } else { "Retry" }
+        }
+    }
+}
+
 /// A task cut short, and Continue (stage 36.21): the bot, or a backup if its AI can't go yet,
 /// picks up where it stopped.
 #[component]
@@ -2289,6 +2331,9 @@ fn ContinueLine(thread: String, message: String, text: String, state: String, au
                 }
                 if let Some(err) = problem() {
                     span { class: "basis-full text-[12px] text-danger", "{err}" }
+                    if at_a_limit(&err) {
+                        LimitRetry { on_result: move |said: Option<String>| problem.set(said) }
+                    }
                 }
             }
         }
@@ -3146,6 +3191,9 @@ mod tests {
         let held = Msg::from_wire(&json!({ "id": "n3", "at": 1.0, "role": "bot", "kind": "activity", "tool": { "name": "notice: Consultant asked Gamewright to help, but hand-offs go only 6 deep (Settings › Hand-offs).", "ok": true }, "held": true })).unwrap();
         assert_eq!(held.body, Body::Held("Consultant asked Gamewright to help, but hand-offs go only 6 deep (Settings › Hand-offs).".into()));
         let cut = Msg::from_wire(&json!({ "id": "n3", "at": 1.0, "role": "bot", "kind": "activity", "tool": { "name": "notice: Scout's task stopped at its AI's usage limit.", "ok": true }, "continue": { "state": "open", "auto": "2026-12-07T21:41:00Z" } })).unwrap();
+        assert!(at_a_limit("Claude turned the last turn away at its usage limit until Mon 4:19 PM."));
+        assert!(at_a_limit("Claude's plan is at its limit (5-hour window)"));
+        assert!(!at_a_limit("Scout is already working here"));
         assert_eq!(cut.body, Body::Continue { text: "Scout's task stopped at its AI's usage limit.".into(), state: "open".into(), auto: true });
         let line = Msg::from_wire(&json!({ "id": "n2", "at": 1.0, "role": "bot", "kind": "activity", "tool": { "name": "notice: Kiwi is waiting for you in its chat: Bash echo hi.", "ok": true }, "teamUpdate": { "botId": "k", "kind": "waiting", "threadId": "t9", "chatOf": "k" } })).unwrap();
         assert_eq!(line.body, Body::TeamUpdate { bot_id: "k".into(), kind: "waiting".into(), thread: "t9".into(), chat_of: "k".into(), text: "Kiwi is waiting for you in its chat: Bash echo hi.".into() });

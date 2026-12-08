@@ -327,6 +327,7 @@ pub async fn plans(app: &App) -> Value {
     }
     let value = json!({ "plans": plans, "fetchedAt": Utc::now().to_rfc3339() });
     *app.plan_usage.lock().expect("plan usage lock") = Some((std::time::Instant::now(), value.clone()));
+    super::limits::room_seen(app, &value);
     value
 }
 

@@ -528,6 +528,8 @@ async fn dispatch(State(app): State<Arc<App>>, req: Request) -> Response {
             };
             respond(limits::route(&app, &method, body, true).await)
         }
+        // Retry: is the AI's usage limit still there? (stage 36.25)
+        ["api", "limits", "retry"] if method == Method::POST => respond(Ok((StatusCode::OK, limits::retry(&app).await))),
         ["api", "archived-bots"] if method == Method::GET => respond(profiles::archived(&app)),
         ["api", "handoffs"] if method == Method::GET => respond(handoffs::route(&app, None)),
         ["api", "voice", rest @ ..] => {

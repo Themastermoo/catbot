@@ -235,6 +235,56 @@ pub fn lifts(app: &App, engine: &str) -> Option<DateTime<Utc>> {
     if stated { Some(until) } else { plan_reset(app, engine, Utc::now()).or(Some(until)) }
 }
 
+/// Retry (stage 36.25, Moo: "add a 'retry' button that pings the usage limit again", after a free
+/// reset Catbot didn't see): every remembered limit is forgotten, the plans are read afresh, and an
+/// AI whose plan is still full is held again until that window resets. `POST /api/limits/retry`.
+pub async fn retry(app: &Arc<App>) -> Value {
+    let held: Vec<String> = app.limited_until.lock().expect("limited lock").drain().map(|(engine, _)| engine).collect();
+    super::usage::forget(app);
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(15), super::usage::plans(app)).await;
+    let now = Utc::now();
+    let mut room = Vec::new();
+    let mut still = Vec::new();
+    for engine in held {
+        let name = engines::find(&engine).map(|e| e.name).unwrap_or(&engine).to_string();
+        match plan_row(app, &engine).and_then(|row| full_until(&row, now)) {
+            Some(until) => {
+                app.limited_until.lock().expect("limited lock").insert(engine.clone(), (until, true));
+                still.push(json!({ "engine": engine, "name": name, "until": until.to_rfc3339(), "clock": super::backups::clock(until) }));
+            }
+            None => room.push(json!({ "engine": engine, "name": name })),
+        }
+    }
+    app.hub.send(json!({ "kind": "limits" }));
+    json!({ "room": room, "still": still })
+}
+
+/// When a plan's full window (at 100%) resets, the latest if more than one is full.
+fn full_until(row: &Value, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
+    row["windows"]
+        .as_array()
+        .into_iter()
+        .chain(row["extra"].as_array())
+        .flatten()
+        .filter(|w| w["usedPercent"].as_f64().is_some_and(|u| u >= 100.0))
+        .filter_map(|w| w["resetsAt"].as_str().and_then(|r| DateTime::parse_from_rfc3339(r).ok()).map(|t| t.with_timezone(&Utc)))
+        .filter(|t| *t > now)
+        .max()
+}
+
+/// A fresh plan reading that shows room lifts a remembered limit (stage 36.25): a reset Catbot
+/// didn't see coming (a free one, say) shows there first.
+pub fn room_seen(app: &App, plans: &Value) {
+    let now = Utc::now();
+    for row in plans["plans"].as_array().into_iter().flatten() {
+        let Some(engine) = row["engine"].as_str() else { continue };
+        let read = row["windows"].as_array().is_some_and(|w| !w.is_empty()) && row["error"].is_null();
+        if read && full_until(row, now).is_none() {
+            app.limited_until.lock().expect("limited lock").remove(engine);
+        }
+    }
+}
+
 /// The last reading of the plan of this AI (Claude's, or Codex's on ChatGPT), if there is one.
 fn plan_row(app: &App, engine: &str) -> Option<Value> {
     if engine != engines::CLAUDE && engine != engines::CODEX {

@@ -2161,6 +2161,32 @@ async fn a_backup_ai_answers_when_the_bots_own_is_at_a_limit() {
 }
 
 #[tokio::test]
+async fn retry_asks_again_whether_a_usage_limit_is_still_there() {
+    let s = setup().await;
+    let mut events = s.events().await;
+    until(&mut events, "hello", |f| f["kind"] == "hello").await;
+    let (_, made) = s.call("POST", "/api/bots", Some(json!({ "name": "Scout" }))).await;
+    let bot = made["bot"]["id"].as_str().unwrap().to_string();
+    let thread = made["bot"]["threadId"].as_str().unwrap().to_string();
+
+    // Claude turns a turn away until 2100: Catbot holds it back till then.
+    s.call("POST", &format!("/api/bots/{bot}/messages"), Some(json!({ "text": "limit me", "threadId": thread }))).await;
+    until(&mut events, "done", |f| runtime(f, "turn.completed")).await;
+    let (status, refused) = s.call("POST", &format!("/api/bots/{bot}/messages"), Some(json!({ "text": "Again", "threadId": thread }))).await;
+    assert_eq!(status, 429, "{refused}");
+    assert!(refused["error"].as_str().unwrap().contains("turned the last turn away at its usage limit"), "{refused}");
+
+    // Retry (stage 36.25): the plan isn't full (here it can't be read at all), so Claude can go.
+    let (status, retried) = s.call("POST", "/api/limits/retry", None).await;
+    assert_eq!(status, 200, "{retried}");
+    assert_eq!(retried["room"][0]["engine"], "claude", "{retried}");
+    assert_eq!(retried["still"], json!([]));
+    let (status, sent) = s.call("POST", &format!("/api/bots/{bot}/messages"), Some(json!({ "text": "Again", "threadId": thread }))).await;
+    assert_eq!(status, 202, "{sent}");
+    until(&mut events, "done", |f| runtime(f, "turn.completed")).await;
+}
+
+#[tokio::test]
 async fn a_limit_that_doesnt_say_when_lifts_is_said_to_be_guessed() {
     let s = setup().await;
     let mut events = s.events().await;
