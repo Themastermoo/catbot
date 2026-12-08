@@ -173,13 +173,16 @@ pub enum Action {
     Fix,
     /// Check the AI again (a free check), and clear the row if it works.
     Check,
+    /// A picture nobody will choose for: not drawn, and gone from the Inbox (stage 36.24).
+    Dismiss,
 }
 
 pub fn actions(row: &Row) -> Vec<Action> {
     match (&row.card, row.asks()) {
         (Some(Card::Fix { .. }), _) => vec![Action::Fix, Action::Check],
         (Some(Card::Approval { .. }) | Some(Card::Change { .. }), true) => vec![Action::Allow, Action::Deny, Action::Open],
-        (Some(Card::Picture | Card::Question), true) => vec![Action::Open],
+        (Some(Card::Picture), true) => vec![Action::Open, Action::Dismiss],
+        (Some(Card::Question), true) => vec![Action::Open],
         _ if row.tab == "info" && row.kind == "message" => vec![Action::Reply, Action::Done, Action::Open],
         _ if row.tab == "info" => vec![Action::Done, Action::Open],
         _ => vec![Action::Open],
@@ -317,6 +320,19 @@ impl Inbox {
             r.tab = "done".into();
         });
         self.post(format!("/api/inbox/{}/done", row.id));
+    }
+
+    /// A picture card not drawn (its "Don't draw it"), so the row leaves (stage 36.24).
+    pub fn dismiss(self, row: &Row) {
+        let mut rows = self.rows;
+        if let Some(list) = rows.write().as_mut() {
+            list.retain(|r| r.id != row.id);
+        }
+        let path = format!("/api/threads/{}/images/{}", row.thread, row.id);
+        spawn(async move {
+            let _ = api::post(&path, &json!({ "cancel": true })).await;
+            self.refresh();
+        });
     }
 
     pub fn read_all(self) {
@@ -473,6 +489,7 @@ pub fn InboxPanel() -> Element {
         Action::Allow => inbox.answer(&row, true, None),
         Action::Deny => inbox.answer(&row, false, None),
         Action::Done => inbox.done(&row),
+        Action::Dismiss => inbox.dismiss(&row),
         Action::Reply => {
             inbox.read(&row);
             let mut reading = inbox.reading;
@@ -683,6 +700,7 @@ fn ActionButton(row: Row, action: Action, on_action: EventHandler<(Row, Action)>
         Action::Open => ("external", "Open in chat"),
         Action::Fix => ("settings", "Fix"),
         Action::Check => ("check-circle", "Check again"),
+        Action::Dismiss => ("x", "Dismiss"),
     };
     let which = match action {
         Action::Allow => "allow",
@@ -692,6 +710,7 @@ fn ActionButton(row: Row, action: Action, on_action: EventHandler<(Row, Action)>
         Action::Open => "open",
         Action::Fix => "fix",
         Action::Check => "check",
+        Action::Dismiss => "dismiss",
     };
     rsx! {
         button { r#type: "button", "data-inbox-action": which, "aria-label": label, title: label, class: ROW_ACTION,
@@ -906,10 +925,23 @@ fn Reading(row: Row, position: Option<usize>, total: usize, on_step: EventHandle
                                     }
                                 }
                             }
-                            (Some(Card::Picture), true) => rsx! {
-                                p { class: "text-[13px] text-ink-secondary", "Choose who draws it in the chat it came from." }
-                                button { r#type: "button", class: "h-8 rounded-full bg-composer px-3.5 text-[13px] font-medium text-ink ring-1 ring-inset ring-ink/[0.1] hover:bg-ink/[0.06]", onclick: move |_| open(()), "Open in chat" }
-                            },
+                            (Some(Card::Picture), true) => {
+                                let gone = row.clone();
+                                rsx! {
+                                    p { class: "text-[13px] text-ink-secondary", "Choose who draws it in the chat it came from, or dismiss it and it isn't drawn." }
+                                    div { class: "flex gap-2",
+                                        button { r#type: "button", class: "h-8 rounded-full bg-composer px-3.5 text-[13px] font-medium text-ink ring-1 ring-inset ring-ink/[0.1] hover:bg-ink/[0.06]", onclick: move |_| open(()), "Open in chat" }
+                                        button { r#type: "button", "data-inbox-dismiss": true, class: "h-8 rounded-full px-3.5 text-[13px] font-medium text-ink-secondary hover:bg-ink/[0.06]",
+                                            onclick: move |_| {
+                                                inbox.dismiss(&gone);
+                                                let mut reading = inbox.reading;
+                                                reading.set(None);
+                                            },
+                                            "Dismiss"
+                                        }
+                                    }
+                                }
+                            }
                             _ if row.kind == "message" => rsx! {
                                 div { class: "rounded-2xl bg-composer ring-1 ring-inset ring-ink/[0.08] focus-within:ring-ink/25",
                                     textarea { "data-inbox-reply": true, rows: "3", placeholder: "Write your answer", "aria-label": "Write your answer", value: "{reply}",
@@ -987,6 +1019,9 @@ mod tests {
         let fix = row(json!({ "id": "fix-openai", "kind": "fix", "tab": "needs-you", "from": { "name": "OpenAI" }, "origin": { "threadId": "t1" }, "text": "OpenAI turned its key away.", "unread": true, "card": { "type": "fix", "engine": "openai", "fix": { "how": "key", "label": "New key" } } }));
         assert_eq!(fix.subject(), "Needs fixing");
         assert_eq!(actions(&fix), [Action::Fix, Action::Check]);
+        // A picture nobody chose for can be dismissed (stage 36.24).
+        let picture = Row { card: Some(Card::Picture), kind: "ask".into(), tab: "needs-you".into(), ..fix.clone() };
+        assert_eq!(actions(&picture), [Action::Open, Action::Dismiss]);
         assert!(matches!(&fix.card, Some(Card::Fix { engine, how, url: None, .. }) if engine == "openai" && how == "key"));
     }
 }
