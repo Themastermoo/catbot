@@ -529,6 +529,7 @@ pub fn Chat(bot: Bot) -> Element {
                 }
             }
             crate::voice::Reader { replies, loaded }
+            crate::voice::LiveReader { live: thread_live }
             if (speaker.chat_open)() {
                 crate::voice::VoiceChat { bot_id: bot.id.clone(), thread: bot.thread_id.clone(), name: bot.name.clone(), working }
             } else {

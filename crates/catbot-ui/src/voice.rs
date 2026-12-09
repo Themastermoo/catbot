@@ -560,38 +560,87 @@ pub fn b64_decode(text: &str) -> Vec<u8> {
 
 // ---- In the chat ---------------------------------------------------------------------------------
 
+/// One piece of a reply to speak (a sentence or so), and its audio once Catbot has made it.
+#[derive(Clone)]
+struct Piece {
+    /// The reply it's from (or "live" while the reply is still being written).
+    id: String,
+    text: String,
+    audio: Signal<Fetch>,
+}
+
+#[derive(Clone)]
+enum Fetch {
+    Idle,
+    Asking,
+    Made(Result<(Vec<u8>, String), String>),
+}
+
 /// What's being read aloud in this chat, and whether voice chat is open. One per chat.
+///
+/// Speaking sentence by sentence (voice stage V1, Moo's decision 2026-12-08): a reply is spoken a
+/// piece at a time, the next piece made while one plays; a reply still being written is spoken
+/// as each sentence completes (`hear_live`), and when it's done only what wasn't spoken yet is
+/// read (`read`).
 #[derive(Clone, Copy)]
 pub struct Speaker {
     /// Voice chat is open (instead of the message box).
     pub chat_open: Signal<bool>,
     /// The reply being read now.
     pub playing: Signal<Option<String>>,
-    queue: Signal<VecDeque<(String, String)>>,
+    queue: Signal<VecDeque<Piece>>,
     pub problem: Signal<Option<String>>,
     bot: Signal<String>,
+    /// The reply being written now: which turn, and its text spoken (or queued) so far.
+    live: Signal<Option<(String, String)>>,
 }
 
 impl Speaker {
     pub fn new(bot: String) -> Self {
-        Speaker { chat_open: Signal::new(false), playing: Signal::new(None), queue: Signal::new(VecDeque::new()), problem: Signal::new(None), bot: Signal::new(bot) }
+        Speaker {
+            chat_open: Signal::new(false),
+            playing: Signal::new(None),
+            queue: Signal::new(VecDeque::new()),
+            problem: Signal::new(None),
+            bot: Signal::new(bot),
+            live: Signal::new(None),
+        }
     }
 
-    /// Reads a reply after any before it.
+    /// Reads a reply after any before it: only the part not already spoken while it was written.
     pub fn read(mut self, id: String, text: String) {
-        self.queue.write().push_back((id, text));
-        if self.playing.peek().is_none() {
-            self.next();
+        let spoken = self.live.write().take().map(|(_, spoken)| spoken).unwrap_or_default();
+        let rest = past_spoken(&text, &spoken).map_or(text.as_str(), |at| &text[at..]);
+        self.add(&id, rest);
+    }
+
+    /// The reply being written: each sentence it completes is spoken at once (voice stage V1).
+    /// `turn` tells one turn's reply from the next.
+    pub fn hear_live(mut self, turn: &str, text: &str) {
+        let mut live = self.live.write();
+        if live.as_ref().is_none_or(|(t, _)| t != turn) {
+            *live = Some((turn.to_string(), String::new()));
+        }
+        let Some((_, spoken)) = live.as_mut() else { return };
+        // The text can only grow; if it didn't (a fresh start), begin again.
+        if !text.starts_with(spoken.as_str()) {
+            spoken.clear();
+        }
+        let (pieces, upto) = ready_pieces(text, spoken.len());
+        if pieces.is_empty() {
+            return;
+        }
+        *spoken = text[..upto].to_string();
+        drop(live);
+        for piece in pieces {
+            self.add("live", &piece);
         }
     }
 
     /// Reads this reply now, stopping whatever was being read.
-    pub fn read_now(mut self, id: String, text: String) {
-        self.queue.write().clear();
-        stop_playing();
-        self.queue.write().push_back((id, text));
-        self.playing.set(None);
-        self.next();
+    pub fn read_now(self, id: String, text: String) {
+        self.stop();
+        self.add(&id, &text);
     }
 
     pub fn stop(mut self) {
@@ -600,25 +649,148 @@ impl Speaker {
         self.playing.set(None);
     }
 
+    /// Queues the text's pieces, and starts speaking if nothing is.
+    fn add(mut self, id: &str, text: &str) {
+        for piece in all_pieces(text) {
+            self.queue.write().push_back(Piece { id: id.to_string(), text: piece, audio: Signal::new(Fetch::Idle) });
+        }
+        self.prepare();
+        if self.playing.peek().is_none() {
+            self.next();
+        }
+    }
+
+    /// Makes the audio for the next two pieces ahead of their turn.
+    fn prepare(self) {
+        let ahead: Vec<Piece> = self.queue.peek().iter().take(2).cloned().collect();
+        let bot = self.bot.peek().clone();
+        for piece in ahead {
+            let mut audio = piece.audio;
+            if !matches!(*audio.peek(), Fetch::Idle) {
+                continue;
+            }
+            audio.set(Fetch::Asking);
+            let (text, bot) = (piece.text.clone(), bot.clone());
+            spawn(async move {
+                let made = api::post_for_bytes("/api/voice/speak", &json!({ "text": text, "botId": bot })).await;
+                audio.set(Fetch::Made(made));
+            });
+        }
+    }
+
     fn next(mut self) {
-        let Some((id, text)) = self.queue.write().pop_front() else {
+        let Some(piece) = self.queue.write().pop_front() else {
             self.playing.set(None);
             return;
         };
-        self.playing.set(Some(id.clone()));
-        let bot = self.bot.peek().clone();
+        self.prepare();
+        self.playing.set(Some(piece.id.clone()));
         spawn(async move {
-            if let Err(err) = say(&text, Some(&bot)).await {
-                let mut problem = self.problem;
-                problem.set(Some(err));
-                self.queue.write().clear();
+            let taken = |s: &Self| s.playing.peek().as_deref() != Some(piece.id.as_str());
+            let made = loop {
+                if let Fetch::Made(made) = &*piece.audio.peek() {
+                    break made.clone();
+                }
+                if taken(&self) {
+                    return; // Stopped, or something else took over.
+                }
+                crate::events::pause(30).await;
+            };
+            match made {
+                Ok((audio, kind)) => play(&audio, &kind).await,
+                Err(err) => {
+                    let mut problem = self.problem;
+                    problem.set(Some(err));
+                    self.queue.write().clear();
+                }
             }
-            // Only if nothing else took over meanwhile.
-            if self.playing.peek().as_deref() == Some(id.as_str()) {
+            if !taken(&self) {
                 self.next();
             }
         });
     }
+}
+
+/// The complete pieces to speak in `text` past `from`, and where the next one starts (voice stage
+/// V1). A sentence ends at . ! ? or … before a space or line break, a paragraph at a blank line,
+/// and a code block at the line after its closing fence. A sentence under 24 characters waits to
+/// be spoken with the next, so Catbot isn't asked for two words at a time.
+pub fn ready_pieces(text: &str, from: usize) -> (Vec<String>, usize) {
+    let mut pieces = Vec::new();
+    let mut start = from.min(text.len());
+    let mut fenced = text[..start].matches("```").count() % 2 == 1;
+    let push = |pieces: &mut Vec<String>, piece: &str| {
+        if piece.chars().any(char::is_alphanumeric) {
+            pieces.push(piece.trim().to_string());
+        }
+    };
+    let mut i = start;
+    while i < text.len() {
+        let rest = &text[i..];
+        if rest.starts_with("```") {
+            fenced = !fenced;
+            if fenced {
+                // A code block begins: what came before it is a piece of its own.
+                if text[start..i].chars().any(char::is_alphanumeric) {
+                    push(&mut pieces, &text[start..i]);
+                    start = i;
+                }
+                i += 3;
+                continue;
+            }
+            // It ends at the end of the fence's line, once that has arrived.
+            let Some(end) = rest.find('\n') else { break };
+            push(&mut pieces, &text[start..i + end + 1]);
+            start = i + end + 1;
+            i = start;
+            continue;
+        }
+        let c = rest.chars().next().unwrap_or(' ');
+        let after = i + c.len_utf8();
+        if !fenced {
+            if rest.starts_with("\n\n") {
+                push(&mut pieces, &text[start..i]);
+                start = i + 2;
+                i = start;
+                continue;
+            }
+            if matches!(c, '.' | '!' | '?' | '…') && text[after..].chars().next().is_some_and(char::is_whitespace) && text[start..after].trim().chars().count() >= 24 {
+                push(&mut pieces, &text[start..after]);
+                start = after;
+            }
+        }
+        i = after;
+    }
+    (pieces, start)
+}
+
+/// All of a finished text's pieces, the last unfinished one included.
+fn all_pieces(text: &str) -> Vec<String> {
+    let (mut pieces, upto) = ready_pieces(text, 0);
+    let tail = text[upto..].trim();
+    if tail.chars().any(char::is_alphanumeric) {
+        pieces.push(tail.to_string());
+    }
+    pieces
+}
+
+/// Where `full` goes on past the `spoken` text it begins with, by its letters (the finished reply
+/// may space things differently from the words that streamed in); None if it doesn't begin so.
+fn past_spoken(full: &str, spoken: &str) -> Option<usize> {
+    let mut want = spoken.chars().filter(|c| !c.is_whitespace()).peekable();
+    want.peek()?;
+    for (at, c) in full.char_indices() {
+        if c.is_whitespace() {
+            continue;
+        }
+        if want.next() != Some(c) {
+            return None;
+        }
+        if want.peek().is_none() {
+            return Some(at + c.len_utf8());
+        }
+    }
+    None
 }
 
 /// Reads new replies aloud as they arrive (with voice reply on, or in voice chat). Replies already
@@ -651,6 +823,23 @@ pub fn Reader(replies: Vec<(String, String)>, loaded: bool) -> Element {
             }
         }
     }));
+    rsx! {}
+}
+
+/// Speaks a reply while it's being written, a sentence at a time (voice stage V1), when replies
+/// are read aloud or voice chat is open.
+#[component]
+pub fn LiveReader(live: Signal<Option<crate::live::Live>>) -> Element {
+    let info = use_context::<VoiceInfo>();
+    let speaker = use_context::<Speaker>();
+    use_effect(move || {
+        let now = live.read();
+        let Some(turn) = now.as_ref() else { return };
+        if turn.text.is_empty() || !(info.reply_on() || *speaker.chat_open.peek()) {
+            return;
+        }
+        speaker.hear_live(&turn.started.to_bits().to_string(), &turn.text);
+    });
     rsx! {}
 }
 
@@ -940,6 +1129,34 @@ pub fn VoiceChat(bot_id: String, thread: String, name: String, working: bool) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_reply_is_spoken_a_sentence_at_a_time() {
+        let text = "Sure, I can help with that today. Here is the plan for the ogre heads.\n\nFirst";
+        let (pieces, upto) = ready_pieces(text, 0);
+        assert_eq!(pieces, ["Sure, I can help with that today.", "Here is the plan for the ogre heads."]);
+        assert_eq!(&text[upto..], "First", "the unfinished sentence waits");
+        // Short sentences wait for company; decimals and a sentence still being written don't cut.
+        assert_eq!(ready_pieces("Ok. Yes. Version 3.5 is out", 0).0, Vec::<String>::new());
+        // Code is one piece, once its fence has closed; nothing is cut inside it.
+        let code = "Run this one first, then the next:\n```\nlet x = 1. Then\n```\nThat should be all of it.\n";
+        let (pieces, _) = ready_pieces(code, 0);
+        assert_eq!(pieces, ["Run this one first, then the next:", "```\nlet x = 1. Then\n```", "That should be all of it."]);
+        assert!(ready_pieces("Look:\n```\nlet x = 1. And more", 0).0.iter().all(|p| !p.contains("let x")), "an open block waits");
+        // Going on from where it got to.
+        let (more, _) = ready_pieces(text, upto);
+        assert!(more.is_empty());
+        assert_eq!(all_pieces(text).last().map(String::as_str), Some("First"));
+    }
+
+    #[test]
+    fn a_finished_reply_goes_on_from_what_was_spoken() {
+        let full = "Hello there, this is the first sentence.\n\nAnd this is the rest of it.";
+        // Streamed without the blank line between two parts of the reply.
+        assert_eq!(past_spoken(full, "Hello there, this is the first sentence.").map(|at| full[at..].trim()), Some("And this is the rest of it."));
+        assert_eq!(past_spoken(full, ""), None);
+        assert_eq!(past_spoken(full, "Something else entirely"), None);
+    }
 
     #[test]
     fn a_microphone_refusal_is_known() {
