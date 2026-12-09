@@ -380,3 +380,6 @@ cd ~/Projects/Catbot && cargo run -- routes
 Code taken or translated from OpenMausBot stays under Apache 2.0: keep its
 LICENSE and NOTICE, and mark what changed. Nothing from its `enterprise/`
 folder, and none of its names or mascot.
+
+Flowcat's pipeline code in `crates/catbot-voice` is under Apache 2.0 as well: its licence and
+notice are in `third_party/flowcat/`, and each copied file says what Catbot changed.

@@ -1,0 +1,22 @@
+[package]
+name = "catbot-voice"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "Catbot's live voice pipeline: Flowcat's frame and processor runtime, copied in and trimmed (see third_party/flowcat)"
+publish = false
+
+[dependencies]
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "sync", "time", "macros", "signal"] }
+tokio-util = "0.7"
+futures = "0.3"
+futures-util = "0.3"
+async-trait = "0.1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tracing = "0.1"
+rubato = "4"
+audioadapter-buffers = "4"
+hound = "3"
+bytes = "1"

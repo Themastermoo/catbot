@@ -58,6 +58,16 @@ OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
 FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 
+Catbot's live voice pipeline (crates/catbot-voice) is copied from Flowcat
+(https://github.com/AreevAI/flowcat, commit 9eb2999, version 0.1.1), Copyright
+(c) 2026 MindGryd Software Private Limited, licensed under the Apache License,
+Version 2.0 (third_party/flowcat/LICENSE and its NOTICE, which carries
+Pipecat's BSD notice, in third_party/flowcat/NOTICE): the frame and processor
+runtime, pipelines, observers, the service traits and adapters, the voice
+detector's timing, the end of a turn, and audio resampling. Changes: trimmed to
+those (phone lines, cloud services, speech-to-speech, the ONNX-runtime models
+and the rest left out); each copied file says what changed.
+
 The Windows package (scripts/build-windows.sh) ships Microsoft's
 WebView2Loader.dll beside the app, as provided by the webview2-com-sys crate;
 it is Microsoft's, under the terms of Microsoft's WebView2 SDK.
