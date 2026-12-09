@@ -104,6 +104,17 @@ cat >"$RES/xml/catbot_updates.xml" <<'EOF2'
 EOF2
 grep -q REQUEST_INSTALL_PACKAGES "$MANIFEST" && grep -q catbot_updates "$MANIFEST" || stop "Couldn't add the installer's permission and FileProvider to $MANIFEST."
 
+say "Letting it ask for the microphone…"
+# Talking to bots (stage 36.26): the app never said it uses the microphone, so Android refused it
+# without asking, and listed no microphone switch for Catbot. The web view's recording also
+# needs MODIFY_AUDIO_SETTINGS.
+for permission in RECORD_AUDIO MODIFY_AUDIO_SETTINGS; do
+  if ! grep -q "android.permission.$permission\"" "$MANIFEST"; then
+    sed -i "s|<uses-permission android:name=\"android.permission.INTERNET\" />|&\n    <uses-permission android:name=\"android.permission.$permission\" />|" "$MANIFEST"
+  fi
+  grep -q "android.permission.$permission\"" "$MANIFEST" || stop "Couldn't add $permission to $MANIFEST."
+done
+
 # No shrinking: the Rust side reaches Android classes by name, which a shrinker can't see.
 sed -i 's/isMinifyEnabled = true/isMinifyEnabled = false/' "$APP/app/build.gradle.kts"
 

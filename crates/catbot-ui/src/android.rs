@@ -8,6 +8,34 @@
 use jni::JavaVM;
 use jni::objects::{JObject, JValue};
 
+/// Opens Catbot's own page in Android's settings (stage 36.26), where the microphone switch is:
+/// Android lets no app flip its own permission, and stops asking once it has been turned down.
+pub fn open_app_settings() -> Result<(), String> {
+    let context = ndk_context::android_context();
+    // SAFETY: the VM and activity pointers come from the running app and outlive this call.
+    let vm = unsafe { JavaVM::from_raw(context.vm().cast()) }.map_err(|e| e.to_string())?;
+    let mut env = vm.attach_current_thread().map_err(|e| e.to_string())?;
+    let activity = unsafe { JObject::from_raw(context.context().cast()) };
+    let result = (|| -> jni::errors::Result<()> {
+        let package = env.call_method(&activity, "getPackageName", "()Ljava/lang/String;", &[])?.l()?;
+        let scheme = env.new_string("package")?;
+        let uri = env
+            .call_static_method("android/net/Uri", "fromParts", "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)Landroid/net/Uri;", &[JValue::Object(&scheme), JValue::Object(&package), JValue::Object(&JObject::null())])?
+            .l()?;
+        let action = env.new_string("android.settings.APPLICATION_DETAILS_SETTINGS")?;
+        let intent = env.new_object("android/content/Intent", "(Ljava/lang/String;Landroid/net/Uri;)V", &[JValue::Object(&action), JValue::Object(&uri)])?;
+        // FLAG_ACTIVITY_NEW_TASK
+        env.call_method(&intent, "addFlags", "(I)Landroid/content/Intent;", &[JValue::Int(0x1000_0000)])?;
+        env.call_method(&activity, "startActivity", "(Landroid/content/Intent;)V", &[JValue::Object(&intent)])?;
+        Ok(())
+    })();
+    if result.is_err() && env.exception_check().unwrap_or(false) {
+        let _ = env.exception_describe();
+        let _ = env.exception_clear();
+    }
+    result.map_err(|e| e.to_string())
+}
+
 pub fn install_apk(path: &str) -> Result<(), String> {
     let context = ndk_context::android_context();
     // SAFETY: the VM and activity pointers come from the running app and outlive this call.

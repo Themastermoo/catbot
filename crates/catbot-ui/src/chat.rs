@@ -1305,6 +1305,7 @@ fn Composer(bot: Bot, working: bool, pending: Vec<Pending>, after: Option<String
                         if at_a_limit(&err) {
                             LimitRetry { on_result: move |said: Option<String>| problem.set(said) }
                         }
+                        crate::voice::MicSettings { said: err.clone() }
                         button { r#type: "button", class: "flex size-5 shrink-0 items-center justify-center rounded hover:bg-danger/10", "aria-label": "Dismiss", onclick: move |_| problem.set(None), "×" }
                     }
                 }

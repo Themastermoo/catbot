@@ -691,9 +691,39 @@ async fn open_mic() -> Result<(), String> {
     }
 }
 
+/// What the microphone refusal says, and how it's known again (stage 36.26).
+const MIC_DENIED: &str = "Catbot isn't allowed to use the microphone.";
+
+/// A microphone refusal, which on the phone gets "Open settings".
+pub fn mic_denied(said: &str) -> bool {
+    said.starts_with(MIC_DENIED)
+}
+
+/// On the phone: a way to Catbot's page in Android's settings, beside a microphone refusal.
+#[component]
+pub fn MicSettings(said: String) -> Element {
+    if !cfg!(target_os = "android") || !mic_denied(&said) {
+        return rsx! {};
+    }
+    rsx! {
+        button { r#type: "button", "data-mic-settings": true,
+            class: "shrink-0 rounded-lg px-2 py-0.5 text-[13px] font-semibold text-danger ring-1 ring-inset ring-danger/40 hover:bg-danger/10",
+            onclick: move |_| {
+                #[cfg(target_os = "android")]
+                let _ = crate::android::open_app_settings();
+            },
+            "Open settings"
+        }
+    }
+}
+
 fn mic_problem(said: &str) -> String {
     if said == "denied" {
-        "Catbot isn't allowed to use the microphone. Allow it for this app or page, then try again.".into()
+        if cfg!(target_os = "android") {
+            format!("{MIC_DENIED} Tap Open settings, then Permissions › Microphone › Allow, and come back.")
+        } else {
+            format!("{MIC_DENIED} Allow it for this app or page, then try again.")
+        }
     } else if said.contains("mediaDevices") || said.contains("undefined") {
         "This window can't reach a microphone. In a browser, Catbot needs to be opened on this computer (localhost) or over https.".into()
     } else {
@@ -886,6 +916,7 @@ pub fn VoiceChat(bot_id: String, thread: String, name: String, working: bool) ->
                     }
                     if let Some(p) = problem {
                         p { role: "alert", class: "text-center text-[12px] text-danger", "{p}" }
+                        MicSettings { said: p.clone() }
                     }
                     div { class: "flex items-center gap-2",
                         button { r#type: "button", "data-voice-mute": if muted() { "on" } else { "off" }, "aria-pressed": "{muted()}", class: mute_class, onclick: toggle_mute,
@@ -909,6 +940,12 @@ pub fn VoiceChat(bot_id: String, thread: String, name: String, working: bool) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_microphone_refusal_is_known() {
+        assert!(mic_denied(&mic_problem("denied")));
+        assert!(!mic_denied(&mic_problem("NotFoundError")));
+    }
 
     #[test]
     fn base64_goes_both_ways() {

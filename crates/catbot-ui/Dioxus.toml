@@ -17,3 +17,5 @@ icon = ["assets/icon/catbot-512.png"]
 # The phone app scans the pairing QR code with its camera.
 [permissions]
 camera = { description = "Scan the pairing code shown by Catbot on your computer" }
+# Talking to bots (stage 36.26): without it Android refused the microphone outright.
+microphone = { description = "Talk to your bots" }
