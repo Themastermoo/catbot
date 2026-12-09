@@ -6,6 +6,8 @@ license.workspace = true
 description = "Catbot server. For now: a pass-through recorder in front of the reference server."
 
 [dependencies]
+# Catbot's live voice: Flowcat's pipeline and Whisper in Rust (voice stages V0 and R1).
+catbot-voice = { path = "../catbot-voice" }
 axum = "0.8"
 bytes = "1"
 chrono = "0.4"

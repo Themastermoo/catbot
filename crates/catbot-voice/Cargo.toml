@@ -20,3 +20,7 @@ rubato = "4"
 audioadapter-buffers = "4"
 hound = "3"
 bytes = "1"
+# Whisper in pure Rust (voice stage R1, Moo's decision 2026-12-08: all Rust).
+candle-core = "0.11"
+candle-nn = "0.11"
+candle-transformers = "0.11"

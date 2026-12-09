@@ -179,7 +179,7 @@ macro_rules! hf {
     };
 }
 
-pub const LISTEN_MODELS: [ListenModel; 3] = [
+pub const LISTEN_MODELS: [ListenModel; 4] = [
     ListenModel {
         id: "base.en",
         label: "Quick (Whisper base)",
@@ -210,7 +210,30 @@ pub const LISTEN_MODELS: [ListenModel; 3] = [
             Remote { url: hf!("sherpa-onnx-whisper-turbo", "turbo-tokens.txt"), name: "tokens.txt", sha256: None },
         ],
     },
+    // Whisper in pure Rust (voice stage R1): OpenAI's own files, run by Candle inside Catbot and
+    // kept loaded. No sherpa-onnx program needed. Being measured against the others first.
+    ListenModel {
+        id: RUST_BASE,
+        label: "Quick, in Rust (Whisper base, testing)",
+        size: "290 MB",
+        files: [
+            Remote { url: "https://huggingface.co/openai/whisper-base.en/resolve/main/config.json", name: "config.json", sha256: None },
+            Remote { url: "https://huggingface.co/openai/whisper-base.en/resolve/main/tokenizer.json", name: "tokenizer.json", sha256: None },
+            Remote {
+                url: "https://huggingface.co/openai/whisper-base.en/resolve/main/model.safetensors",
+                name: "model.safetensors",
+                sha256: Some("d4dd5542fd6a1d35639e21384238f3bfe6c557c849d392b5905d33ee29e71db5"),
+            },
+        ],
+    },
 ];
+
+/// The Whisper that runs in Rust inside Catbot (voice stage R1).
+pub const RUST_BASE: &str = "rust-base.en";
+
+fn in_rust(model: &str) -> bool {
+    model.starts_with("rust-")
+}
 
 const KOKORO: [Remote; 4] = [
     Remote { url: hf!("kokoro-multi-lang-v1_0", "model.onnx"), name: "model.onnx", sha256: None },
@@ -529,6 +552,14 @@ pub async fn listen(app: &Arc<App>, audio: Bytes) -> Result<String, (StatusCode,
 
 async fn listen_here(app: &Arc<App>, settings: &Settings, audio: Bytes) -> Result<String, (StatusCode, String)> {
     let model = &settings.listen.model;
+    remember_heard(&audio);
+    if in_rust(model) {
+        return listen_in_rust(app, model, audio).await.map(|(text, _)| text);
+    }
+    listen_with_program(app, model, audio).await
+}
+
+async fn listen_with_program(app: &Arc<App>, model: &str, audio: Bytes) -> Result<String, (StatusCode, String)> {
     if !have(app, "program") || !have(app, model) {
         return Err((StatusCode::CONFLICT, "Listening on this computer isn't set up yet: get its files in Settings › Voice.".into()));
     }
@@ -555,6 +586,91 @@ async fn listen_here(app: &Arc<App>, settings: &Settings, audio: Bytes) -> Resul
         .filter_map(|line| serde_json::from_str::<Value>(line.trim()).ok())
         .find_map(|v| v["text"].as_str().map(str::to_string))
         .ok_or_else(|| (StatusCode::BAD_GATEWAY, format!("Whisper gave no words back. {}", last_line(&stderr))))
+}
+
+/// The Whisper in Rust, once loaded: kept for the next recording (no reload each time, unlike
+/// the program), and let go after ten minutes unused.
+struct Loaded {
+    model: String,
+    whisper: catbot_voice::whisper::Whisper,
+    used: std::time::Instant,
+}
+
+static LOADED: std::sync::Mutex<Option<Loaded>> = std::sync::Mutex::new(None);
+const LET_GO_AFTER: Duration = Duration::from_secs(10 * 60);
+
+/// The words, and how long loading took if it had to load (voice stage R1).
+async fn listen_in_rust(app: &Arc<App>, model: &str, audio: Bytes) -> Result<(String, Option<Duration>), (StatusCode, String)> {
+    if !have(app, model) {
+        return Err((StatusCode::CONFLICT, "Listening on this computer isn't set up yet: get its files in Settings › Voice.".into()));
+    }
+    let folder = part_dir(app, &format!("whisper-{model}"));
+    let model = model.to_string();
+    let pcm = catbot_voice::whisper::wav_to_pcm(&audio).map_err(bad)?;
+    let heard = tokio::task::spawn_blocking(move || {
+        let mut loaded = LOADED.lock().unwrap_or_else(|e| e.into_inner());
+        let mut took = None;
+        if loaded.as_ref().is_none_or(|l| l.model != model) {
+            let started = std::time::Instant::now();
+            let whisper = catbot_voice::whisper::Whisper::load(&folder)?;
+            took = Some(started.elapsed());
+            *loaded = Some(Loaded { model, whisper, used: std::time::Instant::now() });
+            let_go_when_idle();
+        }
+        let Some(now) = loaded.as_mut() else { return Err("Whisper didn't load".to_string()) };
+        now.used = std::time::Instant::now();
+        now.whisper.transcribe(&pcm).map(|text| (text, took))
+    })
+    .await
+    .map_err(fail)?;
+    heard.map_err(|why| (StatusCode::BAD_GATEWAY, format!("Whisper in Rust: {why}")))
+}
+
+/// Lets the loaded Whisper go once it's been unused for ten minutes.
+fn let_go_when_idle() {
+    tokio::spawn(async {
+        loop {
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            let mut loaded = LOADED.lock().unwrap_or_else(|e| e.into_inner());
+            match loaded.as_ref() {
+                Some(l) if l.used.elapsed() >= LET_GO_AFTER => {
+                    *loaded = None;
+                    return;
+                }
+                Some(_) => {}
+                None => return,
+            }
+        }
+    });
+}
+
+/// The last recording heard on this computer, kept in memory only, for Compare (voice stage R1).
+static LAST_HEARD: std::sync::Mutex<Option<Bytes>> = std::sync::Mutex::new(None);
+
+fn remember_heard(audio: &Bytes) {
+    *LAST_HEARD.lock().unwrap_or_else(|e| e.into_inner()) = Some(audio.clone());
+}
+
+/// Compare (voice stage R1): the last recording heard, written out by each Whisper this computer
+/// has, with how long each took. The program's time includes loading its model, as it does every
+/// time; the Rust one's loading is told apart, since it stays loaded.
+async fn compare(app: &Arc<App>) -> Result<Value, (StatusCode, String)> {
+    let audio = LAST_HEARD.lock().unwrap_or_else(|e| e.into_inner()).clone().ok_or_else(|| (StatusCode::CONFLICT, "Talk to a bot first: Compare uses the last thing you said.".to_string()))?;
+    let mut results = Vec::new();
+    for m in LISTEN_MODELS.iter().filter(|m| have(app, m.id) && (in_rust(m.id) || have(app, "program"))) {
+        let started = std::time::Instant::now();
+        let heard = if in_rust(m.id) { listen_in_rust(app, m.id, audio.clone()).await } else { listen_with_program(app, m.id, audio.clone()).await.map(|t| (t, None)) };
+        let ms = started.elapsed().as_millis() as u64;
+        results.push(match heard {
+            Ok((text, loading)) => json!({ "id": m.id, "label": m.label, "ms": ms, "loadingMs": loading.map(|d| d.as_millis() as u64), "text": text.trim() }),
+            Err((_, why)) => json!({ "id": m.id, "label": m.label, "ms": ms, "problem": why }),
+        });
+    }
+    if results.is_empty() {
+        return Err((StatusCode::CONFLICT, "No Whisper is downloaded on this computer yet.".into()));
+    }
+    let seconds = catbot_voice::whisper::wav_to_pcm(&audio).map(|p| p.len() as f64 / 16_000.0).ok();
+    Ok(json!({ "results": results, "seconds": seconds }))
 }
 
 async fn listen_online(app: &Arc<App>, settings: &Settings, audio: Bytes) -> Result<String, (StatusCode, String)> {
@@ -963,6 +1079,7 @@ async fn settle(app: &Arc<App>, method: &Method, rest: &[&str], body: Value, at_
     match (method, rest) {
         (&Method::GET, []) => Ok((StatusCode::OK, shown(app))),
         (&Method::GET, ["elevenlabs-voices"]) => Ok((StatusCode::OK, json!({ "voices": elevenlabs_voices(app).await? }))),
+        (&Method::POST, ["compare"]) => Ok((StatusCode::OK, compare(app).await?)),
         (&Method::PUT, []) => {
             let next = changed(settings(app), &body).map_err(bad)?;
             save(app, &next)?;
@@ -994,6 +1111,16 @@ async fn settle(app: &Arc<App>, method: &Method, rest: &[&str], body: Value, at_
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn whisper_in_rust_is_a_listening_choice_with_its_own_files() {
+        let rust = LISTEN_MODELS.iter().find(|m| m.id == RUST_BASE).expect("the Rust Whisper is offered");
+        assert!(in_rust(rust.id) && !in_rust("base.en"));
+        let names: Vec<&str> = rust.files.iter().map(|f| f.name).collect();
+        assert_eq!(names, ["config.json", "tokenizer.json", "model.safetensors"]);
+        assert!(rust.files[2].sha256.is_some(), "the model's checksum is pinned");
+        assert!(rust.files.iter().all(|f| f.url.starts_with("https://huggingface.co/openai/whisper-base.en/")));
+    }
 
     #[test]
     fn replies_are_read_without_code_links_or_marks() {

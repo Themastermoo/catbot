@@ -82,7 +82,8 @@ fn get(info: VoiceInfo, part: &str, mut problem: Signal<Option<String>>) {
     let need_program = info.0.read()["local"]["program"]["ready"] != true;
     let part = part.to_string();
     spawn(async move {
-        if need_program && part != "program" && let Err(err) = api::post("/api/voice/get", &json!({ "part": "program" })).await {
+        // The Whisper in Rust needs no program (voice stage R1).
+        if need_program && part != "program" && !part.starts_with("rust-") && let Err(err) = api::post("/api/voice/get", &json!({ "part": "program" })).await {
             problem.set(Some(err));
             return;
         }
@@ -90,6 +91,61 @@ fn get(info: VoiceInfo, part: &str, mut problem: Signal<Option<String>>) {
             problem.set(Some(err));
         }
     });
+}
+
+/// Compare (voice stage R1): the last thing you said, written out by each Whisper this computer
+/// has, with how long each took, to measure the Whisper in Rust against the others.
+#[component]
+fn CompareWhispers() -> Element {
+    let mut comparing = use_signal(|| false);
+    let mut found = use_signal(|| None::<Result<Value, String>>);
+    let press = move |_| {
+        comparing.set(true);
+        spawn(async move {
+            found.set(Some(api::post("/api/voice/compare", &json!({})).await));
+            comparing.set(false);
+        });
+    };
+    let seconds = |ms: u64| format!("{:.1} s", ms as f64 / 1000.0);
+    rsx! {
+        div { class: ROW,
+            span { class: "flex min-w-0 flex-1 flex-col",
+                span { class: "text-[14px] text-ink", "Compare the Whispers" }
+                span { class: "text-[12px] text-ink-secondary", "Writes out the last thing you said with each Whisper downloaded here, and times each." }
+            }
+            button { r#type: "button", "data-voice-compare": true, disabled: comparing(),
+                class: "h-8 shrink-0 rounded-full bg-composer px-3.5 text-[13px] font-medium text-ink ring-1 ring-inset ring-ink/[0.1] hover:bg-ink/[0.06] disabled:opacity-40",
+                onclick: press,
+                if comparing() { "Comparing…" } else { "Compare" }
+            }
+        }
+        match found() {
+            Some(Ok(answer)) => rsx! {
+                div { class: "flex flex-col gap-2 px-4 pb-3", "data-voice-compared": true,
+                    if let Some(s) = answer["seconds"].as_f64() {
+                        span { class: "text-[12px] text-ink-secondary", "Your recording: {s:.1} seconds." }
+                    }
+                    for r in answer["results"].as_array().cloned().unwrap_or_default() {
+                        div { class: "flex flex-col rounded-lg bg-inset px-3 py-2 text-[13px]",
+                            span { class: "font-medium text-ink",
+                                "{r[\"label\"].as_str().unwrap_or_default()}: {seconds(r[\"ms\"].as_u64().unwrap_or(0))}"
+                                if let Some(load) = r["loadingMs"].as_u64() {
+                                    span { class: "font-normal text-ink-secondary", " (of which loading, once: {seconds(load)})" }
+                                }
+                            }
+                            if let Some(p) = r["problem"].as_str() {
+                                span { class: "text-danger", "{p}" }
+                            } else {
+                                span { class: "text-ink-secondary", "“{r[\"text\"].as_str().unwrap_or_default()}”" }
+                            }
+                        }
+                    }
+                }
+            },
+            Some(Err(err)) => rsx! { p { class: "px-4 pb-3 text-[12px] text-danger", "{err}" } },
+            None => rsx! {},
+        }
+    }
 }
 
 /// "Ready", a Get button, how far a download has got, or why it stopped.
@@ -220,6 +276,7 @@ pub fn VoiceSettings() -> Element {
                             }
                             PartState { state: model_state.clone(), size: model_size.clone(), label: "listen", on_get: { let model = model.clone(); move |_| get(info, &model, problem) } }
                         }
+                        CompareWhispers {}
                     } else {
                         div { class: ROW,
                             span { class: "min-w-0 flex-1 text-[12px] text-ink-secondary", "Your recording goes to OpenAI to be written out (about 0.3¢ a minute). It needs the OpenAI key below." }

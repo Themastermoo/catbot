@@ -17,6 +17,7 @@ pub mod pipeline;
 pub mod processor;
 pub mod service;
 pub mod types;
+pub mod whisper;
 
 pub use error::{FlowcatError, Result};
 pub use observer::{FrameEvent, FrameObserver, FramePushEvent, Observer};

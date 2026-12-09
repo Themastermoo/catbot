@@ -5752,6 +5752,11 @@ async fn voice_listens_and_speaks_here_and_online_and_checks_what_it_downloads()
     let wav = |words: &str| [b"RIFF".to_vec(), b"....WAVEfmt SAY:".to_vec(), words.as_bytes().to_vec()].concat();
     let (status, _, said) = post_raw(&s.base, "/api/voice/listen", "audio/wav", wav("hello")).await;
     assert_eq!(status, 409, "{}", String::from_utf8_lossy(&said));
+    // The Whisper in Rust is offered beside the others (voice stage R1), and Compare needs one
+    // downloaded.
+    assert!(voice["local"]["listen"].as_array().unwrap().iter().any(|m| m["id"] == "rust-base.en"), "{voice}");
+    let (status, compared) = s.call("POST", "/api/voice/compare", None).await;
+    assert_eq!(status, 409, "{compared}");
 
     // On this computer: Whisper hears, Kokoro speaks in the bot's own voice.
     fake_voice_files(&home);
