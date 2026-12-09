@@ -644,7 +644,11 @@ pub fn agent_env(engine: &Engine, program: &std::path::Path) -> Vec<(String, Str
 /// Whether an engine that signs in through Catbot is signed in: None when Catbot can't tell.
 pub fn agent_signed_in(engine: &Engine) -> Option<bool> {
     match engine.id {
-        "antigravity" => Some(agents_dir().is_some_and(|d| d.join("antigravity/profile/antigravity-acp/acp_token.json").metadata().is_ok_and(|m| m.is_file() && m.len() > 0))),
+        // Its token file, or Catbot's note that it said it was signed in without one where
+        // Catbot looks (stage 36.29); a sign-in that ran out shows as trouble on its bots' turns.
+        "antigravity" => Some(agents_dir().is_some_and(|d| {
+            d.join("antigravity/profile/antigravity-acp/acp_token.json").metadata().is_ok_and(|m| m.is_file() && m.len() > 0) || d.join("antigravity/signed-in").is_file()
+        })),
         // A key, Muse's own file, or Catbot's note; else Catbot can't tell (the keychain).
         MUSE => {
             let config = std::env::var_os("XDG_CONFIG_HOME").filter(|d| !d.is_empty()).map(std::path::PathBuf::from).unwrap_or_else(|| crate::store::user_home().join(".config"));

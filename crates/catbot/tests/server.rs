@@ -81,8 +81,10 @@ async fn setup() -> Setup {
         std::fs::create_dir_all(&config).unwrap();
         // SAFETY: set once, before any test reads them.
         unsafe {
-            std::env::set_var("CLAUDE_CONFIG_DIR", config);
+            std::env::set_var("CLAUDE_CONFIG_DIR", &config);
             std::env::set_var("CATBOT_CLAUDE_USAGE_URL", "http://127.0.0.1:9/usage");
+            // Gemini CLI's settings are the tests' too, never the person's ~/.gemini (stage 36.29).
+            std::env::set_var("GEMINI_CLI_HOME", &config);
         }
     });
     let reference = listen(reference_server()).await;

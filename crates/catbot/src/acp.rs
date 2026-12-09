@@ -87,10 +87,58 @@ pub fn start(turn: AcpTurn) -> std::io::Result<Running> {
     if steers {
         grok::ensure_steer();
     }
+    if turn.engine.id == "gemini" {
+        gemini::undo_key_switch(&turn.env);
+    }
     let slot: Slot = Arc::default();
     let task = tokio::spawn(run(turn, child, tx, answers.clone(), slot.clone()));
     let running = Running::in_process(events, task, answers);
     Ok(if steers { running.with_steer(grok::steer(slot)) } else { running })
+}
+
+/// Gemini CLI's saved sign-in (stage 36.29). Up to 36.28 Catbot asked Gemini CLI to sign in with
+/// its first method, "gemini-api-key", at the start of every turn, and Gemini CLI saves the method
+/// it's asked for: a person signed in with Google was switched to an API key they don't have
+/// ("Gemini API key is missing or not configured", Moo 2026-12-09). Catbot no longer asks, and
+/// puts back the Google sign-in it switched away from: only when the saved choice is the API key,
+/// no key is set anywhere, and Google sign-in's own file is there.
+pub mod gemini {
+    use super::*;
+
+    /// Gemini CLI's own folder: `$GEMINI_CLI_HOME/.gemini`, else `~/.gemini`.
+    pub fn home() -> PathBuf {
+        std::env::var_os("GEMINI_CLI_HOME").filter(|h| !h.is_empty()).map(PathBuf::from).unwrap_or_else(crate::store::user_home).join(".gemini")
+    }
+
+    /// The settings with the API-key choice turned back into Google sign-in, if that's what they
+    /// need. `None` leaves them alone (anything else chosen, or settings Catbot can't read).
+    pub fn undone(settings: &str) -> Option<String> {
+        let mut value: Value = serde_json::from_str(settings).ok()?;
+        let chosen = value.pointer_mut("/security/auth/selectedType")?;
+        if chosen != "gemini-api-key" {
+            return None;
+        }
+        *chosen = json!("oauth-personal");
+        serde_json::to_string_pretty(&value).ok().map(|text| text + "\n")
+    }
+
+    /// Before a Gemini turn: the Google sign-in back, where Catbot's old sign-in step took it.
+    pub fn undo_key_switch(env: &[(String, String)]) {
+        let keyed = |name: &str| env.iter().any(|(k, v)| k == name && !v.is_empty()) || std::env::var_os(name).is_some_and(|v| !v.is_empty());
+        if keyed("GEMINI_API_KEY") || keyed("GOOGLE_API_KEY") {
+            return;
+        }
+        let dir = home();
+        if !dir.join("oauth_creds.json").is_file() {
+            return;
+        }
+        let file = dir.join("settings.json");
+        let Some(next) = std::fs::read_to_string(&file).ok().and_then(|text| undone(&text)) else { return };
+        match std::fs::write(&file, next) {
+            Ok(()) => eprintln!("catbot: Gemini CLI was set to sign in with an API key it doesn't have; set it back to Google sign-in"),
+            Err(err) => eprintln!("catbot: couldn't set Gemini CLI back to Google sign-in: {err}"),
+        }
+    }
 }
 
 /// The running turn's link and session, once it has one: where a steer goes.
@@ -332,7 +380,11 @@ async fn converse(turn: &AcpTurn, link: &Link, tx: &mpsc::Sender<Event>, heard: 
         )
         .await?;
     let offered: Vec<String> = init["authMethods"].as_array().map(|m| m.iter().filter_map(|m| m["id"].as_str().map(str::to_string)).collect()).unwrap_or_default();
-    if let Some(method) = turn.engine.auth.iter().find(|wanted| offered.iter().any(|o| o == *wanted)) {
+    // An engine Catbot signs in through its own page (Gemini CLI) keeps the sign-in it saved:
+    // asking it to sign in with its first method each turn switched Gemini CLI to API-key
+    // sign-in for good (stage 36.29).
+    let keeps_own = crate::engines::agent_sign_in(turn.engine).is_some();
+    if let Some(method) = turn.engine.auth.iter().filter(|_| !keeps_own).find(|wanted| offered.iter().any(|o| o == *wanted)) {
         // A failed sign-in step isn't the end: the agent may already be signed in, and says so if not.
         let _ = link.call("authenticate", json!({ "methodId": method }), Some(START_TIME)).await;
     }
@@ -357,11 +409,14 @@ async fn converse(turn: &AcpTurn, link: &Link, tx: &mpsc::Sender<Event>, heard: 
                 Ok(made) => made,
                 // Catbot's tools wouldn't start in the agent: it goes on without them, and the
                 // chat says so (stage 32.7).
+                // Only when it does start without them: otherwise the trouble was something
+                // else (a sign-in), and that's what the chat is told (stage 36.29).
                 Err(why) if !turn.mcp.is_empty() => {
+                    let made = link.call("session/new", json!({ "cwd": cwd, "mcpServers": [] }), Some(START_TIME)).await?;
                     eprintln!("catbot: {} wouldn't start with Catbot's tools ({why}); going on without them", turn.engine.name);
                     let names: Vec<String> = turn.mcp.iter().filter_map(|m| m["name"].as_str().map(str::to_string)).collect();
                     let _ = tx.send(Event::Notice { text: crate::claude::tools_missing(&names) }).await;
-                    link.call("session/new", json!({ "cwd": cwd, "mcpServers": [] }), Some(START_TIME)).await?
+                    made
                 }
                 Err(why) => return Err(why),
             };
@@ -853,6 +908,9 @@ const LINK_PREFIX: &str = "Open the following link to authenticate the ACP serve
 /// once), with a code to type there when it gives one; `finished` hears how it ended. The link
 /// comes as Antigravity prints it, or as ACP's URL elicitation (Muse Code: a device code at
 /// Meta's page). The program stays up, waiting for the sign-in to finish, for ten minutes at most.
+/// How long a sign-in has to give its page.
+const PAGE_TIME: Duration = Duration::from_secs(45);
+
 pub async fn sign_in(
     engine: &'static Engine,
     program: PathBuf,
@@ -917,9 +975,15 @@ pub async fn sign_in(
     }));
     // The link, from its output. Never shown otherwise: the lines after can carry a code.
     let stderr = child.stderr.take().expect("stderr is piped");
+    // Its last words, for when no page comes (stage 36.29).
+    let last_said: Arc<Mutex<String>> = Arc::default();
+    let saying = last_said.clone();
     let watcher = AbortOnDrop(tokio::spawn(async move {
         let mut lines = BufReader::new(stderr).lines();
         while let Ok(Some(line)) = lines.next_line().await {
+            if !line.trim().is_empty() && !line.contains("https://") {
+                *saying.lock().expect("said lock") = line.trim().chars().take(300).collect();
+            }
             // Antigravity's line; Gemini CLI prints Google's page among its own words (stage 29.7).
             let printed = line.trim().strip_prefix(LINK_PREFIX).map(|u| u.trim().to_string()).filter(|u| u.starts_with("https://"));
             let google = || (engine.id == "gemini").then(|| crate::login::link_in(&line)).flatten().filter(|u| u.starts_with("https://accounts.google.com/"));
@@ -969,6 +1033,14 @@ pub async fn sign_in(
             Ok(Err(problem)) => Err(problem),
             Err(_) => Err("it stopped".into()),
         },
+        // No page and no answer: said, rather than the button waiting ten minutes in silence
+        // (stage 36.29, Moo: "clicking the sign in with google button on antigravity seems to do
+        // nothing").
+        _ = tokio::time::sleep(PAGE_TIME) => {
+            task.abort();
+            let said = last_said.lock().expect("said lock").clone();
+            Err(format!("{} didn't give a sign-in page within {} seconds{}", engine.name, PAGE_TIME.as_secs(), if said.is_empty() { String::new() } else { format!(". It said: {said}") }))
+        }
         _ = tokio::time::sleep(Duration::from_secs(60)) => {
             task.abort();
             Err(format!("{} didn't give a sign-in link", engine.name))
@@ -1028,6 +1100,17 @@ fn explain(engine: &Engine, problem: &str, stderr: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gemini_is_set_back_to_google_sign_in_only_from_the_api_key() {
+        let keyed = r#"{"general":{"vimMode":true},"security":{"auth":{"selectedType":"gemini-api-key"}}}"#;
+        let back: Value = serde_json::from_str(&gemini::undone(keyed).unwrap()).unwrap();
+        assert_eq!(back, json!({ "general": { "vimMode": true }, "security": { "auth": { "selectedType": "oauth-personal" } } }), "the rest kept");
+        assert_eq!(gemini::undone(r#"{"security":{"auth":{"selectedType":"oauth-personal"}}}"#), None);
+        assert_eq!(gemini::undone(r#"{"security":{"auth":{"selectedType":"vertex-ai"}}}"#), None, "the person's choice stays");
+        assert_eq!(gemini::undone("{}"), None);
+        assert_eq!(gemini::undone("// a comment\n{}"), None, "settings Catbot can't read are left alone");
+    }
 
     #[test]
     fn grok_steering_is_turned_on_only_where_nothing_is_set() {
