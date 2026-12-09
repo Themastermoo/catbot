@@ -182,13 +182,17 @@ pub fn EngineSetup(engine: Value) -> Element {
         Some("codex") => rsx! { CodexBox { engine } },
         Some("plan") => rsx! { PlanBox { engine } },
         Some("pi") => rsx! { PiBox { engine, listed: None } },
-        // Claude Code (stage 29.7): installed and signed in by Catbot, unless it's ready.
-        Some("claude") if engine["ready"] != true && engine["quickSignIn"] == true && crate::link::active().is_none() => rsx! { ManagedAgentBox { engine } },
+        // Claude Code (stage 29.7): installed and signed in by Catbot, unless it's ready, or
+        // its sign-in has run out (stage 36.27).
+        Some("claude") if (engine["ready"] != true || sign_in_ran_out(&engine)) && engine["quickSignIn"] == true && crate::link::active().is_none() => rsx! { ManagedAgentBox { engine } },
         _ => {
             let (install, sign_in) = (str_of(&engine, "install"), str_of(&engine, "signIn"));
             rsx! {
                 div { class: "mt-3 rounded-lg bg-inset/60 px-3 py-2.5 text-[13px] leading-[19px] text-ink",
-                    if engine["ready"] == true {
+                    if engine["ready"] == true && sign_in_ran_out(&engine) && !sign_in.is_empty() {
+                        p { "Its sign-in has run out. Sign it in again:" }
+                        Command { engine: engine.clone(), what: "signIn", text: sign_in.clone() }
+                    } else if engine["ready"] == true {
                         p { "Ready. Bots on it use this computer's own sign-in." }
                     } else {
                         p { "Install it on this computer, as the same user that runs Catbot:" }
@@ -204,6 +208,12 @@ pub fn EngineSetup(engine: Value) -> Element {
             }
         }
     }
+}
+
+/// The program says its sign-in has run out (its sign-in file is still there, so it still looks
+/// ready): stage 36.27, Moo's "I need a button to do the sign in again when it gets like this".
+fn sign_in_ran_out(engine: &Value) -> bool {
+    engine["trouble"]["what"] == "sign-in"
 }
 
 /// An install or sign-in command (stage 19.7.2): shown, with Copy, and at home "Open in
@@ -418,7 +428,9 @@ fn ManagedAgentBox(engine: Value) -> Element {
     let id = str_of(&engine, "id");
     let name = str_of(&engine, "name");
     let installed = engine["installed"] == true;
-    let signed_in = engine["signedIn"] == true;
+    // Signed in, unless that sign-in has run out (stage 36.27): then the sign-in button again.
+    let again = sign_in_ran_out(&engine);
+    let signed_in = engine["signedIn"] == true && !again;
     let work = engine["work"].clone();
     let size = str_of(&engine["download"], "size");
     let version = str_of(&engine["download"], "version");
@@ -530,14 +542,18 @@ fn ManagedAgentBox(engine: Value) -> Element {
                     button { r#type: "button", class: SMALL_BUTTON, onclick: move |_| act.call(("DELETE", format!("/api/engines/{i3}/sign-in"), None)), "Cancel" }
                 }
             } else if at_home {
-                p { "{name} is installed. Sign it in once with your {with} account:" }
+                if again {
+                    p { "data-agent-sign-in-again": true, "{name}'s sign-in has run out. Sign in again with your {with} account; its bots pick up once it's done:" }
+                } else {
+                    p { "{name} is installed. Sign it in once with your {with} account:" }
+                }
                 button {
                     r#type: "button",
                     "data-agent-sign-in": true,
                     disabled: busy(),
                     class: "mt-2 rounded-full bg-accent px-3 py-1 text-[12px] font-semibold text-white hover:opacity-90 disabled:opacity-50",
                     onclick: move |_| act.call(("POST", format!("/api/engines/{i4}/sign-in"), None)),
-                    if busy() { "Starting…" } else { "Sign in with {with}" }
+                    if busy() { "Starting…" } else if again { "Sign in again with {with}" } else { "Sign in with {with}" }
                 }
             } else {
                 p { class: "text-ink-secondary", "{name} isn't signed in. Sign it in from Catbot on the computer at home." }
@@ -1030,6 +1046,14 @@ const SMALL_FIELD: &str = "h-8 rounded-lg bg-raised px-2 text-[13px] text-ink ou
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_sign_in_that_ran_out_is_known() {
+        let claude = serde_json::json!({ "id": "claude", "ready": true, "signedIn": true, "trouble": { "what": "sign-in", "text": "Claude needs you to sign in again." } });
+        assert!(sign_in_ran_out(&claude));
+        assert!(!sign_in_ran_out(&serde_json::json!({ "trouble": { "what": "down" } })));
+        assert!(!sign_in_ran_out(&serde_json::json!({ "ready": true })));
+    }
 
     #[test]
     fn models_are_shown_by_their_names_where_given() {
