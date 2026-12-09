@@ -489,11 +489,19 @@ async fn run(
     // How the task was cut short, if it was, for the note with Continue (stage 36.21): the bot as
     // kept, since a backup may have been given the turn before it began.
     let own = app.with_store(|store| store.bot_by_id(&bot.id)).flatten().unwrap_or_else(|| bot.clone());
-    let cut = if guest || conversation.channel_id.is_some() || result.stopped {
+    let conversation_in_channel = conversation.channel_id.is_some();
+    let cut = if guest || conversation_in_channel || result.stopped {
         None
     } else if result.reply.trim().is_empty() && (result.outcome.as_ref().is_none_or(|o| !o.ok) || !result.errors.is_empty()) {
         let said: String = result.errors.iter().cloned().chain(result.outcome.as_ref().and_then(|o| o.result.clone())).collect::<Vec<_>>().join(" ");
-        Some(if super::backups::says_limit(&said) { super::carry_on::Cut::Limit(super::limits::lifts(app, &ran_on.engine)) } else { super::carry_on::Cut::Failed })
+        Some(if super::backups::says_limit(&said) {
+            super::carry_on::Cut::Limit(super::limits::lifts(app, &ran_on.engine))
+        } else {
+            super::carry_on::Cut::Failed(result.errors.first().cloned().filter(|e| !e.trim().is_empty()))
+        })
+    } else if let Some(stall) = result.errors.iter().find(|e| e.starts_with(crate::api::STALLED)) {
+        // It said something, then stopped mid-task even after Catbot told it to go on (stage 36.30).
+        Some(super::carry_on::Cut::Failed(Some(stall.clone())))
     } else if ran_on.engine != own.engine || ran_on.model != own.model {
         Some(super::carry_on::Cut::Backup)
     } else {
@@ -611,6 +619,15 @@ async fn run(
     }
     if let Some(cut) = cut {
         super::carry_on::offer(app, thread, &own, cut);
+    }
+    // In a channel, or handed the work as a guest, a turn whose error went only into its folded
+    // steps leaves a line saying so and why (a failure with no error step has `silent_failure`'s
+    // line already): the chain no longer just goes quiet (stage 36.30, Moo: "my game design team
+    // stops working at some point").
+    let error_folded = result.steps.iter().any(|s| matches!(s, Step::Error { .. }));
+    if (guest || conversation_in_channel) && error_folded && !result.stopped && result.reply.trim().is_empty() {
+        let why = result.errors.first().map(|e| format!(": {}", super::team_chat::short(e))).unwrap_or_else(|| ".".into());
+        save_and_send(app, thread, Role::Note, &format!("{} couldn't answer{why}", bot.name), None);
     }
     let model = result.model.clone().or_else(|| bot.model.clone()).unwrap_or_default();
     let outcome = result.outcome.unwrap_or_default();

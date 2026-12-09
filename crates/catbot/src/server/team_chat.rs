@@ -315,7 +315,7 @@ pub fn waiting(app: &App, bot: &Bot, thread: &str, what: &str) {
 }
 
 /// The start of a long text, on one line.
-fn short(text: &str) -> String {
+pub(super) fn short(text: &str) -> String {
     let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
     if line.chars().count() > 100 { format!("{}…", line.chars().take(99).collect::<String>()) } else { line }
 }

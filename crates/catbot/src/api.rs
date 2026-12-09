@@ -32,6 +32,14 @@ const MOST_RETRIES: usize = 2;
 /// What a model whose answer was cut short is asked.
 const CARRY_ON: &str = "Your last answer was cut off. Carry on exactly where it stopped, mid-sentence if need be, without repeating \
                         anything and without saying that you're carrying on.";
+/// How many times a model that stops mid-task is asked to go on, in one turn (stage 36.30).
+const MOST_NUDGES: usize = 3;
+/// What it's asked.
+const NUDGE: &str = "You stopped without calling a tool, but the task isn't finished: your last message said what you'd do next. \
+                     Do it now by calling the tool. If the task is in fact finished, or you need the person, say so plainly instead.";
+/// How a turn that stopped mid-task even after the nudges ends: the start of its error, which
+/// `server::turns` takes as a task cut short (Continue).
+pub const STALLED: &str = "The model stopped mid-task";
 /// What stands where a picture was, for a model that reads only text.
 const NO_PICTURE: &str = "[A picture was attached here, but this model can only read text, so it was left out. Say so if it matters.]";
 
@@ -148,6 +156,7 @@ async fn converse(turn: &ApiTurn, tx: &mpsc::Sender<Event>, answers: &Answerer, 
     // The answer so far when it was cut short and is being carried on, and how many times.
     let mut carried = String::new();
     let mut continues = 0;
+    let mut nudges = 0;
     for _ in 0..MOST_ROUNDS {
         // Providers can reject either option first. Each rejection removes one
         // option for the remainder of the turn, so at most two retries are needed.
@@ -203,6 +212,21 @@ async fn converse(turn: &ApiTurn, tx: &mpsc::Sender<Event>, answers: &Answerer, 
         }
         let mut said = json!({ "role": "assistant", "content": round.text });
         if round.calls.is_empty() {
+            // Stopped mid-task: an empty answer, or one that only says what it'll do next ("Let me
+            // check…") without calling the tool. A local model does this often, and the turn
+            // ended there (stage 36.30, Moo: "Why is my qwen model not finishing its task before
+            // it stops the turn?"). It's told to go on, a few times; then the turn stops with
+            // Continue under it.
+            if use_tools && stalled(&round.text) {
+                if nudges < MOST_NUDGES {
+                    nudges += 1;
+                    let _ = tx.send(Event::Notice { text: format!("It stopped mid-task, so Catbot told it to carry on ({nudges} of {MOST_NUDGES}).") }).await;
+                    messages.push(said);
+                    messages.push(json!({ "role": "user", "content": NUDGE }));
+                    continue;
+                }
+                return Err(format!("{STALLED} {MOST_NUDGES} times in a row without calling a tool, so Catbot stopped here."));
+            }
             return Ok(reply);
         }
         said["tool_calls"] = Value::Array(
@@ -215,6 +239,26 @@ async fn converse(turn: &ApiTurn, tx: &mpsc::Sender<Event>, answers: &Answerer, 
         }
     }
     Err(format!("The bot took more than {MOST_ROUNDS} rounds of tool calls, so Catbot stopped it here."))
+}
+
+/// Whether an answer with no tool calls stopped mid-task: nothing in it, or its last sentence
+/// only says what it'll do next ("Let me check the data.", "Now I'll write the script:").
+pub fn stalled(text: &str) -> bool {
+    let text = text.trim();
+    if text.is_empty() {
+        return true;
+    }
+    if text.ends_with('?') {
+        return false;
+    }
+    let body = text.trim_end_matches(['.', ':', '…', ' ', '\n']);
+    let last = body.rsplit(['\n', '.', '!']).map(str::trim).find(|s| !s.is_empty()).unwrap_or(body);
+    let last = last.trim_start_matches(['-', '*', '#', ' ']).to_lowercase();
+    let last = ["now, ", "now ", "next, ", "next ", "first, ", "first ", "ok, ", "okay, ", "so "].iter().fold(last, |l, lead| l.strip_prefix(lead).map(str::to_string).unwrap_or(l));
+    if ["let me know", "if you", "you can", "when you"].iter().any(|w| last.contains(w)) {
+        return false;
+    }
+    ["let me ", "let's ", "i'll ", "i will ", "i'm going to ", "i am going to ", "going to "].iter().any(|w| last.starts_with(w))
 }
 
 /// What a round used, as the API said or as Catbot guesses.
@@ -535,6 +579,31 @@ pub async fn models(access: &Access) -> Result<Vec<String>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_model_that_stops_mid_task_is_told_apart_from_one_that_finished() {
+        for stopped in [
+            "",
+            "  ",
+            "TypeScript installs fine, so I'll write real TS and compile with tsc. Let me build the data-index script first.",
+            "Data lives in my own workspace. Let me confirm its exact shape.",
+            "Everything's verified. Now I'll build the repo for real:",
+            "The folder is writable.\n\nNext, let me write the index.",
+            "I'm going to check the tests…",
+        ] {
+            assert!(stalled(stopped), "{stopped:?}");
+        }
+        for finished in [
+            "Done: the viewer is built and the tests pass.",
+            "I built it. Let me know if you want the verse numbers bigger.",
+            "Should I build it now?",
+            "Let me know what you think.",
+            "I'll leave the styling to you if you want to change it.",
+            "Here's what I found: 39 books, 6 versions.",
+        ] {
+            assert!(!stalled(finished), "{finished:?}");
+        }
+    }
 
     #[tokio::test]
     async fn streamed_text_and_tool_calls_are_put_together() {

@@ -2260,6 +2260,7 @@ async fn a_task_cut_short_can_be_continued() {
     let note = until(&mut events, "note", |f| f["kind"] == "message" && f["message"]["continue"].is_object()).await;
     assert_eq!(note["message"]["continue"]["state"], "open");
     assert!(note["message"]["tool"]["name"].as_str().unwrap().contains("Scout's task stopped before it finished"), "{note}");
+    assert!(note["message"]["tool"]["name"].as_str().unwrap().ends_with("before it finished: API Error: Connection error."), "and why (stage 36.30): {note}");
     let id = note["message"]["id"].as_str().unwrap().to_string();
     until(&mut events, "done", |f| runtime(f, "turn.completed")).await;
     let (_, messages) = s.call("GET", &format!("/api/threads/{thread}/messages"), None).await;
@@ -5242,7 +5243,9 @@ async fn a_bot_on_pi_lists_models_asks_on_cards_and_carries_on() {
     assert!(said.contains("No API key") && said.contains("pi auth login"), "{said}");
     until(&mut events, "done", |f| runtime(f, "turn.completed")).await;
     let shown = s.app.with_store(|store| store.messages(&thread, 5)).unwrap();
-    assert_eq!(shown.iter().filter(|m| m.body.contains("No API key")).count(), 1, "the error is shown once");
+    // Once as the error, and once more on the Continue line under it, which says why (stage 36.30).
+    assert_eq!(shown.iter().filter(|m| m.body.contains("No API key")).count(), 2, "the error and the Continue line");
+    assert!(shown.iter().any(|m| m.body.contains("Piper's task stopped before it finished: ") && m.body.contains("No API key")), "{shown:?}");
 }
 
 /// The tests that set `CATBOT_AGENTS_DIR` (process-wide) take turns.

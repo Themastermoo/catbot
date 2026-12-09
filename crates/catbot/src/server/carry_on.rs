@@ -39,8 +39,8 @@ pub fn set(app: &App, bot_id: &str, on: &Value) -> Result<(), String> {
 pub enum Cut {
     /// Its AI's usage limit stopped it and no backup took it: lifts then, if known.
     Limit(Option<DateTime<Utc>>),
-    /// It failed another way.
-    Failed,
+    /// It failed another way, and why, if it said (stage 36.30).
+    Failed(Option<String>),
     /// A backup AI took the turn.
     Backup,
 }
@@ -49,7 +49,8 @@ pub enum Cut {
 pub fn offer(app: &Arc<App>, thread: &str, bot: &Bot, cut: Cut) {
     let text = match &cut {
         Cut::Limit(_) => format!("{}'s task stopped at its AI's usage limit.", bot.name),
-        Cut::Failed => format!("{}'s task stopped before it finished.", bot.name),
+        Cut::Failed(None) => format!("{}'s task stopped before it finished.", bot.name),
+        Cut::Failed(Some(why)) => format!("{}'s task stopped before it finished: {}", bot.name, super::team_chat::short(why)),
         Cut::Backup => format!("A backup AI answered for {}. If its task isn't finished, it can carry on.", bot.name),
     };
     let carry = matches!(cut, Cut::Limit(_)) && by_itself(app, &bot.id);
