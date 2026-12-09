@@ -16,6 +16,7 @@ pub mod observer;
 pub mod pipeline;
 pub mod processor;
 pub mod service;
+pub mod silero;
 pub mod types;
 pub mod whisper;
 

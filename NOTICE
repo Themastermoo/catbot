@@ -68,6 +68,13 @@ detector's timing, the end of a turn, and audio resampling. Changes: trimmed to
 those (phone lines, cloud services, speech-to-speech, the ONNX-runtime models
 and the rest left out); each copied file says what changed.
 
+Catbot's voice detector (crates/catbot-voice/src/silero.rs) runs Silero VAD
+v5's 16 kHz model (https://github.com/snakers4/silero-vad, commit 446da2a),
+Copyright (c) 2020-present Silero Team, MIT licence (third_party/silero-vad/
+LICENSE). Its weights, silero_vad_16k.safetensors, are carried unchanged in
+crates/catbot-voice/models/; the network is written in Rust after Silero's own
+tinygrad reference.
+
 The Windows package (scripts/build-windows.sh) ships Microsoft's
 WebView2Loader.dll beside the app, as provided by the webview2-com-sys crate;
 it is Microsoft's, under the terms of Microsoft's WebView2 SDK.
