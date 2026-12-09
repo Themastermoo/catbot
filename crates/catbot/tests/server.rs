@@ -2161,6 +2161,40 @@ async fn a_backup_ai_answers_when_the_bots_own_is_at_a_limit() {
 }
 
 #[tokio::test]
+async fn a_bot_attaches_a_file_to_its_chat() {
+    let s = setup().await;
+    let mut events = s.events().await;
+    until(&mut events, "hello", |f| f["kind"] == "hello").await;
+    let (_, made) = s.call("POST", "/api/bots", Some(json!({ "name": "Scout" }))).await;
+    let bot = made["bot"]["id"].as_str().unwrap().to_string();
+    let thread = made["bot"]["threadId"].as_str().unwrap().to_string();
+    let folder = s._dir.path().join("home/bots/scout/guides");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join("Candies sort quick reference EN.pdf"), b"%PDF-1.7\n...").unwrap();
+    let ask = async |events: &mut tokio::sync::mpsc::UnboundedReceiver<Value>, text: &str| -> String {
+        s.call("POST", &format!("/api/bots/{bot}/messages"), Some(json!({ "text": text, "threadId": thread }))).await;
+        let said = until(events, "reply", |f| f["kind"] == "message" && f["message"]["role"] == "bot" && f["message"]["kind"] == "text" && f["message"]["attachments"].is_null()).await;
+        until(events, "done", |f| runtime(f, "turn.completed")).await;
+        said["message"]["text"].as_str().unwrap().to_string()
+    };
+
+    // In its folder: on a message from it in the chat, there to open or download (stage 36.28).
+    s.call("POST", &format!("/api/bots/{bot}/messages"), Some(json!({ "text": r#"catbot-tool: attach_file {"path": "guides/Candies sort quick reference EN.pdf", "note": "Here's the sorting guide."}"#, "threadId": thread }))).await;
+    let card = until(&mut events, "file", |f| f["kind"] == "message" && f["message"]["attachments"].is_array()).await;
+    assert_eq!(card["message"]["text"], "Here's the sorting guide.");
+    let file = card["message"]["attachments"][0].clone();
+    assert_eq!((file["name"].as_str(), file["mime"].as_str()), (Some("Candies sort quick reference EN.pdf"), Some("application/pdf")), "{file}");
+    until(&mut events, "done", |f| runtime(f, "turn.completed")).await;
+    let (status, _, bytes) = s.raw(file["url"].as_str().unwrap()).await;
+    assert_eq!((status, &bytes[..5]), (200, &b"%PDF-"[..]));
+
+    // Not a file, nothing there, or outside its folder and the home folder: refused, in words.
+    assert!(ask(&mut events, r#"catbot-tool: attach_file {"path": "guides"}"#).await.contains("zip it first"));
+    assert!(ask(&mut events, r#"catbot-tool: attach_file {"path": "nowhere.pdf"}"#).await.contains("There's no file"));
+    assert!(ask(&mut events, r#"catbot-tool: attach_file {"path": "/etc/hostname"}"#).await.contains("Only a file in your folder"));
+}
+
+#[tokio::test]
 async fn retry_asks_again_whether_a_usage_limit_is_still_there() {
     let s = setup().await;
     let mut events = s.events().await;

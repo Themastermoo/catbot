@@ -342,6 +342,75 @@ pub fn reply_pictures(app: &App, bot: &Bot, reply: &str) -> Vec<Value> {
     shown
 }
 
+// ---- a bot attaching a file (stage 36.28) ----------------------------------------------------
+
+/// The `attach_file` tool (stage 36.28, Moo 2026-12-09: "catbot can attach a file directly", after
+/// Moxie had to send links to three PDFs).
+pub fn tools() -> Vec<Value> {
+    vec![json!({
+        "name": "attach_file",
+        "description": "Attach a file to this chat, so the person can open, preview or download it: a PDF, a document, a picture, a spreadsheet, a zip, anything. It appears at once as a message from you with the file on it (PDFs, pictures, text and web pages open in a panel beside the chat). Use it whenever you've made or found a file the person should have, instead of telling them where it is. The file must be in your folder, or in the person's home folder outside hidden folders.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "path": { "type": "string", "description": "Where the file is: relative to your folder, absolute, or ~/… for the person's home folder." },
+                "note": { "type": "string", "description": "Optional: a line to go with it (otherwise the file's name)." },
+            },
+            "required": ["path"],
+        },
+    })]
+}
+
+/// `attach_file`: the file, on a message from the bot in the chat the call came from. In the bot's
+/// folder it's attached where it is; elsewhere in the person's home (outside hidden folders) it's
+/// copied into the bot's `attachments/` first. No size limit (Moo's choice).
+pub fn attach_file(app: &App, grant: &super::bot_tools::Grant, args: &Value) -> Result<String, String> {
+    let place = args["path"].as_str().map(str::trim).filter(|p| !p.is_empty()).ok_or("say which file (\"path\")")?;
+    let bot = app.with_store(|store| store.bot_by_id(&grant.bot_id)).flatten().ok_or("you're not a bot here")?;
+    let folder = bot.folder.canonicalize().map_err(|e| format!("your folder: {e}"))?;
+    let home = crate::store::user_home().canonicalize().unwrap_or_else(|_| crate::store::user_home());
+    let place = place.strip_prefix("file://").unwrap_or(place).replace("%20", " ");
+    let path = if let Some(under_home) = place.strip_prefix("~/") {
+        home.join(under_home)
+    } else if Path::new(&place).is_absolute() {
+        PathBuf::from(&place)
+    } else {
+        folder.join(&place)
+    };
+    let path = path.canonicalize().map_err(|_| format!("There's no file at {place}."))?;
+    let meta = std::fs::metadata(&path).map_err(|e| format!("{place}: {e}"))?;
+    if !meta.is_file() {
+        return Err(format!("{place} isn't a file. To send a folder, zip it first."));
+    }
+    let inside = path.starts_with(&folder);
+    let at_home = path.strip_prefix(&home).is_ok_and(|rel| !rel.components().any(|c| c.as_os_str().to_string_lossy().starts_with('.')));
+    if !inside && !at_home {
+        return Err("Only a file in your folder, or in the person's home folder outside hidden folders, can be attached.".into());
+    }
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "file".into());
+    let mut head = [0u8; 16];
+    let read = std::fs::File::open(&path).and_then(|mut f| std::io::Read::read(&mut f, &mut head)).map_err(|e| format!("{place}: {e}"))?;
+    // A picture by what it is, not its name; anything else by its name.
+    let mime = picture_kind(&head[..read]).unwrap_or_else(|| guess(&name));
+    let kept = if inside {
+        path.clone()
+    } else {
+        let dir = folder.join("attachments");
+        std::fs::create_dir_all(&dir).map_err(|e| format!("your attachments folder: {e}"))?;
+        let copy = free_copy(&dir, &clean(&name));
+        // A second name for the same file where the disk allows it, else a copy.
+        if std::fs::hard_link(&path, &copy).is_err() {
+            std::fs::copy(&path, &copy).map_err(|e| format!("copying {name}: {e}"))?;
+        }
+        copy
+    };
+    let attachment = app.try_store(|store| store.add_attachment(&bot.id, &name, &kept, mime, meta.len())).map_err(|e| e.to_string())?;
+    let note = args["note"].as_str().map(str::trim).filter(|n| !n.is_empty()).map(str::to_string).unwrap_or_else(|| name.clone());
+    let detail = json!({ "botId": bot.id, "attachments": [describe(&attachment)] });
+    super::turns::save_and_send(app, &grant.thread, crate::store::Role::Bot, &note, Some(&detail)).ok_or("couldn't put it in the chat")?;
+    Ok(format!("Attached {name} to the chat. The person can open it there; no need to say where it is."))
+}
+
 /// A free name for a copy in `dir`: the name itself, or "name (2).png" and on.
 fn free_copy(dir: &Path, name: &str) -> PathBuf {
     let first = dir.join(name);
