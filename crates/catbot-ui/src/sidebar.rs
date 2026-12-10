@@ -126,6 +126,8 @@ pub fn Sidebar(bots: ReadSignal<Vec<Bot>>, selected: Signal<Option<String>>) -> 
             if let Some(color) = tint {
                 div { "aria-hidden": "true", "data-sidebar-tint": true, class: "pointer-events-none absolute inset-x-0 top-0 h-[180px]", style: "background: linear-gradient(to bottom, color-mix(in srgb, {color} 22%, transparent), transparent)" }
             }
+            // Catbot | Studio, once an expansion is installed (stage E5); nothing drawn without one.
+            crate::expansions::ExpansionSwitch {}
             div { "data-sidebar-top-row": true, class: "relative flex h-[60px] shrink-0 items-start pl-4 pr-4 pt-3",
                 div { class: "min-w-0 flex-1" }
                 div { "data-sidebar-top-buttons": true, class: "relative flex shrink-0 items-center gap-2.5",

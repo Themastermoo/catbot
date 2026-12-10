@@ -41,6 +41,8 @@ pub struct Ui {
     /// The bot whose computer screen shows in the side panel (stage 36.15: in the panel, not
     /// over the chat).
     pub computer: Signal<Option<String>>,
+    /// The expansion tab showing in place of Catbot (the Catbot | Studio switch, stage E5).
+    pub expansion: Signal<Option<String>>,
 }
 
 /// Their approval levels, in their words.

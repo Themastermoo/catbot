@@ -135,6 +135,8 @@ pub struct Revisions {
     pub voice: Signal<u64>,
     pub update: Signal<u64>,
     pub archived: Signal<u64>,
+    /// Expansions installed, removed, or their engines starting and stopping (stage E5).
+    pub expansions: Signal<u64>,
 }
 
 impl Revisions {
@@ -160,6 +162,7 @@ impl Revisions {
             voice: Signal::new(0),
             update: Signal::new(0),
             archived: Signal::new(0),
+            expansions: Signal::new(0),
         }
     }
 }
@@ -334,6 +337,7 @@ pub fn apply_frame(mut state: Signal<State>, mut rev: Revisions, mut live_turns:
         Some("voice") => { *rev.voice.write() += 1; After::Nothing }
         Some("update") => { *rev.update.write() += 1; After::Nothing }
         Some("archived-bots") => { *rev.archived.write() += 1; After::Nothing }
+        Some("expansions") => { *rev.expansions.write() += 1; After::Nothing }
         Some("runtime") => {
             let event = &frame["event"];
             let thread = event["threadId"].as_str().unwrap_or_default();

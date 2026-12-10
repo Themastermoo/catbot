@@ -83,6 +83,23 @@ async fn dispatch(State(app): State<Arc<App>>, mut req: Request) -> Response {
         let rest: Vec<&str> = rest.iter().map(String::as_str).collect();
         return super::hooks::receive(&app, &id, &rest, req).await;
     }
+    // An expansion's page inside Catbot's window: its ticket or cookie, in place of the
+    // device's key, which a page can't carry (stage E5).
+    if let ["x", id, rest @ ..] = segments.as_slice()
+        && device(&app, &req).is_none()
+        && let Some((who, cookie)) = super::expansions::page_pass(&app, id, &req)
+    {
+        let (id, rest): (String, Vec<String>) = (id.to_string(), rest.iter().map(|s| s.to_string()).collect());
+        let rest: Vec<&str> = rest.iter().map(String::as_str).collect();
+        req.extensions_mut().insert(Away(who));
+        let mut answer = super::expansions::pass_through(&app, &id, &rest, req).await;
+        if let Some(cookie) = cookie
+            && let Ok(value) = header::HeaderValue::from_str(&cookie)
+        {
+            answer.headers_mut().append(header::SET_COOKIE, value);
+        }
+        return answer;
+    }
     let Some(device) = device(&app, &req) else { return unauthorized() };
     req.extensions_mut().insert(Away(device.name.clone()));
     if home_too(segments.as_slice(), &method) {
@@ -116,13 +133,14 @@ async fn dispatch(State(app): State<Arc<App>>, mut req: Request) -> Response {
         ["api", "expansions", rest @ ..] => {
             let rest: Vec<String> = rest.iter().map(|s| s.to_string()).collect();
             let rest: Vec<&str> = rest.iter().map(String::as_str).collect();
+            let who = req.extensions().get::<Away>().map(|a| a.0.clone());
             let body = if method == Method::GET { json!({}) } else {
                 match json_body(req).await {
                     Ok(body) => body,
                     Err(err) => return respond(Err(err)),
                 }
             };
-            respond(super::expansions::route(&app, &method, &rest, body).await)
+            respond(super::expansions::route(&app, &method, &rest, body, who.as_deref()).await)
         }
         ["api", "scheduled", rest @ ..] => {
             // Scheduling from the phone too (stage 21).

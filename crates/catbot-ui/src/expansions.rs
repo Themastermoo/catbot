@@ -1,4 +1,5 @@
-//! Settings › Expansions (expansion stages E1 to E3): what can be added to Catbot, like game
+//! Settings › Expansions (expansion stages E1 to E3), and the Catbot | Studio switch with the
+//! expansion's page in Catbot's window (E5): what can be added to Catbot, like game
 //! DLC, and what's added. The first is Catbot Studio. The server keeps the list
 //! (`/api/expansions`), downloads and checks each expansion from its GitHub release, and keeps
 //! the version before an update to go back to. Moo's choices (2026-12-09): Catbot says when a new
@@ -196,9 +197,163 @@ fn ExpansionCard(expansion: Value, catbot: String, on_list: EventHandler<Value>)
     }
 }
 
+/// The installed expansions that fit this Catbot: (id, short name), for the switch.
+fn tabs(list: &Value) -> Vec<(String, String)> {
+    list["expansions"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|e| e["installed"]["fits"] == true)
+        .map(|e| {
+            let name = e["name"].as_str().unwrap_or_default();
+            (e["id"].as_str().unwrap_or_default().to_string(), name.strip_prefix("Catbot ").unwrap_or(name).to_string())
+        })
+        .collect()
+}
+
+/// Catbot | Studio, at the top of the sidebar: drawn only once an expansion is installed.
+/// Ctrl+1 (⌘1) is Catbot, Ctrl+2 (⌘2) the first expansion.
+#[component]
+pub fn ExpansionSwitch() -> Element {
+    let ui = use_context::<crate::settings::Ui>();
+    let rev = use_context::<crate::live::Revisions>();
+    let mut showing = ui.expansion;
+    let mut list = use_signal(|| Value::Null);
+    let changed = (rev.expansions)();
+    use_effect(use_reactive!(|changed| {
+        let _ = changed;
+        spawn(async move {
+            if let Ok(found) = api::get("/api/expansions").await {
+                // An expansion removed while its tab was showing: back to Catbot.
+                let gone = showing.peek().clone().is_some_and(|id| !tabs(&found).iter().any(|(t, _)| *t == id));
+                list.set(found);
+                if gone {
+                    showing.set(None);
+                }
+            }
+        });
+    }));
+    let tabs = tabs(&list.read());
+    let first = tabs.first().map(|(id, _)| id.clone());
+    use_effect(use_reactive!(|first| {
+        let Some(first) = first else { return };
+        spawn(async move {
+            let mut keys = document::eval(
+                r#"if (window.__catbotTabKey) document.removeEventListener("keydown", window.__catbotTabKey);
+                window.__catbotTabKey = (event) => {
+                    if ((event.ctrlKey || event.metaKey) && !event.shiftKey && !event.altKey && (event.key === "1" || event.key === "2")) { event.preventDefault(); dioxus.send(event.key); }
+                };
+                document.addEventListener("keydown", window.__catbotTabKey);"#,
+            );
+            while let Ok(key) = keys.recv::<String>().await {
+                showing.set(if key == "2" { Some(first.clone()) } else { None });
+            }
+        });
+    }));
+    if tabs.is_empty() {
+        return rsx! {};
+    }
+    let on = |active: bool| if active { "flex-1 rounded-md bg-raised px-3 py-1.5 text-[13px] font-semibold text-ink shadow-sm" } else { "flex-1 rounded-md px-3 py-1.5 text-[13px] font-medium text-ink-secondary hover:text-ink" };
+    let current = showing();
+    rsx! {
+        div { "data-expansion-switch": true, role: "tablist", class: "relative mx-3 mt-3 flex shrink-0 gap-1 rounded-lg bg-control p-1",
+            button { r#type: "button", role: "tab", "aria-selected": "{current.is_none()}", title: "Catbot (Ctrl+1)", class: on(current.is_none()), onclick: move |_| showing.set(None), "Catbot" }
+            for (id, name) in tabs {
+                button {
+                    key: "{id}",
+                    r#type: "button",
+                    role: "tab",
+                    "data-expansion-tab": "{id}",
+                    "aria-selected": "{current.as_deref() == Some(id.as_str())}",
+                    title: "{name} (Ctrl+2)",
+                    class: on(current.as_deref() == Some(id.as_str())),
+                    onclick: { let id = id.clone(); move |_| showing.set(Some(id.clone())) },
+                    "{name}"
+                }
+            }
+        }
+    }
+}
+
+/// Where an expansion's page is: at home or in the browser, `/x/<id>/` on Catbot; on a paired
+/// device, the same through the remote door, with a page ticket (a page can't carry the key).
+async fn page_address(id: &str) -> Result<String, String> {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        if let Some(link) = crate::link::active() {
+            let ticket = api::post(&format!("/api/expansions/{id}/page"), &json!({})).await?;
+            return Ok(format!("{}{}", link.url.trim_end_matches('/'), ticket["path"].as_str().unwrap_or_default()));
+        }
+        return Ok(format!("{}/x/{id}/", api::server()));
+    }
+    #[allow(unreachable_code)]
+    Ok(format!("/x/{id}/"))
+}
+
+/// An expansion's own page, in place of the chat (the Studio tab).
+#[component]
+pub fn ExpansionPage(id: String) -> Element {
+    let rev = use_context::<crate::live::Revisions>();
+    let mut address = use_signal(|| None::<Result<String, String>>);
+    let mut problem = use_signal(|| None::<String>);
+    let changed = (rev.expansions)();
+    let watched = id.clone();
+    use_effect(use_reactive!(|changed, watched| {
+        let _ = changed;
+        let id = watched.clone();
+        spawn(async move {
+            // Its engine must be running for the page to answer; otherwise say why.
+            if let Ok(list) = api::get("/api/expansions").await {
+                let this = list["expansions"].as_array().and_then(|all| all.iter().find(|e| e["id"] == id.as_str()).cloned()).unwrap_or(Value::Null);
+                let state = this["engine"]["state"].as_str().unwrap_or_default().to_string();
+                if state != "running" {
+                    let name = this["name"].as_str().unwrap_or("The expansion");
+                    let why = this["engine"]["problem"].as_str().map(str::to_string).or_else(|| this["installed"]["problem"].as_str().map(str::to_string));
+                    problem.set(Some(match (state.as_str(), why) {
+                        ("starting" | "restarting", _) => format!("{name} is starting…"),
+                        (_, Some(why)) => format!("{name} isn't running: {why}"),
+                        _ => format!("{name} isn't running. Settings › Expansions says why."),
+                    }));
+                    return;
+                }
+            }
+            problem.set(None);
+            if address.peek().as_ref().is_none_or(|a| a.is_err()) {
+                address.set(Some(page_address(&id).await));
+            }
+        });
+    }));
+    rsx! {
+        div { "data-expansion-page": "{id}", class: "flex h-full min-w-0 flex-1 flex-col bg-app",
+            if let Some(why) = problem() {
+                div { class: "flex flex-1 items-center justify-center p-8",
+                    p { role: "status", class: "max-w-md text-center text-[14px] text-ink-secondary", "{why}" }
+                }
+            } else {
+                match address() {
+                    None => rsx! { div { class: "flex flex-1 items-center justify-center text-[13px] text-ink-tertiary", "Opening…" } },
+                    Some(Err(err)) => rsx! { div { class: "flex flex-1 items-center justify-center p-8", p { role: "alert", class: "text-[13px] text-danger", "{err}" } } },
+                    Some(Ok(src)) => rsx! { iframe { src: "{src}", title: "{id}", class: "h-full w-full flex-1 border-0" } },
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_installed_expansions_that_fit_get_a_tab() {
+        let list = serde_json::json!({ "expansions": [
+            { "id": "studio", "name": "Catbot Studio", "installed": { "fits": true } },
+            { "id": "kit", "name": "Android Kit", "installed": { "fits": false } },
+            { "id": "later", "name": "Catbot Later", "installed": null },
+        ] });
+        assert_eq!(tabs(&list), vec![("studio".to_string(), "Studio".to_string())]);
+        assert!(tabs(&Value::Null).is_empty());
+    }
 
     #[test]
     fn sizes_read_plainly() {

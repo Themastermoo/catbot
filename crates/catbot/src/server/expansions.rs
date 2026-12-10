@@ -137,7 +137,7 @@ pub fn list(app: &App) -> Value {
 
 /// `/api/expansions/…`, at home and from paired devices alike (Moo's choice: any paired device
 /// may install and remove expansions).
-pub async fn route(app: &Arc<App>, method: &axum::http::Method, rest: &[&str], _body: Value) -> super::Answer {
+pub async fn route(app: &Arc<App>, method: &axum::http::Method, rest: &[&str], _body: Value, who: Option<&str>) -> super::Answer {
     use axum::http::Method;
     let known = |id: &str| KNOWN.iter().find(|k| k.id == id).ok_or((StatusCode::NOT_FOUND, format!("Catbot doesn't know an expansion called \"{id}\"")));
     match (method, rest) {
@@ -152,6 +152,7 @@ pub async fn route(app: &Arc<App>, method: &axum::http::Method, rest: &[&str], _
         }
         (&Method::POST, [id, "install"]) => install(app, known(id)?).await,
         (&Method::POST, [id, "back"]) => back(app, known(id)?),
+        (&Method::POST, [id, "page"]) => page_ticket(app, known(id)?, who),
         (&Method::DELETE, [id]) => remove(app, known(id)?),
         _ => Err((StatusCode::NOT_FOUND, "expansions don't do that".into())),
     }
@@ -628,9 +629,11 @@ pub async fn pass_through(app: &Arc<App>, id: &str, rest: &[&str], req: axum::ex
     };
     let (parts, body) = req.into_parts();
     let mut url = format!("http://127.0.0.1:{}/{}", engine.port, rest.join("/"));
-    if let Some(query) = parts.uri.query() {
+    // The question as asked, without a page ticket (E5), which is Catbot's alone.
+    let query: Vec<&str> = parts.uri.query().unwrap_or_default().split('&').filter(|p| !p.is_empty() && !p.starts_with(&format!("{TICKET}="))).collect();
+    if !query.is_empty() {
         url.push('?');
-        url.push_str(query);
+        url.push_str(&query.join("&"));
     }
     let body = match axum::body::to_bytes(body, MOST_BODY).await {
         Ok(body) => body,
@@ -658,6 +661,60 @@ pub async fn pass_through(app: &Arc<App>, id: &str, rest: &[&str], req: axum::ex
         }
     }
     reply.body(axum::body::Body::from_stream(answer.bytes_stream())).unwrap_or_else(|_| refuse(StatusCode::BAD_GATEWAY, "the engine's answer couldn't be passed on".into()))
+}
+
+// ---- Pages on a paired device (stage E5) ---------------------------------------------------------
+//
+// The Studio tab shows the expansion's page inside Catbot's window. At home it's simply
+// `/x/<id>/`. A paired device's page can't carry the device's key, so the app asks for a ticket
+// (good for a minute, once), opens `/x/<id>/?catbot-page=<ticket>`, and the remote door trades it
+// for a cookie that opens only that expansion's pages, for twelve hours.
+
+/// The query word a page ticket comes in, and the cookie it's traded for.
+pub const TICKET: &str = "catbot-page";
+pub const COOKIE: &str = "catbot-x";
+const TICKET_FOR: std::time::Duration = std::time::Duration::from_secs(60);
+const SESSION_FOR: std::time::Duration = std::time::Duration::from_secs(12 * 60 * 60);
+
+/// Tickets and sessions, by their value: (this Catbot's slot for the expansion, the device's
+/// name, until when).
+type Passes = HashMap<String, (String, String, Instant)>;
+static TICKETS: LazyLock<Mutex<Passes>> = LazyLock::new(Default::default);
+static SESSIONS: LazyLock<Mutex<Passes>> = LazyLock::new(Default::default);
+
+/// `POST /api/expansions/<id>/page`: a ticket for the expansion's page, for the device asking.
+fn page_ticket(app: &App, known: &Known, who: Option<&str>) -> super::Answer {
+    let ticket = super::devices::new_key();
+    if let Ok(mut all) = TICKETS.lock() {
+        all.retain(|_, (_, _, until)| *until > Instant::now());
+        all.insert(ticket.clone(), (slot(app, known.id), who.unwrap_or("home").to_string(), Instant::now() + TICKET_FOR));
+    }
+    Ok((StatusCode::OK, json!({ "path": format!("/x/{}/?{TICKET}={ticket}", known.id) })))
+}
+
+/// At the remote door, a request for `/x/<id>/…` without a device's key: let in if it carries a
+/// ticket (spent, and traded for a cookie: the `Set-Cookie` to send back) or the cookie. The
+/// device's name, and the cookie to set, if any.
+pub fn page_pass(app: &App, id: &str, req: &axum::extract::Request) -> Option<(String, Option<String>)> {
+    let wanted = slot(app, id);
+    let now = Instant::now();
+    let ticket = req.uri().query().and_then(|q| q.split('&').find_map(|p| p.strip_prefix(&format!("{TICKET}="))));
+    if let Some(ticket) = ticket {
+        let taken = TICKETS.lock().ok()?.remove(ticket)?;
+        if taken.0 != wanted || taken.2 < now {
+            return None;
+        }
+        let session = super::devices::new_key();
+        SESSIONS.lock().ok()?.insert(session.clone(), (wanted, taken.1.clone(), now + SESSION_FOR));
+        let cookie = format!("{COOKIE}={session}; Path=/x/{id}/; Max-Age={}; HttpOnly; Secure; SameSite=None", SESSION_FOR.as_secs());
+        return Some((taken.1, Some(cookie)));
+    }
+    let cookies = req.headers().get_all(axum::http::header::COOKIE).iter().filter_map(|v| v.to_str().ok()).collect::<Vec<_>>().join("; ");
+    let session = cookies.split(';').find_map(|c| c.trim().strip_prefix(&format!("{COOKIE}=")))?;
+    let mut all = SESSIONS.lock().ok()?;
+    all.retain(|_, (_, _, until)| *until > now);
+    let (slot_of, device, _) = all.get(session)?;
+    (*slot_of == wanted).then(|| (device.clone(), None))
 }
 
 // ---- New versions, downloads and installs (stage E2) ------------------------------------------

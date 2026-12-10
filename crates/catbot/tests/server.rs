@@ -6031,6 +6031,24 @@ async fn an_installed_expansion_s_engine_runs_beside_catbot_behind_its_key() {
     assert_eq!((status, asked["path"].as_str(), asked["headers"]["x-catbot-device"].as_str()), (200, Some("/"), Some("Moo's phone")), "{asked}");
     assert!(asked["headers"]["authorization"].is_null(), "the device's key stays with Catbot: {asked}");
     assert_eq!(s.away(None, "GET", "/x/studio/", None).await.0, 401, "not without a paired device's key");
+    // A page inside Catbot's window on the phone can't carry the key: a ticket, once, traded for
+    // a cookie that opens only these pages (stage E5).
+    let (_, page) = s.away(Some(&device_key), "POST", "/api/expansions/studio/page", None).await;
+    let path = page["path"].as_str().unwrap().to_string();
+    assert!(path.starts_with("/x/studio/?catbot-page="), "{page}");
+    let opened = client.get(format!("{}{path}&tab=home", s.away)).send().await.unwrap();
+    assert_eq!(opened.status(), 200);
+    let cookie = opened.headers().get("set-cookie").unwrap().to_str().unwrap().to_string();
+    assert!(cookie.starts_with("catbot-x=") && cookie.contains("Path=/x/studio/") && cookie.contains("HttpOnly"), "{cookie}");
+    let seen: Value = opened.json().await.unwrap();
+    assert_eq!((seen["path"].as_str(), seen["headers"]["x-catbot-device"].as_str()), (Some("/?tab=home"), Some("Moo's phone")), "the ticket stays with Catbot: {seen}");
+    assert_eq!(client.get(format!("{}{path}", s.away)).send().await.unwrap().status(), 401, "a ticket works once");
+    let session = cookie.split(';').next().unwrap().to_string();
+    let again = client.get(format!("{}/x/studio/battles", s.away)).header("cookie", &session).send().await.unwrap();
+    assert_eq!(again.status(), 200);
+    let seen: Value = again.json().await.unwrap();
+    assert!(seen["headers"]["cookie"].is_null(), "the cookie stays with Catbot: {seen}");
+    assert_eq!(client.get(format!("{}/api/bots", s.away)).header("cookie", &session).send().await.unwrap().status(), 401, "the cookie opens only the expansion's pages");
     let (status, nobody) = s.call("GET", "/x/nothing/", None).await;
     assert_eq!(status, 404, "{nobody}");
 

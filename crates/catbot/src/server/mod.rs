@@ -558,7 +558,7 @@ async fn dispatch(State(app): State<Arc<App>>, req: Request) -> Response {
                     Err(err) => return respond(Err(err)),
                 }
             };
-            respond(expansions::route(&app, &method, &rest, body).await)
+            respond(expansions::route(&app, &method, &rest, body, None).await)
         }
         ["api", "voice", rest @ ..] => {
             // Talking to bots and hearing them (stage 22).
