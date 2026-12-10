@@ -897,6 +897,13 @@ pub fn Icon(name: &'static str, size: u32, #[props(default)] filled: bool) -> El
             "M9 10a5 5 0 0 1 5 5v3.5a3.5 3.5 0 0 1-6.84 1.045Q6.52 17.48 4.46 16.84A3.5 3.5 0 0 1 5.5 10Z",
         ],
         "check-circle" => &["M21.801 10A10 10 0 1 1 17 3.335", "m9 11 3 3L22 4"],
+        // Lucide's "package", for expansions (stage E1).
+        "package" => &[
+            "M11 21.73a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73z",
+            "M12 22V12",
+            "m3.3 7 7.703 4.734a2 2 0 0 0 1.994 0L20.7 7",
+            "m7.5 4.27 9 5.15",
+        ],
         _ => &[],
     };
     let fill = if filled { "currentColor" } else { "none" };

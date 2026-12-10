@@ -112,6 +112,18 @@ async fn dispatch(State(app): State<Arc<App>>, mut req: Request) -> Response {
             let rest: Vec<&str> = rest.iter().map(String::as_str).collect();
             super::voice::route(&app, method, &rest, req, false).await
         }
+        // Expansions: any paired device may see, install and remove them (Moo, 2026-12-09).
+        ["api", "expansions", rest @ ..] => {
+            let rest: Vec<String> = rest.iter().map(|s| s.to_string()).collect();
+            let rest: Vec<&str> = rest.iter().map(String::as_str).collect();
+            let body = if method == Method::GET { json!({}) } else {
+                match json_body(req).await {
+                    Ok(body) => body,
+                    Err(err) => return respond(Err(err)),
+                }
+            };
+            respond(super::expansions::route(&app, &method, &rest, body).await)
+        }
         ["api", "scheduled", rest @ ..] => {
             // Scheduling from the phone too (stage 21).
             let rest: Vec<String> = rest.iter().map(|s| s.to_string()).collect();

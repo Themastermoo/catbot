@@ -5776,6 +5776,41 @@ fn fake_voice_api(seen: std::sync::Arc<std::sync::Mutex<Vec<Value>>>) -> Router 
 }
 
 #[tokio::test]
+async fn expansions_are_listed_with_whether_they_fit_this_catbot() {
+    let s = setup().await;
+    // Nothing added: Studio is offered, not installed (stage E1).
+    let (status, list) = s.call("GET", "/api/expansions", None).await;
+    assert_eq!(status, 200, "{list}");
+    let studio = &list["expansions"][0];
+    assert_eq!((studio["id"].as_str(), studio["repo"].as_str()), (Some("studio"), Some("Themastermoo/catbot-studio")));
+    assert!(studio["installed"].is_null());
+    assert_eq!(list["catbot"], env!("CARGO_PKG_VERSION"));
+
+    // Installed, and made for this Catbot.
+    let folder = s._dir.path().join("home/expansions/studio/0.1.0");
+    std::fs::create_dir_all(&folder).unwrap();
+    let describe = |works_with: &str| format!("id = \"studio\"\nname = \"Catbot Studio\"\nversion = \"0.1.0\"\nlicence = \"AGPL-3.0-or-later\"\nworks_with = \"{works_with}\"\n");
+    std::fs::write(folder.join("expansion.toml"), describe(&format!(">={}", env!("CARGO_PKG_VERSION")))).unwrap();
+    s.app.with_store(|store| store.set_setting("expansions", &json!({ "studio": { "version": "0.1.0" } }))).unwrap();
+    let (_, list) = s.call("GET", "/api/expansions", None).await;
+    let installed = &list["expansions"][0]["installed"];
+    assert_eq!((installed["version"].as_str(), installed["fits"].as_bool(), installed["licence"].as_str()), (Some("0.1.0"), Some(true), Some("AGPL-3.0-or-later")), "{installed}");
+    assert!(installed["problem"].is_null());
+
+    // Made for an older Catbot: switched off, and it says why.
+    std::fs::write(folder.join("expansion.toml"), describe("<0.1.0")).unwrap();
+    let (_, list) = s.call("GET", "/api/expansions", None).await;
+    let installed = &list["expansions"][0]["installed"];
+    assert_eq!(installed["fits"], false);
+    assert!(installed["problem"].as_str().unwrap().contains("Catbot Studio needs an update"), "{installed}");
+
+    // Its description gone: it can't be read, and says what to do.
+    std::fs::remove_file(folder.join("expansion.toml")).unwrap();
+    let (_, list) = s.call("GET", "/api/expansions", None).await;
+    assert!(list["expansions"][0]["installed"]["problem"].as_str().unwrap().contains("install it again"));
+}
+
+#[tokio::test]
 async fn voice_chat_streams_the_microphone_to_the_voice_detector() {
     use base64::Engine as _;
     let s = setup().await;

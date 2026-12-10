@@ -31,13 +31,15 @@ struct Page {
     words: &'static str,
 }
 
-const COMPUTER: [Page; 8] = [
+const COMPUTER: [Page; 9] = [
     Page { key: "devices", name: "Phone & devices", glyph: "phone", words: "pair pairing phone android remote away tailscale qr" },
     Page { key: "ai", name: "AI", glyph: "sparkles", words: "providers programs claude codex grok cli gemini kimi cursor antigravity sign in install engines ollama lm studio" },
     // The APIs that take a key, on a page of their own (stage 29.9).
     Page { key: "apis", name: "APIs", glyph: "key", words: "api apis keys openai anthropic xai grok gemini google openrouter groq mistral deepseek cerebras minimax" },
     Page { key: "voice", name: "Voice", glyph: "mic", words: "voice microphone speak talk listen whisper kokoro piper elevenlabs read aloud mute" },
     Page { key: "apps", name: "Apps", glyph: "puzzle", words: "connect apps mcp servers composio tools gmail slack notion" },
+    // Downloads like game DLC, Catbot Studio first (stage E1).
+    Page { key: "expansions", name: "Expansions", glyph: "package", words: "expansions dlc add-ons downloads studio catbot studio comfyui" },
     Page { key: "computers", name: "Computers & secrets", glyph: "monitor", words: "computer boat docker secrets 1password vault" },
     Page { key: "spending", name: "Spending", glyph: "coins", words: "usage cost tokens limits plan spend money" },
     Page { key: "import", name: "Import & export", glyph: "arrows", words: "team file import export grok bot move mausbot" },
@@ -199,6 +201,7 @@ pub fn SettingsWindow(on_close: EventHandler<()>, start: String) -> Element {
                             "apis" => rsx! { AiPage { apis: true } },
                             "voice" => rsx! { crate::voice::VoiceSettings {} },
                             "apps" => rsx! { crate::apps::AppsSettings {} },
+                            "expansions" => rsx! { crate::expansions::ExpansionsSettings {} },
                             "computers" => rsx! { crate::computers::ComputersSettings {} },
                             "spending" => rsx! { crate::usage::UsageDialog { embedded: true, on_close: move |_| {} } },
                             "import" => rsx! { crate::teams::TeamFiles {} },

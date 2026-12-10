@@ -36,6 +36,7 @@ mod devices;
 mod drafts;
 mod email;
 mod engines;
+mod expansions;
 mod link;
 #[cfg(not(target_arch = "wasm32"))]
 mod local;

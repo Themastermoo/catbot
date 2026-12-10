@@ -1,0 +1,11 @@
+[package]
+name = "catbot-expansion"
+description = "The plug between Catbot and its expansions: what an expansion says about itself (expansion.toml) and whether it works with a Catbot version."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+toml = "0.8"
+semver = "1"

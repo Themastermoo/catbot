@@ -43,6 +43,7 @@ pub mod departments;
 pub mod devices;
 pub mod email;
 pub mod engines;
+pub mod expansions;
 pub mod images;
 pub mod inbox;
 pub mod local_ai;
@@ -533,6 +534,18 @@ async fn dispatch(State(app): State<Arc<App>>, req: Request) -> Response {
         ["api", "limits", "retry"] if method == Method::POST => respond(Ok((StatusCode::OK, limits::retry(&app).await))),
         ["api", "archived-bots"] if method == Method::GET => respond(profiles::archived(&app)),
         ["api", "handoffs"] if method == Method::GET => respond(handoffs::route(&app, None)),
+        ["api", "expansions", rest @ ..] => {
+            // Expansions, like game DLC (stage E1).
+            let rest: Vec<String> = rest.iter().map(|s| s.to_string()).collect();
+            let rest: Vec<&str> = rest.iter().map(String::as_str).collect();
+            let body = if method == Method::GET { json!({}) } else {
+                match json_body(req).await {
+                    Ok(body) => body,
+                    Err(err) => return respond(Err(err)),
+                }
+            };
+            respond(expansions::route(&app, &method, &rest, body).await)
+        }
         ["api", "voice", rest @ ..] => {
             // Talking to bots and hearing them (stage 22).
             let rest: Vec<String> = rest.iter().map(|s| s.to_string()).collect();

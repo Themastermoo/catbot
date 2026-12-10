@@ -680,6 +680,7 @@ dependencies = [
  "axum",
  "base64 0.22.1",
  "bytes",
+ "catbot-expansion",
  "catbot-voice",
  "chrono",
  "chrono-tz",
@@ -708,6 +709,15 @@ dependencies = [
  "uuid",
  "webpki-roots",
  "zip 2.6.1",
+]
+
+[[package]]
+name = "catbot-expansion"
+version = "0.2.15"
+dependencies = [
+ "semver",
+ "serde",
+ "toml",
 ]
 
 [[package]]
