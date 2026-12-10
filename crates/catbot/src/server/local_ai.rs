@@ -28,6 +28,11 @@
 //! (2026-12-10): a copy, so other programs and Ollama's own settings are untouched and no
 //! password is needed; and Auto, the most that fits on the graphics card beside the model, with
 //! a choice of size in Settings.
+//!
+//! **AMD cards and the check (stage 37.2).** Auto sizes for the biggest card, NVIDIA or AMD. Ollama
+//! picks the card and can't be asked which, so before each Auto turn Catbot asks `/api/ps` whether
+//! the copy is loaded partly outside the card; if so, Auto steps below that size. Moo's choice
+//! (2026-12-10): the biggest card, then check.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -198,7 +203,8 @@ async fn cached_memory() -> (Option<f64>, Option<f64>) {
     *HARDWARE_MEM.get_or_init(|| mem)
 }
 
-/// The graphics card's memory and the computer's, in GB, where they can be told.
+/// The biggest graphics card's memory and the computer's, in GB, where they can be told: NVIDIA
+/// cards from `nvidia-smi`, AMD cards on Linux from the kernel (stage 37.2).
 fn memory() -> (Option<f64>, Option<f64>) {
     let mut command = std::process::Command::new("nvidia-smi");
     command.args(["--query-gpu=memory.total", "--format=csv,noheader,nounits"]).stdin(std::process::Stdio::null());
@@ -213,11 +219,31 @@ fn memory() -> (Option<f64>, Option<f64>) {
         .filter(|o| o.status.success())
         .and_then(|o| String::from_utf8_lossy(&o.stdout).lines().filter_map(|l| l.trim().parse::<f64>().ok()).reduce(f64::max))
         .map(|mib| (mib / 1024.0 * 10.0).round() / 10.0);
+    let gpu = gpu.into_iter().chain(amd_cards(std::path::Path::new("/sys/class/drm"))).reduce(f64::max);
     let ram = std::fs::read_to_string("/proc/meminfo")
         .ok()
         .and_then(|info| info.lines().find(|l| l.starts_with("MemTotal:")).and_then(|l| l.split_whitespace().nth(1)).and_then(|kb| kb.parse::<f64>().ok()))
         .map(|kb| (kb / 1_048_576.0).round());
     (gpu, ram)
+}
+
+/// The memory of each AMD card, in GB, from the Linux kernel's `<drm>/card*/device`: vendor
+/// `0x1002` and `mem_info_vram_total` in bytes. None elsewhere.
+fn amd_cards(drm: &std::path::Path) -> Vec<f64> {
+    let Ok(entries) = std::fs::read_dir(drm) else { return Vec::new() };
+    entries
+        .flatten()
+        .filter(|e| e.file_name().to_str().is_some_and(|n| n.starts_with("card") && !n.contains('-')))
+        .filter_map(|e| {
+            let device = e.path().join("device");
+            let vendor = std::fs::read_to_string(device.join("vendor")).ok()?;
+            if vendor.trim() != "0x1002" {
+                return None;
+            }
+            let bytes: f64 = std::fs::read_to_string(device.join("mem_info_vram_total")).ok()?.trim().parse().ok()?;
+            Some((bytes / 1024f64.powi(3) * 10.0).round() / 10.0)
+        })
+        .collect()
 }
 
 /// How well a model that needs `need` GB runs here.
@@ -453,6 +479,55 @@ pub fn copy_name(model: &str) -> String {
 /// Copies already made since Catbot started: (Ollama's address, model, its digest, size).
 static MADE: Mutex<Vec<(String, String, String, u64)>> = Mutex::new(Vec::new());
 
+/// Auto's check (stage 37.2): for each (Ollama's address, model), its digest and the smallest size
+/// whose copy Ollama had to put partly in the computer's memory. Kept until Catbot restarts or the
+/// model changes.
+static SPILLED: Mutex<Vec<(String, String, String, u64)>> = Mutex::new(Vec::new());
+
+/// The next size down from `size` in `SIZES`, or `size` where there's none smaller.
+pub fn smaller(size: u64) -> u64 {
+    SIZES.iter().rev().find(|&&n| n < size).copied().unwrap_or(size)
+}
+
+/// Auto's size once it has seen a size spill: below the smallest that did.
+pub fn below_spill(auto: u64, spilled: Option<u64>) -> u64 {
+    match spilled {
+        Some(spilled) if auto >= spilled => smaller(spilled),
+        _ => auto,
+    }
+}
+
+fn spilled(base: &str, model: &str) -> Option<u64> {
+    SPILLED.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|(b, m, _, _)| b == base && m == model).map(|s| s.3)
+}
+
+/// Asks Ollama (`/api/ps`) whether Catbot's copy of `model` is loaded and partly outside the
+/// graphics card. If so, notes the size it was made with, so Auto steps below it.
+async fn check_spill(http: &reqwest::Client, base: &str, model: &str, copy: &str, digest: &str) {
+    let Ok(answer) = http.get(format!("{base}/api/ps")).timeout(Duration::from_secs(5)).send().await else { return };
+    let Ok(loaded) = answer.json::<Value>().await else { return };
+    let Some(found) = loaded["models"].as_array().into_iter().flatten().find(|m| {
+        let name = m["name"].as_str().or(m["model"].as_str()).unwrap_or_default();
+        name == copy || name.strip_suffix(":latest") == Some(copy)
+    }) else {
+        return;
+    };
+    let (Some(size), Some(on_card)) = (found["size"].as_u64(), found["size_vram"].as_u64()) else { return };
+    if on_card >= size {
+        return;
+    }
+    // The size it holds: as Ollama says, else as Catbot last made it.
+    let made = MADE.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|(b, m, _, _)| b == base && m == model).map(|k| k.3);
+    let Some(holds) = found["context_length"].as_u64().or(made) else { return };
+    let mut all = SPILLED.lock().unwrap_or_else(|e| e.into_inner());
+    all.retain(|(b, m, d, _)| !(b == base && m == model && d != digest));
+    match all.iter_mut().find(|(b, m, _, _)| b == base && m == model) {
+        Some(known) => known.3 = known.3.min(holds),
+        None => all.push((base.to_string(), model.to_string(), digest.to_string(), holds)),
+    }
+    eprintln!("catbot: Ollama put part of {copy} ({holds} tokens) in the computer's memory; Auto steps down");
+}
+
 /// The copy of an Ollama model to send a turn to, and how many tokens it holds, making (or
 /// remaking) it when the size or the model has changed since. `None`, and the model is sent as
 /// it is, where Ollama can't say what it is, it isn't bigger than Ollama's own, or the copy
@@ -474,11 +549,16 @@ pub async fn room(app: Arc<App>, model: String) -> Option<(String, u64)> {
     let shown: Value = answer.json().await.ok()?;
     let facts = facts(&shown);
     let (gpu, _) = cached_memory().await;
-    let size = size_for(chosen_size(&app), auto_room(listed["size"].as_u64().unwrap_or(0), facts, gpu), facts);
+    let copy = copy_name(&model);
+    let chosen = chosen_size(&app);
+    if chosen.is_none() {
+        check_spill(http, &base, &model, &copy, &digest).await;
+    }
+    let auto = below_spill(auto_room(listed["size"].as_u64().unwrap_or(0), facts, gpu), spilled(&base, &model));
+    let size = size_for(chosen, auto, facts);
     if size <= OLLAMA_GIVES {
         return None;
     }
-    let copy = copy_name(&model);
     let key = (base.clone(), model.clone(), digest, size);
     if MADE.lock().unwrap_or_else(|e| e.into_inner()).contains(&key) {
         return Some((copy, size));
@@ -514,10 +594,15 @@ async fn shown(app: &App) -> Value {
     };
     let mut ollama = one("ollama", ollama);
     let setting = chosen_size(app);
+    let address = base(app, "ollama");
     if let Some(models) = ollama["models"].as_array_mut() {
         for m in models {
             let facts = Facts { most: m["most"].as_u64(), per_token: m["perToken"].as_u64() };
-            m["room"] = json!(size_for(setting, auto_room(m["size"].as_u64().unwrap_or(0), facts, gpu), facts));
+            let fits = auto_room(m["size"].as_u64().unwrap_or(0), facts, gpu);
+            let auto = below_spill(fits, spilled(&address, m["name"].as_str().unwrap_or_default()));
+            m["room"] = json!(size_for(setting, auto, facts));
+            // Auto stepped down because Ollama spilled it into the computer's memory.
+            m["roomCut"] = json!(setting.is_none() && auto < fits);
         }
     }
     let have: Vec<String> = ollama["models"].as_array().into_iter().flatten().filter_map(|m| m["name"].as_str().map(str::to_string)).collect();
@@ -651,6 +736,31 @@ mod tests {
         assert_eq!(size_for(Some(8192), 16384, qwen), 8192);
         assert_eq!(size_for(None, 16384, qwen), 16384);
         assert_eq!(copy_name("hf.co/someone/model:Q4_K_M"), "catbot/hf.co-someone-model-Q4_K_M");
+    }
+
+    #[test]
+    fn amd_cards_are_read_from_the_kernel_and_auto_steps_below_a_spill() {
+        let drm = tempfile::tempdir().unwrap();
+        let card = |name: &str, vendor: &str, bytes: Option<u64>| {
+            let device = drm.path().join(name).join("device");
+            std::fs::create_dir_all(&device).unwrap();
+            std::fs::write(device.join("vendor"), format!("{vendor}\n")).unwrap();
+            if let Some(bytes) = bytes {
+                std::fs::write(device.join("mem_info_vram_total"), format!("{bytes}\n")).unwrap();
+            }
+        };
+        card("card0", "0x10de", None); // NVIDIA: from nvidia-smi instead
+        card("card1", "0x1002", Some(17_163_091_968)); // a 16 GB AMD card
+        card("card1-DP-1", "0x1002", Some(1)); // a connector, not a card
+        card("card2", "0x1002", None); // AMD with nothing to say
+        assert_eq!(amd_cards(drm.path()), vec![16.0]);
+        assert!(amd_cards(&drm.path().join("none")).is_empty());
+
+        assert_eq!((smaller(40960), smaller(32768), smaller(8192)), (32768, 16384, 8192));
+        assert_eq!(below_spill(40960, None), 40960);
+        assert_eq!(below_spill(40960, Some(40960)), 32768);
+        assert_eq!(below_spill(16384, Some(32768)), 16384);
+        assert_eq!(below_spill(8192, Some(8192)), 8192);
     }
 
     #[test]

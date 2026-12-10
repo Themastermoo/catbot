@@ -275,6 +275,8 @@ fn Models(one: Value, all: Value) -> Element {
                     let detail = [m["parameters"].as_str(), m["quantization"].as_str()].into_iter().flatten().collect::<Vec<_>>().join(" · ");
                     let thinks = m["thinks"] == true;
                     let holds = m["room"].as_u64().map(tokens);
+                    // Auto stepped down: Ollama had put part of it in the computer's memory.
+                    let cut = m["roomCut"] == true;
                     let confirming = asked().as_deref() == Some(model.as_str());
                     let gone = removing().as_deref() == Some(model.as_str());
                     let (ask, yes) = (model.clone(), model.clone());
@@ -287,6 +289,7 @@ fn Models(one: Value, all: Value) -> Element {
                                     if !detail.is_empty() { " · {detail}" }
                                     if thinks { " · thinks" }
                                     if let Some(holds) = holds { " · remembers {holds}" }
+                                    if cut { " (less, so it fits on the graphics card)" }
                                 }
                             }
                             if gone {
@@ -343,7 +346,7 @@ fn Models(one: Value, all: Value) -> Element {
                 }
                 p { class: "text-[12px] text-ink-tertiary",
                     "How much of a chat a model keeps in mind, in tokens. More lets a bot keep track of longer tasks. "
-                    "Auto gives each model as much as fits on your graphics card beside it; past that, it runs slower."
+                    "Auto gives each model as much as fits on your biggest graphics card beside it, and less if Ollama has to put part of it in the computer's memory; past that, it runs slower."
                 }
             }
             h4 { class: "mt-3 text-[12px] font-semibold text-ink-secondary", "Get a model" }

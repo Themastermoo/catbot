@@ -6511,12 +6511,14 @@ struct Roomy {
     created: std::sync::Arc<std::sync::Mutex<Vec<Value>>>,
     asked: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
     removed: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    /// What `/api/ps` says is loaded.
+    loaded: std::sync::Arc<std::sync::Mutex<Vec<Value>>>,
 }
 
 fn roomy_ollama(seen: Roomy) -> Router {
     use axum::{Json, extract::State, routing::delete};
     let tags = |State(r): State<Roomy>| async move {
-        let list: Vec<Value> = r.models.lock().unwrap().iter().map(|n| json!({ "name": n, "digest": "d1", "size": 5_000_000_000u64, "details": {} })).collect();
+        let list: Vec<Value> = r.models.lock().unwrap().iter().map(|n| json!({ "name": n, "digest": "d1", "size": 1_000_000_000u64, "details": {} })).collect();
         Json(json!({ "models": list }))
     };
     let models = |State(r): State<Roomy>| async move {
@@ -6555,6 +6557,7 @@ fn roomy_ollama(seen: Roomy) -> Router {
         .route("/api/tags", get(tags))
         .route("/api/show", post(show))
         .route("/api/create", post(create))
+        .route("/api/ps", get(|State(r): State<Roomy>| async move { Json(json!({ "models": *r.loaded.lock().unwrap() })) }))
         .route("/api/delete", delete(remove))
         .route("/v1/models", get(models))
         .route("/v1/chat/completions", post(chat))
@@ -6589,6 +6592,21 @@ async fn an_ollama_bot_gets_a_copy_of_its_model_with_room_for_a_longer_chat() {
     }
     assert_eq!(*seen.asked.lock().unwrap(), vec!["catbot/qwen3-8b", "catbot/qwen3-8b"]);
     assert_eq!(*seen.created.lock().unwrap(), vec![json!({ "model": "catbot/qwen3-8b", "from": "qwen3:8b", "parameters": { "num_ctx": auto }, "stream": false })]);
+
+    // Auto's check (stage 37.2): loaded partly outside the graphics card, the copy is remade a
+    // size smaller; once it fits, it stays.
+    let smaller = [8192u64, 16384, 32768, 65536, 131072].into_iter().rev().find(|&n| n < auto).unwrap();
+    *seen.loaded.lock().unwrap() = vec![json!({ "name": "catbot/qwen3-8b:latest", "size": 9_000_000_000u64, "size_vram": 6_000_000_000u64, "context_length": auto })];
+    s.call("POST", &format!("{path}/messages"), Some(json!({ "text": "Long task" }))).await;
+    until(&mut events, "turn.completed", |f| runtime(f, "turn.completed")).await;
+    assert_eq!(seen.created.lock().unwrap().last().unwrap()["parameters"]["num_ctx"], smaller);
+    let (_, local) = s.call("GET", "/api/local-ai", None).await;
+    assert_eq!((local["ollama"]["models"][0]["room"].as_u64(), local["ollama"]["models"][0]["roomCut"].as_bool()), (Some(smaller), Some(true)), "{local}");
+    *seen.loaded.lock().unwrap() = vec![json!({ "name": "catbot/qwen3-8b:latest", "size": 6_000_000_000u64, "size_vram": 6_000_000_000u64, "context_length": smaller })];
+    s.call("POST", &format!("{path}/messages"), Some(json!({ "text": "Again" }))).await;
+    until(&mut events, "turn.completed", |f| runtime(f, "turn.completed")).await;
+    assert_eq!(seen.created.lock().unwrap().len(), 2);
+    seen.loaded.lock().unwrap().clear();
 
     // The copy isn't shown among the models, nor offered in a bot's picker.
     let (_, local) = s.call("GET", "/api/local-ai", None).await;
