@@ -392,6 +392,8 @@ pub async fn serve(options: Options) -> Result<(), BoxError> {
 
     // A new version that keeps running counts as started (stage 28.2).
     updates::started(app.clone());
+    // The installed expansions' engines, whenever Catbot runs (stage E3).
+    expansions::start_all(&app);
     // The AI programs the person pointed Catbot to (stage 19.7.2).
     terminal::load(&app);
     // The same-Wi-Fi door and keeping awake, as last set (stage 19.7.1).

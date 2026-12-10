@@ -692,6 +692,7 @@ dependencies = [
  "hyper-util",
  "jsonwebtoken",
  "lettre",
+ "libc",
  "mail-parser",
  "reqwest",
  "resvg",

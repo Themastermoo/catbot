@@ -24,6 +24,24 @@ use serde::Deserialize;
 /// The file an expansion describes itself in, at the top of its download.
 pub const FILE: &str = "expansion.toml";
 
+/// How Catbot runs an expansion's engine (expansion stage E3). Catbot starts the engine beside
+/// its own server whenever Catbot runs, in the engine's own folder, with these set:
+pub mod engine {
+    /// Where to listen: `127.0.0.1:<port>`, on this computer only.
+    pub const LISTEN: &str = "CATBOT_EXPANSION_LISTEN";
+    /// The key Catbot sends with every request in the `KEY_HEADER` header. An engine answers
+    /// nothing without it, so no other program on the computer can drive it.
+    pub const KEY: &str = "CATBOT_EXPANSION_KEY";
+    pub const KEY_HEADER: &str = "x-catbot-expansion-key";
+    /// The expansion's own folder for its data (projects, settings), kept across updates and
+    /// when the expansion is removed.
+    pub const DATA: &str = "CATBOT_EXPANSION_DATA";
+    /// The Catbot version running it.
+    pub const CATBOT_VERSION: &str = "CATBOT_VERSION";
+    /// Answered with 200 once the engine is ready. Catbot waits up to 20 seconds for it.
+    pub const HEALTH: &str = "/health";
+}
+
 /// What an expansion says about itself.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Manifest {

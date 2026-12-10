@@ -5859,7 +5859,8 @@ fn publish_expansion(
         zip.start_file("expansion.toml", options).unwrap();
         zip.write_all(describe.as_bytes()).unwrap();
         zip.start_file("bin/studio-engine", options.unix_permissions(0o755)).unwrap();
-        zip.write_all(format!("#!/bin/sh\necho studio {version}\n").as_bytes()).unwrap();
+        // The engine: the stand-in (tests/fake-expansion.py), as Studio's would be started.
+        zip.write_all(format!("#!/bin/sh\n# studio {version}\nexec python3 '{}/tests/fake-expansion.py'\n", env!("CARGO_MANIFEST_DIR")).as_bytes()).unwrap();
         for (path, bytes) in extra {
             zip.start_file(*path, options).unwrap();
             zip.write_all(bytes).unwrap();
@@ -5976,6 +5977,66 @@ async fn an_expansion_is_downloaded_checked_installed_updated_and_removed() {
     let (_, audit) = s.call("GET", "/api/audit?kind=expansion", None).await;
     let said = audit.to_string();
     assert!(said.contains("installed Catbot Studio 0.1.0") && said.contains("removed Catbot Studio"), "{audit}");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn an_installed_expansion_s_engine_runs_beside_catbot_behind_its_key() {
+    use server::updates::{Place, Platform};
+    let s = setup().await;
+    let s = &s;
+    let release = std::sync::Arc::new(std::sync::Mutex::new(Value::Null));
+    let files = std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+    let gh = listen(fake_expansion_github(release.clone(), files.clone())).await;
+    s.app.updates.set_place(Place { platform: Platform::Home, dir: None, api: format!("http://{gh}"), code: None, appimage: None, installer: vec![] });
+    let here = env!("CARGO_PKG_VERSION");
+    let studio = s._dir.path().join("home/expansions/studio");
+    // Waits for the engine to be in `state`; then the list's Studio.
+    let until_engine = |state: &'static str| async move {
+        for _ in 0..200 {
+            let (_, list) = s.call("GET", "/api/expansions", None).await;
+            if list["expansions"][0]["engine"]["state"] == state {
+                return list["expansions"][0].clone();
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        panic!("the engine never got to {state}");
+    };
+
+    // Installed: its engine starts at once, on this computer, with its own folder (stage E3).
+    publish_expansion(gh, &release, &files, "0.1.0", &format!(">={here}"), None, &[]);
+    let (status, _) = s.call("POST", "/api/expansions/studio/install", None).await;
+    assert_eq!(status, 202);
+    let listed = until_engine("running").await;
+    assert_eq!(listed["engine"]["version"], "0.1.0");
+    assert!(studio.join("data/started.txt").is_file(), "it was given its own data folder");
+    let engine = server::expansions::engine(&s.app, "studio").expect("running");
+    let health = format!("http://127.0.0.1:{}/health", engine.port);
+    // Nothing answers without its key.
+    let client = reqwest::Client::new();
+    assert_eq!(client.get(&health).send().await.unwrap().status(), 401);
+    assert_eq!(client.get(&health).header("x-catbot-expansion-key", &engine.key).send().await.unwrap().status(), 200);
+
+    // It stops: started again, behind a new key.
+    let _ = client.get(format!("http://127.0.0.1:{}/crash", engine.port)).header("x-catbot-expansion-key", &engine.key).send().await;
+    until_engine("restarting").await;
+    until_engine("running").await;
+    let again = server::expansions::engine(&s.app, "studio").unwrap();
+    assert_ne!(again.key, engine.key);
+    assert_eq!(std::fs::read_to_string(studio.join("data/started.txt")).unwrap().lines().count(), 2);
+
+    // Removed: its engine stops.
+    s.call("DELETE", "/api/expansions/studio", None).await;
+    assert!(server::expansions::engine(&s.app, "studio").is_none());
+    let mut closed = false;
+    for _ in 0..50 {
+        if client.get(format!("http://127.0.0.1:{}/health", again.port)).header("x-catbot-expansion-key", &again.key).send().await.is_err() {
+            closed = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(closed, "the engine stopped");
 }
 
 #[tokio::test]

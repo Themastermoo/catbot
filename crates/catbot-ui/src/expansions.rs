@@ -1,4 +1,4 @@
-//! Settings › Expansions (expansion stages E1 and E2): what can be added to Catbot, like game
+//! Settings › Expansions (expansion stages E1 to E3): what can be added to Catbot, like game
 //! DLC, and what's added. The first is Catbot Studio. The server keeps the list
 //! (`/api/expansions`), downloads and checks each expansion from its GitHub release, and keeps
 //! the version before an update to go back to. Moo's choices (2026-12-09): Catbot says when a new
@@ -109,6 +109,18 @@ fn ExpansionCard(expansion: Value, catbot: String, on_list: EventHandler<Value>)
     };
     let shown_problem = problem().or_else(|| work["problem"].as_str().map(str::to_string)).or_else(|| installed["problem"].as_str().map(str::to_string));
     let previous = installed["previous"].as_str().map(str::to_string);
+    // Its engine, beside Catbot's server (stage E3).
+    let engine = expansion["engine"].clone();
+    let engine_line = match engine["state"].as_str() {
+        Some("running") => Some(("Its engine is running.", "text-ink-secondary")),
+        Some("starting") => Some(("Its engine is starting…", "text-ink-secondary")),
+        Some("restarting") => Some(("Its engine stopped; starting it again…", "text-ink")),
+        Some("crashed") => Some(("Its engine is stopped.", "text-danger")),
+        _ => None,
+    };
+    let engine_problem = engine["problem"].as_str().filter(|_| engine["state"] != "running").map(str::to_string);
+    let last_words: Vec<String> = engine["lastWords"].as_array().map(|w| w.iter().filter_map(|l| l.as_str().map(str::to_string)).collect()).unwrap_or_default();
+    let mut showing_words = use_signal(|| false);
     let act = move |method: &'static str, path: String| {
         spawn(async move {
             problem.set(None);
@@ -137,6 +149,18 @@ fn ExpansionCard(expansion: Value, catbot: String, on_list: EventHandler<Value>)
                 p { class: "text-[13px] text-ink-secondary", "{summary}" }
                 if let Some(line) = latest_line {
                     p { "data-expansion-latest": true, class: "text-[12px] text-ink-secondary", "{line}" }
+                }
+                if let Some((line, class)) = engine_line {
+                    p { "data-expansion-engine": "{engine[\"state\"].as_str().unwrap_or_default()}", class: "text-[12px] {class}", "{line}" }
+                }
+                if let Some(why) = engine_problem {
+                    p { class: "text-[12px] text-ink-secondary", "{why}" }
+                }
+                if !last_words.is_empty() && engine["state"] != "running" {
+                    button { r#type: "button", class: "self-start text-[12px] text-accent underline", onclick: move |_| showing_words.toggle(), if showing_words() { "Hide its last words" } else { "Show its last words" } }
+                    if showing_words() {
+                        pre { class: "max-h-48 overflow-auto rounded-lg bg-raised p-2 text-[11px] leading-4 text-ink-secondary whitespace-pre-wrap", "{last_words.join(\"\n\")}" }
+                    }
                 }
                 if let Some(line) = doing_line {
                     p { role: "status", class: "text-[12px] text-ink", "{line}" }

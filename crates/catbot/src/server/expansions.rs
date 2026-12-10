@@ -99,7 +99,7 @@ fn shown(app: &App, known: &Known, installed: Option<&Installed>) -> Value {
         }
         shown
     });
-    let latest = LATEST.lock().ok().and_then(|l| l.get(known.id).cloned());
+    let latest = LATEST.lock().ok().and_then(|l| l.get(&slot(app, known.id)).cloned());
     let latest = match latest {
         Some((_, Ok(Some(latest)))) => {
             let newer = installed.as_ref().and_then(|i| i["version"].as_str()).is_none_or(|v| newer(&latest.version, v));
@@ -112,7 +112,7 @@ fn shown(app: &App, known: &Known, installed: Option<&Installed>) -> Value {
         Some((_, Err(why))) => json!({ "problem": why }),
         None => Value::Null,
     };
-    let work = WORK.lock().ok().and_then(|w| w.get(known.id).cloned()).unwrap_or(Value::Null);
+    let work = WORK.lock().ok().and_then(|w| w.get(&slot(app, known.id)).cloned()).unwrap_or(Value::Null);
     json!({
         "id": known.id,
         "name": known.name,
@@ -122,6 +122,7 @@ fn shown(app: &App, known: &Known, installed: Option<&Installed>) -> Value {
         "installed": installed,
         "latest": latest,
         "work": work,
+        "engine": engine_shown(app, known.id),
     })
 }
 
@@ -156,6 +157,245 @@ pub async fn route(app: &Arc<App>, method: &axum::http::Method, rest: &[&str], _
     }
 }
 
+// ---- Engines (stage E3) -------------------------------------------------------------------------
+//
+// An installed expansion that fits this Catbot and names an engine has it started whenever
+// Catbot runs (Moo's choice, 2026-12-09), beside Catbot's server, on this computer only, behind a
+// key of its own (`catbot_expansion::engine`). One that stops is started again, a little later
+// each time; after five stops in ten minutes it's left stopped, with its last words to show why.
+
+use catbot_expansion::engine as plug;
+
+/// The last lines an engine wrote, kept to show why it stopped.
+const LAST_WORDS: usize = 40;
+/// How long an engine has to answer `/health` after starting.
+const READY_IN: std::time::Duration = std::time::Duration::from_secs(20);
+/// Stops within `CRASH_WINDOW` after which an engine is left stopped.
+const MOST_CRASHES: usize = 5;
+const CRASH_WINDOW: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// An engine as Catbot runs it.
+#[derive(Clone)]
+pub struct Engine {
+    pub version: String,
+    /// "starting", "running", "restarting", "stopped" (by Catbot) or "crashed" (left stopped).
+    pub state: String,
+    /// Where it listens, and the key it wants, once started.
+    pub port: u16,
+    pub key: String,
+    pub last_words: std::collections::VecDeque<String>,
+    pub problem: Option<String>,
+    /// Ends the supervisor and the program.
+    stop: Option<Arc<tokio::sync::Notify>>,
+}
+
+static ENGINES: LazyLock<Mutex<HashMap<String, Engine>>> = LazyLock::new(Default::default);
+
+/// An expansion's running engine: where it listens and the key it wants (the pass-through, E4).
+pub fn engine(app: &App, id: &str) -> Option<Engine> {
+    ENGINES.lock().ok()?.get(&slot(app, id)).cloned()
+}
+
+fn set_engine(app: &App, id: &str, change: impl FnOnce(&mut Engine)) {
+    if let Ok(mut all) = ENGINES.lock()
+        && let Some(engine) = all.get_mut(&slot(app, id))
+    {
+        change(engine);
+    }
+    app.hub.send(json!({ "kind": "expansions" }));
+}
+
+fn engine_shown(app: &App, id: &str) -> Value {
+    match engine(app, id) {
+        Some(e) => json!({ "state": e.state, "version": e.version, "problem": e.problem, "lastWords": e.last_words }),
+        None => Value::Null,
+    }
+}
+
+/// At Catbot's start: every installed expansion's engine.
+pub fn start_all(app: &Arc<App>) {
+    for id in installed(app).keys() {
+        start(app, id);
+    }
+}
+
+/// Starts an expansion's engine (after stopping one already running), if it's installed, fits
+/// this Catbot and has one.
+pub fn start(app: &Arc<App>, id: &str) {
+    stop(app, id);
+    let Some(now) = installed(app).get(id).cloned() else { return };
+    let Ok(manifest) = manifest(app, id, &now.version) else { return };
+    let Some(program) = manifest.engine.clone() else { return };
+    if !manifest.fits(super::version::VERSION) {
+        return;
+    }
+    let signal = Arc::new(tokio::sync::Notify::new());
+    let engine = Engine { version: now.version.clone(), state: "starting".into(), port: 0, key: String::new(), last_words: Default::default(), problem: None, stop: Some(signal.clone()) };
+    if let Ok(mut all) = ENGINES.lock() {
+        all.insert(slot(app, id), engine);
+    }
+    let folder = version_dir(app, id, &now.version);
+    let data = dir(app).join(id).join(DATA);
+    let (app, id) = (app.clone(), id.to_string());
+    tokio::spawn(async move { supervise(app, id, folder, program, data, signal).await });
+}
+
+/// Stops an expansion's engine, if it's running.
+pub fn stop(app: &App, id: &str) {
+    let was = ENGINES.lock().ok().and_then(|mut all| all.remove(&slot(app, id)));
+    if let Some(signal) = was.and_then(|e| e.stop) {
+        signal.notify_one();
+        app.hub.send(json!({ "kind": "expansions" }));
+    }
+}
+
+/// Runs the engine, starting it again when it stops, until told to stop or it stops too often.
+async fn supervise(app: Arc<App>, id: String, folder: PathBuf, program: String, data: PathBuf, signal: Arc<tokio::sync::Notify>) {
+    let mut crashes: Vec<Instant> = Vec::new();
+    loop {
+        let port = match std::net::TcpListener::bind("127.0.0.1:0").and_then(|l| l.local_addr()) {
+            Ok(addr) => addr.port(),
+            Err(e) => {
+                set_engine(&app, &id, |en| {
+                    en.state = "crashed".into();
+                    en.problem = Some(format!("no free port on this computer: {e}"));
+                });
+                return;
+            }
+        };
+        let key = super::devices::new_key();
+        let _ = std::fs::create_dir_all(&data);
+        let mut command = tokio::process::Command::new(folder.join(&program));
+        // Nothing of Catbot's own environment but the computer's ordinary settings: keys that
+        // Catbot was started with never reach an expansion (Moo: "never secrets").
+        command.env_clear();
+        for (name, value) in std::env::vars_os() {
+            if passed_on(&name.to_string_lossy()) {
+                command.env(name, value);
+            }
+        }
+        command
+            .current_dir(&folder)
+            .env(plug::LISTEN, format!("127.0.0.1:{port}"))
+            .env(plug::KEY, &key)
+            .env(plug::DATA, &data)
+            .env(plug::CATBOT_VERSION, super::version::VERSION)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true);
+        #[cfg(target_os = "linux")]
+        // SAFETY: prctl only asks Linux to stop the engine when Catbot ends, even if Catbot crashes.
+        unsafe {
+            command.pre_exec(|| {
+                libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
+                Ok(())
+            });
+        }
+        let mut child = match command.spawn() {
+            Ok(child) => child,
+            Err(e) => {
+                set_engine(&app, &id, |en| {
+                    en.state = "crashed".into();
+                    en.problem = Some(format!("its engine couldn't start: {e}"));
+                });
+                return;
+            }
+        };
+        set_engine(&app, &id, |en| {
+            en.state = "starting".into();
+            en.port = port;
+            en.key = key.clone();
+            en.problem = None;
+        });
+        for stream in [child.stdout.take().map(|s| Box::new(s) as Box<dyn tokio::io::AsyncRead + Unpin + Send>), child.stderr.take().map(|s| Box::new(s) as Box<dyn tokio::io::AsyncRead + Unpin + Send>)].into_iter().flatten() {
+            let (app, id) = (app.clone(), id.clone());
+            tokio::spawn(async move {
+                use tokio::io::AsyncBufReadExt;
+                let mut lines = tokio::io::BufReader::new(stream).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    let line: String = line.chars().take(400).collect();
+                    eprintln!("catbot: expansion {id}: {line}");
+                    if let Ok(mut all) = ENGINES.lock()
+                        && let Some(engine) = all.get_mut(&slot(&app, &id))
+                    {
+                        engine.last_words.push_back(line);
+                        while engine.last_words.len() > LAST_WORDS {
+                            engine.last_words.pop_front();
+                        }
+                    }
+                }
+            });
+        }
+        // Ready when it answers /health with its key.
+        let ready = tokio::select! {
+            ready = wait_ready(port, &key) => ready,
+            _ = child.wait() => false,
+            _ = signal.notified() => {
+                let _ = child.kill().await;
+                return;
+            }
+        };
+        if ready {
+            set_engine(&app, &id, |en| en.state = "running".into());
+            tokio::select! {
+                _ = child.wait() => {}
+                _ = signal.notified() => {
+                    let _ = child.kill().await;
+                    return;
+                }
+            }
+        } else {
+            let _ = child.kill().await;
+        }
+        // It stopped, or never got ready: again, a little later each time, a few times.
+        let now = Instant::now();
+        crashes.retain(|at| now.duration_since(*at) < CRASH_WINDOW);
+        crashes.push(now);
+        let why = if ready { "its engine stopped" } else { "its engine didn't get ready" };
+        if crashes.len() >= MOST_CRASHES {
+            set_engine(&app, &id, |en| {
+                en.state = "crashed".into();
+                en.problem = Some(format!("{why} {MOST_CRASHES} times in ten minutes, so Catbot left it stopped. Its last words are below; restarting Catbot tries again."));
+            });
+            return;
+        }
+        set_engine(&app, &id, |en| {
+            en.state = "restarting".into();
+            en.problem = Some(format!("{why}; starting it again"));
+        });
+        let wait = [1u64, 5, 30, 60][crashes.len().min(4) - 1];
+        tokio::select! {
+            _ = tokio::time::sleep(std::time::Duration::from_secs(wait)) => {}
+            _ = signal.notified() => return,
+        }
+    }
+}
+
+/// The environment an engine gets from Catbot's: where programs and home are, the language and
+/// time zone, temporary folders, the desktop session and which graphics cards to use.
+fn passed_on(name: &str) -> bool {
+    const NAMES: &[&str] = &[
+        "PATH", "HOME", "USER", "LOGNAME", "SHELL", "LANG", "LANGUAGE", "TZ", "TMPDIR", "TEMP", "TMP", "DISPLAY", "WAYLAND_DISPLAY", "DBUS_SESSION_BUS_ADDRESS",
+        "CUDA_VISIBLE_DEVICES", "HIP_VISIBLE_DEVICES", "ROCR_VISIBLE_DEVICES", "SYSTEMROOT", "WINDIR", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "PROGRAMFILES", "COMSPEC", "PATHEXT",
+    ];
+    NAMES.iter().any(|n| n.eq_ignore_ascii_case(name)) || name.starts_with("LC_") || name.starts_with("XDG_")
+}
+
+/// Waits for an engine to answer `/health` with 200.
+async fn wait_ready(port: u16, key: &str) -> bool {
+    let client = crate::http::client();
+    let until = Instant::now() + READY_IN;
+    while Instant::now() < until {
+        let answer = client.get(format!("http://127.0.0.1:{port}{}", plug::HEALTH)).header(plug::KEY_HEADER, key).timeout(std::time::Duration::from_secs(2)).send().await;
+        if answer.is_ok_and(|a| a.status().is_success()) {
+            return true;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
+    false
+}
+
 // ---- New versions, downloads and installs (stage E2) ------------------------------------------
 
 /// This computer, as an expansion's downloads name it: `linux-x86_64`, `windows-x86_64`.
@@ -182,6 +422,12 @@ pub struct Latest {
     notes: Option<String>,
 }
 
+/// Where an expansion's state is kept in this file's maps: per Catbot (its data folder), so two
+/// Catbots in one process (the tests) don't share it.
+fn slot(app: &App, id: &str) -> String {
+    format!("{}#{id}", dir(app).display())
+}
+
 /// What Catbot found when it last looked: the newest release, none yet, or why it couldn't tell.
 type Found = Result<Option<Latest>, String>;
 /// What Catbot last found for each expansion, and when.
@@ -192,15 +438,15 @@ static WORK: LazyLock<Mutex<HashMap<String, Value>>> = LazyLock::new(Default::de
 fn set_work(app: &App, id: &str, work: Option<Value>) {
     if let Ok(mut all) = WORK.lock() {
         match work {
-            Some(w) => all.insert(id.to_string(), w),
-            None => all.remove(id),
+            Some(w) => all.insert(slot(app, id), w),
+            None => all.remove(&slot(app, id)),
         };
     }
     app.hub.send(json!({ "kind": "expansions" }));
 }
 
-fn busy(id: &str) -> bool {
-    WORK.lock().is_ok_and(|w| w.get(id).is_some_and(|w| w["doing"].is_string()))
+fn busy(app: &App, id: &str) -> bool {
+    WORK.lock().is_ok_and(|w| w.get(&slot(app, id)).is_some_and(|w| w["doing"].is_string()))
 }
 
 /// `a` is a newer version than `b`.
@@ -215,7 +461,7 @@ fn newer(a: &str, b: &str) -> bool {
 async fn look(app: &App, known: &Known) -> Found {
     let found = find_latest(app, known).await;
     if let Ok(mut all) = LATEST.lock() {
-        all.insert(known.id.to_string(), (Instant::now(), found.clone()));
+        all.insert(slot(app, known.id), (Instant::now(), found.clone()));
     }
     found
 }
@@ -287,7 +533,7 @@ fn sha_for(sums: &str, name: &str) -> Option<String> {
 /// `POST /api/expansions/<id>/install`: downloads the newest version, checks it and puts it in
 /// place, keeping the one before it. Answers at once; the work shows in the list.
 async fn install(app: &Arc<App>, known: &'static Known) -> super::Answer {
-    if busy(known.id) {
+    if busy(app, known.id) {
         return Err((StatusCode::CONFLICT, format!("{} is already being installed", known.name)));
     }
     let latest = look(app, known).await.map_err(|why| (StatusCode::BAD_GATEWAY, format!("Couldn't look for {}: {why}", known.name)))?;
@@ -311,6 +557,7 @@ async fn install(app: &Arc<App>, known: &'static Known) -> super::Answer {
         match done {
             Ok(()) => {
                 set_work(&working, known.id, None);
+                start(&working, known.id);
                 audit(&working, &format!("installed {} {}", known.name, latest.version));
             }
             Err(why) => set_work(&working, known.id, Some(json!({ "problem": format!("{} {} wasn't installed: {why}", known.name, latest.version) }))),
@@ -429,7 +676,7 @@ fn save(app: &App, id: &str, installed_now: Option<Installed>) -> Result<(), Str
 }
 
 /// `POST /api/expansions/<id>/back`: back to the version before, kept for this.
-fn back(app: &App, known: &Known) -> super::Answer {
+fn back(app: &Arc<App>, known: &Known) -> super::Answer {
     let now = installed(app).get(known.id).cloned().ok_or((StatusCode::NOT_FOUND, format!("{} isn't installed", known.name)))?;
     let previous = now.previous.clone().filter(|p| version_dir(app, known.id, p).is_dir()).ok_or((StatusCode::CONFLICT, format!("There's no earlier {} to go back to", known.name)))?;
     let manifest = manifest(app, known.id, &previous).map_err(|why| (StatusCode::CONFLICT, format!("The earlier {} can't be read: {why}", known.name)))?;
@@ -438,17 +685,19 @@ fn back(app: &App, known: &Known) -> super::Answer {
     }
     save(app, known.id, Some(Installed { version: previous.clone(), previous: Some(now.version.clone()) })).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
     audit(app, &format!("went back to {} {previous}", known.name));
+    start(app, known.id);
     Ok((StatusCode::OK, list(app)))
 }
 
 /// `DELETE /api/expansions/<id>`: removes it. Its own data (`data/`, Studio's projects) stays.
 fn remove(app: &App, known: &Known) -> super::Answer {
-    if busy(known.id) {
+    if busy(app, known.id) {
         return Err((StatusCode::CONFLICT, format!("{} is being installed; wait for it to finish", known.name)));
     }
     if !installed(app).contains_key(known.id) {
         return Err((StatusCode::NOT_FOUND, format!("{} isn't installed", known.name)));
     }
+    stop(app, known.id);
     save(app, known.id, None).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
     tidy(&dir(app).join(known.id), &[]);
     let _ = std::fs::remove_dir_all(dir(app).join(known.id).join(".download"));
@@ -469,6 +718,16 @@ mod tests {
         assert_eq!(sha_for(&sums, "studio-0.1.0-windows-x86_64.zip"), Some("b".repeat(64)));
         assert_eq!(sha_for(&sums, "studio-0.2.0-linux-x86_64.zip"), None);
         assert_eq!(sha_for("nothash  studio-0.1.0-linux-x86_64.zip", "studio-0.1.0-linux-x86_64.zip"), None);
+    }
+
+    #[test]
+    fn an_engine_gets_the_computer_s_settings_but_no_keys() {
+        for kept in ["PATH", "HOME", "LANG", "LC_ALL", "XDG_RUNTIME_DIR", "CUDA_VISIBLE_DEVICES", "SystemRoot"] {
+            assert!(passed_on(kept), "{kept}");
+        }
+        for dropped in ["ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GH_TOKEN", "CATBOT_URL", "AWS_SECRET_ACCESS_KEY", "CLAUDE_CONFIG_DIR"] {
+            assert!(!passed_on(dropped), "{dropped}");
+        }
     }
 
     #[test]

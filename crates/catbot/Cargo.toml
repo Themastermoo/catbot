@@ -46,3 +46,7 @@ jsonwebtoken = { version = "9", default-features = false, features = ["use_pem"]
 
 [dev-dependencies]
 tempfile = "3"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# Stopping an expansion's engine when Catbot ends (stage E3).
+libc = "0.2"
