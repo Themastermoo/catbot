@@ -674,7 +674,7 @@ dependencies = [
 
 [[package]]
 name = "catbot"
-version = "0.2.15"
+version = "0.2.16"
 dependencies = [
  "async-imap",
  "axum",
@@ -714,7 +714,7 @@ dependencies = [
 
 [[package]]
 name = "catbot-expansion"
-version = "0.2.15"
+version = "0.2.16"
 dependencies = [
  "semver",
  "serde",
@@ -723,7 +723,7 @@ dependencies = [
 
 [[package]]
 name = "catbot-launch"
-version = "0.2.15"
+version = "0.2.16"
 dependencies = [
  "chrono",
  "serde_json",
@@ -732,7 +732,7 @@ dependencies = [
 
 [[package]]
 name = "catbot-ui"
-version = "0.2.15"
+version = "0.2.16"
 dependencies = [
  "base64 0.22.1",
  "catbot",
