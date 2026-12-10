@@ -375,6 +375,42 @@ cd ~/Projects/openmausbot-ref && OMB_PORT=8788 pnpm dev
 cd ~/Projects/Catbot && cargo run -- routes
 ```
 
+## Expansions
+
+Expansions add bigger tools to Catbot, like downloadable content in a game: each is its own
+program, built and released in its own repo, and Catbot works the same without it. The first is
+[Catbot Studio](https://github.com/Themastermoo/catbot-studio). **Settings › This computer ›
+Expansions** lists them, installs, updates, goes back and removes; any paired device may do so.
+Once one is installed, **Catbot | Studio** appears at the top of the sidebar (Ctrl+1 / Ctrl+2).
+
+What an expansion must be, so Catbot can run it (the plug, in `crates/catbot-expansion`, which an
+expansion depends on pinned to a Catbot release tag; changes to it only ever add things):
+
+- **Its release** on GitHub, tagged `v<version>`, holds `<id>-<version>-<os>-<arch>.zip` for each
+  computer (`linux-x86_64`, `windows-x86_64`), `SHA256SUMS`, and `expansion.toml`. Catbot checks
+  the download against `SHA256SUMS` and refuses a file outside its own folder.
+- **`expansion.toml`**, at the top of the zip: `id`, `name`, `version`, `licence`, `works_with`
+  (the Catbot versions it works with, such as `">=0.2.16, <0.3.0"`), and optionally `summary` and
+  `engine` (its program, inside the zip). One that doesn't fit the running Catbot is switched off
+  and says it needs an update.
+- **Its engine** runs whenever Catbot runs, in its own folder, with only the computer's ordinary
+  environment (no keys Catbot was started with), and:
+  - `CATBOT_EXPANSION_LISTEN` (`127.0.0.1:<port>`) and `CATBOT_EXPANSION_KEY`: it answers only
+    requests carrying the key in `x-catbot-expansion-key`, and `GET /health` with 200 once ready
+    (within 20 seconds);
+  - `CATBOT_EXPANSION_DATA`: its own folder, kept across updates and removal;
+  - `CATBOT_URL` and `CATBOT_EXPANSION_TOKEN`: its way into Catbot, at
+    `/api/from-expansion/` with the token in `x-catbot-expansion-token`: `GET bots`,
+    `POST bots/<id>/messages {text}` (starts the bot's turn), `GET threads/<id>/messages`.
+  An engine that stops is started again; after five stops in ten minutes it's left stopped.
+- **Its pages**: Catbot passes `/x/<id>/<path>` to the engine's `/<path>`, at home and from paired
+  devices, adding `x-catbot-prefix` (`/x/<id>`) and `x-catbot-device`.
+- **Its tools for bots**: `GET /tools` lists them; a bot sees `<id>_<name>`, the person approves
+  every use in the chat, then Catbot calls `POST /tools/<name>` with `{arguments, botId,
+  threadId}`.
+- **Trust**: an expansion runs as you, like any installed program. Install only ones you trust.
+  Its messages and tool runs are in the audit log.
+
 ## Licensing
 
 Catbot is licensed under the Apache License, Version 2.0 (`LICENSE`); `NOTICE` lists the work it
