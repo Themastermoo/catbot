@@ -377,6 +377,14 @@ cd ~/Projects/Catbot && cargo run -- routes
 
 ## Licensing
 
+Catbot is licensed under the Apache License, Version 2.0 (`LICENSE`); `NOTICE` lists the work it
+includes and must stay with every copy.
+
+Catbot Studio, Catbot's first expansion, lives in its own repo
+(https://github.com/Themastermoo/catbot-studio) under the GNU Affero General Public License,
+version 3 or later. It runs as a separate program beside Catbot and talks to it over a connection,
+so Catbot itself stays Apache-2.0. Studio's code is never compiled into Catbot's own programs.
+
 Code taken or translated from OpenMausBot stays under Apache 2.0: keep its
 LICENSE and NOTICE, and mark what changed. Nothing from its `enterprise/`
 folder, and none of its names or mascot.

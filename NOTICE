@@ -1,7 +1,8 @@
 Catbot
+Copyright 2026 David Morrison
 
-Catbot's own license is not chosen yet (the Apache-2.0 in Cargo.toml is a
-placeholder). Whatever it becomes, the notices below must stay.
+Licensed under the Apache License, Version 2.0 (see LICENSE). The notices
+below must stay with every copy.
 
 This product includes material from OpenMausBot
 (https://github.com/milind-soni/OpenMausBot), Copyright 2026 Milind Soni and
