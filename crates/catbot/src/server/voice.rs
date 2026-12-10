@@ -67,6 +67,9 @@ pub struct Listen {
     pub online_model: String,
     /// Send the words as soon as they're written out, instead of putting them in the box.
     pub send_at_once: bool,
+    /// Voice chat: how long a quiet ends what you're saying (Settings › Voice › Wait before
+    /// answering), 0.8 s to 5 minutes (stage V3b).
+    pub wait_ms: u32,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -88,7 +91,7 @@ pub struct Reply {
 
 impl Default for Listen {
     fn default() -> Self {
-        Listen { on: false, place: "local".into(), model: "base.en".into(), online_model: "gpt-4o-mini-transcribe".into(), send_at_once: false }
+        Listen { on: false, place: "local".into(), model: "base.en".into(), online_model: "gpt-4o-mini-transcribe".into(), send_at_once: false, wait_ms: super::hearing::WAIT_LEAST }
     }
 }
 
@@ -125,6 +128,9 @@ fn changed(mut now: Settings, change: &Value) -> Result<Settings, String> {
     ok(&now.listen.model, &LISTEN_MODELS.iter().map(|m| m.id).collect::<Vec<_>>(), "the listening model")?;
     ok(&now.reply.local, &["kokoro", "piper"], "the voice on this computer")?;
     ok(&now.reply.online, &["openai", "elevenlabs"], "the online voice")?;
+    if !(super::hearing::WAIT_LEAST..=super::hearing::WAIT_MOST).contains(&now.listen.wait_ms) {
+        return Err("the wait before answering is 0.8 seconds to 5 minutes".into());
+    }
     for model in [&now.listen.online_model, &now.reply.openai_model, &now.reply.elevenlabs_model] {
         if model.trim().is_empty() || model.len() > 100 || model.contains(char::is_whitespace) {
             return Err("a model name is one word".into());
@@ -1080,6 +1086,11 @@ async fn settle(app: &Arc<App>, method: &Method, rest: &[&str], body: Value, at_
         (&Method::GET, []) => Ok((StatusCode::OK, shown(app))),
         (&Method::GET, ["elevenlabs-voices"]) => Ok((StatusCode::OK, json!({ "voices": elevenlabs_voices(app).await? }))),
         (&Method::POST, ["compare"]) => Ok((StatusCode::OK, compare(app).await?)),
+        (&Method::POST, ["hear"]) => super::hearing::hear(app, &body).await.map(|heard| (StatusCode::OK, heard)).map_err(bad),
+        (&Method::POST, ["hear", "close"]) => {
+            super::hearing::close(&body);
+            Ok((StatusCode::OK, json!({ "ok": true })))
+        }
         (&Method::PUT, []) => {
             let next = changed(settings(app), &body).map_err(bad)?;
             save(app, &next)?;

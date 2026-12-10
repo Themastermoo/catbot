@@ -93,6 +93,54 @@ fn get(info: VoiceInfo, part: &str, mut problem: Signal<Option<String>>) {
     });
 }
 
+/// The waits the slider offers, in milliseconds: 0.8 seconds to 5 minutes (stage V3b).
+const WAITS: &[u64] = &[800, 1_000, 1_500, 2_000, 3_000, 5_000, 8_000, 10_000, 15_000, 20_000, 30_000, 45_000, 60_000, 90_000, 120_000, 180_000, 240_000, 300_000];
+
+/// "0.8 seconds", "1 minute 30 seconds".
+pub fn wait_words(ms: u64) -> String {
+    let plural = |n: u64, what: &str| format!("{n} {what}{}", if n == 1 { "" } else { "s" });
+    if ms < 60_000 {
+        let secs = ms as f64 / 1000.0;
+        return if ms.is_multiple_of(1000) { plural(ms / 1000, "second") } else { format!("{secs} seconds") };
+    }
+    let (minutes, seconds) = (ms / 60_000, ms % 60_000 / 1000);
+    if seconds == 0 { plural(minutes, "minute") } else { format!("{} {}", plural(minutes, "minute"), plural(seconds, "second")) }
+}
+
+/// Settings › Voice › Wait before answering: how long a quiet ends what you're saying in voice
+/// chat, so a slow thinker isn't cut off.
+#[component]
+fn WaitSlider(wait_ms: u64, on_pick: EventHandler<u64>) -> Element {
+    let at = WAITS.iter().position(|w| *w >= wait_ms).unwrap_or(WAITS.len() - 1);
+    let mut showing = use_signal(|| None::<usize>);
+    let shown = WAITS[showing().unwrap_or(at)];
+    rsx! {
+        div { class: "{ROW} flex-col !items-stretch",
+            div { class: "flex items-center gap-3",
+                span { class: "min-w-0 flex-1 text-[14px] text-ink", "Wait before answering" }
+                span { "data-voice-wait": "{shown}", class: "text-[13px] font-medium text-ink", "{wait_words(shown)}" }
+            }
+            input {
+                r#type: "range",
+                "aria-label": "Wait before answering",
+                min: "0",
+                max: "{WAITS.len() - 1}",
+                step: "1",
+                value: "{showing().unwrap_or(at)}",
+                class: "w-full accent-accent",
+                oninput: move |e| showing.set(e.value().parse().ok()),
+                onchange: move |e| {
+                    if let Some(i) = e.value().parse::<usize>().ok().filter(|i| *i < WAITS.len()) {
+                        on_pick.call(WAITS[i]);
+                    }
+                    showing.set(None);
+                },
+            }
+            span { class: "text-[12px] text-ink-secondary", "In voice chat, how long you can pause before Catbot takes it that you've finished. Tap the circle to send what you've said sooner." }
+        }
+    }
+}
+
 /// Compare (voice stage R1): the last thing you said, written out by each Whisper this computer
 /// has, with how long each took, to measure the Whisper in Rust against the others.
 #[component]
@@ -286,6 +334,7 @@ pub fn VoiceSettings() -> Element {
                         span { class: "min-w-0 flex-1 text-[14px] text-ink", "After you speak" }
                         Choice { value: if send_at_once { "send".to_string() } else { "check".to_string() }, label: "After you speak", options: vec![("check".into(), "Put the words in the box".into()), ("send".into(), "Send right away".into())], on_pick: move |p: String| change(info, json!({ "listen": { "sendAtOnce": p == "send" } }), problem) }
                     }
+                    WaitSlider { wait_ms: s["listen"]["waitMs"].as_u64().unwrap_or(800), on_pick: move |ms: u64| change(info, json!({ "listen": { "waitMs": ms } }), problem) }
                 }
             }
             h3 { class: SECTION, "Voice reply" }
@@ -470,30 +519,31 @@ pub fn BotVoice(bot_id: String) -> Element {
 const VOICE_JS: &str = r#"
 if (!window.catbotVoice) {
   const V = window.catbotVoice = { stream: null, ctx: null, node: null, src: null, chunks: [], pre: [], muted: false, paused: false,
-    ear: false, talking: false, loud: 0, quiet: 0, floor: 0.01, heard: 0, emit: () => {}, audio: null };
+    ear: false, fresh: true, emit: () => {}, audio: null };
   V.open = async (ear) => {
     V.close();
     V.stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true, channelCount: 1 } });
     V.ctx = new (window.AudioContext || window.webkitAudioContext)();
     V.src = V.ctx.createMediaStreamSource(V.stream);
     V.node = V.ctx.createScriptProcessor(4096, 1, 1);
-    Object.assign(V, { ear, chunks: [], pre: [], talking: false, loud: 0, quiet: 0, heard: 0, muted: false, paused: false });
+    Object.assign(V, { ear, chunks: [], muted: false, paused: false, fresh: true });
     V.node.onaudioprocess = (e) => {
       const d = e.inputBuffer.getChannelData(0);
-      if (!V.ctx || V.muted || V.paused) { V.loud = 0; return; }
-      let sum = 0; for (let i = 0; i < d.length; i++) sum += d[i] * d[i];
-      const rms = Math.sqrt(sum / d.length), copy = new Float32Array(d), secs = d.length / V.ctx.sampleRate;
+      if (!V.ctx || V.muted || V.paused) { V.fresh = true; return; }
+      const copy = new Float32Array(d);
       if (!V.ear) { V.chunks.push(copy); return; }
-      const threshold = Math.max(0.02, V.floor * 3);
-      if (!V.talking) {
-        V.pre.push(copy); while (V.pre.length > 4) V.pre.shift();
-        if (rms > threshold) { V.loud += secs; if (V.loud > 0.15) { V.talking = true; V.chunks = V.pre.slice(); V.pre = []; V.quiet = 0; V.heard = 0; V.emit({ kind: "talking" }); } }
-        else { V.loud = 0; V.floor = V.floor * 0.95 + rms * 0.05; }
-      } else {
-        V.chunks.push(copy); V.heard += secs;
-        if (rms < threshold * 0.7) V.quiet += secs; else V.quiet = 0;
-        if (V.quiet > 1.2 || V.heard > 90) { V.talking = false; V.loud = 0; const wav = V.wav(); V.emit({ kind: "said", wav }); }
+      // Voice chat (stage V3b): each piece goes to Catbot as 16 kHz 16-bit samples, and its
+      // voice detector decides when you start and stop.
+      const step = V.ctx.sampleRate / 16000, n = Math.floor(d.length / step), out = new DataView(new ArrayBuffer(n * 2));
+      for (let i = 0; i < n; i++) {
+        const from = Math.floor(i * step), to = Math.max(from + 1, Math.floor((i + 1) * step));
+        let s = 0; for (let j = from; j < to; j++) s += d[j];
+        const x = Math.max(-1, Math.min(1, s / (to - from)));
+        out.setInt16(i * 2, x < 0 ? x * 0x8000 : x * 0x7fff, true);
       }
+      const bytes = new Uint8Array(out.buffer); let bin = "";
+      for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+      V.emit({ kind: "pcm", pcm: btoa(bin), fresh: V.fresh }); V.fresh = false;
     };
     V.src.connect(V.node); V.node.connect(V.ctx.destination);
   };
@@ -515,10 +565,10 @@ if (!window.catbotVoice) {
     try { V.node && V.node.disconnect(); V.src && V.src.disconnect(); } catch (e) {}
     if (V.stream) V.stream.getTracks().forEach((t) => t.stop());
     if (V.ctx) V.ctx.close().catch(() => {});
-    Object.assign(V, { stream: null, ctx: null, node: null, src: null, talking: false });
+    Object.assign(V, { stream: null, ctx: null, node: null, src: null });
   };
-  V.mute = (on) => { V.muted = on; if (V.stream) V.stream.getAudioTracks().forEach((t) => (t.enabled = !on)); if (on) { V.talking = false; V.chunks = []; } };
-  V.pause = (on) => { V.paused = on; if (on) { V.talking = false; V.chunks = []; V.pre = []; } };
+  V.mute = (on) => { V.muted = on; if (V.stream) V.stream.getAudioTracks().forEach((t) => (t.enabled = !on)); if (on) { V.fresh = true; } };
+  V.pause = (on) => { V.paused = on; if (on) { V.fresh = true; } };
   V.play = (b64, type) => new Promise((done) => {
     V.stopPlaying();
     const bin = atob(b64), bytes = new Uint8Array(bin.length);
@@ -1038,13 +1088,21 @@ pub fn MicButton(disabled: bool, on_words: EventHandler<String>, on_problem: Eve
     }
 }
 
+/// Voice chat's microphone on its way to Catbot: what the page has handed over since the last
+/// send, and whether the microphone rested before it.
+#[derive(Default)]
+struct Ear {
+    audio: Vec<u8>,
+    fresh: bool,
+    closed: bool,
+}
+
 /// Where voice chat is.
 #[derive(Clone, Debug, PartialEq)]
 enum Phase {
     Starting,
     Listening,
     Hearing,
-    Writing,
     Waiting,
     Problem(String),
 }
@@ -1057,55 +1115,112 @@ pub fn VoiceChat(bot_id: String, thread: String, name: String, working: bool) ->
     let speaker = use_context::<Speaker>();
     let mut phase = use_signal(|| Phase::Starting);
     let mut muted = use_signal(|| false);
-    let mut heard = use_signal(String::new);
+    let mut heard_words = use_signal(String::new);
     let target = use_signal(|| (bot_id.clone(), thread.clone()));
-    // Opens the microphone with its ear on; what it hears comes back here.
-    use_hook(move || {
-        ready_js();
-        spawn(async move {
-            let mut ev = document::eval(
-                r#"const V = window.catbotVoice; V.emit = (m) => dioxus.send(m);
-                   try { await V.open(true); dioxus.send({ kind: "open" }); }
-                   catch (e) { dioxus.send({ kind: "problem", text: (e && e.name === "NotAllowedError") ? "denied" : String((e && e.message) || e) }); }
-                   await new Promise(() => {});"#,
-            );
-            while let Ok(m) = ev.recv::<Value>().await {
-                match m["kind"].as_str().unwrap_or_default() {
-                    "open" => phase.set(Phase::Listening),
-                    "talking" => phase.set(Phase::Hearing),
-                    "problem" => phase.set(Phase::Problem(mic_problem(m["text"].as_str().unwrap_or_default()))),
-                    "said" => {
-                        phase.set(Phase::Writing);
-                        document::eval("window.catbotVoice.pause(true);");
-                        let wav = m["wav"].as_str().unwrap_or_default().to_string();
-                        match words_in(&wav).await {
-                            Ok(words) if words.is_empty() => {
-                                phase.set(Phase::Listening);
-                                document::eval("window.catbotVoice.pause(false);");
+    // The microphone, streamed to Catbot's voice detector (stage V3b): the page hands over each
+    // piece, they're sent in order, as many at once as built up while the last was on its way,
+    // and Catbot says when you've started and when you've finished (and what you said).
+    let ear: std::rc::Rc<std::cell::RefCell<Ear>> = use_hook(Default::default);
+    let ear_id = use_hook(crate::live::send_id);
+    let mut go_now = use_signal(|| false);
+    {
+        let ear = ear.clone();
+        let ear_id = ear_id.clone();
+        use_hook(move || {
+            ready_js();
+            let gathering = ear.clone();
+            spawn(async move {
+                let mut ev = document::eval(
+                    r#"const V = window.catbotVoice; V.emit = (m) => dioxus.send(m);
+                       try { await V.open(true); dioxus.send({ kind: "open" }); }
+                       catch (e) { dioxus.send({ kind: "problem", text: (e && e.name === "NotAllowedError") ? "denied" : String((e && e.message) || e) }); }
+                       await new Promise(() => {});"#,
+                );
+                while let Ok(m) = ev.recv::<Value>().await {
+                    match m["kind"].as_str().unwrap_or_default() {
+                        "open" => phase.set(Phase::Listening),
+                        "problem" => phase.set(Phase::Problem(mic_problem(m["text"].as_str().unwrap_or_default()))),
+                        "pcm" => {
+                            let mut ear = gathering.borrow_mut();
+                            if m["fresh"] == true {
+                                ear.audio.clear();
+                                ear.fresh = true;
                             }
-                            Ok(words) => {
-                                heard.set(words.clone());
-                                phase.set(Phase::Waiting);
-                                let (bot, thread) = target.peek().clone();
-                                let send = crate::live::send_id();
-                                state.write().sending(&thread, crate::live::optimistic(&words, &send, crate::chat::js_now(), Vec::new()));
-                                let body = json!({ "text": words, "threadId": thread, "sendId": send, "attachments": [] });
-                                if let Err(err) = api::post(&format!("/api/bots/{bot}/messages"), &body).await {
-                                    state.write().unsend(&thread, &send);
-                                    phase.set(Phase::Problem(err));
-                                }
-                            }
-                            Err(err) => phase.set(Phase::Problem(err)),
+                            ear.audio.extend(b64_decode(m["pcm"].as_str().unwrap_or_default()));
                         }
+                        _ => {}
                     }
-                    _ => {}
                 }
-            }
+            });
+            spawn(async move {
+                loop {
+                    crate::events::pause(120).await;
+                    let (pcm, fresh, now) = {
+                        let mut taken = ear.borrow_mut();
+                        if taken.closed {
+                            break;
+                        }
+                        let now = *go_now.peek();
+                        if taken.audio.is_empty() && !now {
+                            continue;
+                        }
+                        // Over a minute of audio waiting: the line is too slow; start afresh.
+                        if taken.audio.len() > 16_000 * 2 * 60 {
+                            taken.audio.clear();
+                            taken.fresh = true;
+                            continue;
+                        }
+                        let fresh = std::mem::take(&mut taken.fresh);
+                        (b64_encode(&std::mem::take(&mut taken.audio)), fresh, now)
+                    };
+                    if now {
+                        go_now.set(false);
+                    }
+                    let body = json!({ "id": ear_id, "pcm": pcm, "fresh": fresh, "now": now });
+                    let heard = match api::post("/api/voice/hear", &body).await {
+                        Ok(heard) => heard,
+                        Err(err) => {
+                            phase.set(Phase::Problem(err));
+                            continue;
+                        }
+                    };
+                    let current = phase.peek().clone();
+                    match heard["state"].as_str().unwrap_or_default() {
+                        "talking" if current == Phase::Listening => phase.set(Phase::Hearing),
+                        "quiet" if current == Phase::Hearing => phase.set(Phase::Listening),
+                        "said" if matches!(current, Phase::Listening | Phase::Hearing) => {
+                            let words = heard["text"].as_str().unwrap_or_default().trim().to_string();
+                            if words.is_empty() {
+                                phase.set(Phase::Listening);
+                                continue;
+                            }
+                            document::eval("window.catbotVoice.pause(true);");
+                            heard_words.set(words.clone());
+                            phase.set(Phase::Waiting);
+                            let (bot, thread) = target.peek().clone();
+                            let send = crate::live::send_id();
+                            state.write().sending(&thread, crate::live::optimistic(&words, &send, crate::chat::js_now(), Vec::new()));
+                            let body = json!({ "text": words, "threadId": thread, "sendId": send, "attachments": [] });
+                            if let Err(err) = api::post(&format!("/api/bots/{bot}/messages"), &body).await {
+                                state.write().unsend(&thread, &send);
+                                phase.set(Phase::Problem(err));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            });
         });
-    });
+    }
     let mut open = speaker.chat_open;
+    let closing = (ear.clone(), ear_id.clone());
     use_drop(move || {
         document::eval("window.catbotVoice && window.catbotVoice.close();");
+        closing.0.borrow_mut().closed = true;
+        let id = closing.1.clone();
+        spawn(async move {
+            let _ = api::post("/api/voice/hear/close", &json!({ "id": id })).await;
+        });
         speaker.stop();
         open.set(false);
     });
@@ -1117,7 +1232,7 @@ pub fn VoiceChat(bot_id: String, thread: String, name: String, working: bool) ->
         if now == Phase::Waiting && !working && !playing {
             phase.set(Phase::Listening);
         }
-        let rest = playing || matches!(now, Phase::Writing | Phase::Waiting);
+        let rest = playing || now == Phase::Waiting;
         document::eval(&format!("window.catbotVoice && window.catbotVoice.pause({rest});"));
     }));
     let toggle_mute = move |_| {
@@ -1134,8 +1249,7 @@ pub fn VoiceChat(bot_id: String, thread: String, name: String, working: bool) ->
         (_, true, _) => ("Muted: Catbot isn't listening".to_string(), "bg-control"),
         (Phase::Starting, _, _) => ("Opening the microphone…".to_string(), "bg-control animate-pulse"),
         (Phase::Listening, _, _) => ("Listening".to_string(), "bg-accent/40 animate-pulse"),
-        (Phase::Hearing, _, _) => ("Hearing you…".to_string(), "bg-accent scale-110"),
-        (Phase::Writing, _, _) => ("Writing out what you said…".to_string(), "bg-accent/60 animate-pulse"),
+        (Phase::Hearing, _, _) => ("Hearing you… (tap the circle when you're done)".to_string(), "bg-accent scale-110"),
         (Phase::Waiting, _, _) => (format!("{name} is thinking…"), "bg-accent/60 animate-pulse"),
     };
     let problem = match &now {
@@ -1153,12 +1267,19 @@ pub fn VoiceChat(bot_id: String, thread: String, name: String, working: bool) ->
         div { class: "pointer-events-none relative shrink-0 px-5 pb-3",
             div { class: "chat-column pointer-events-auto relative w-full",
                 div { "data-voice-chat": true, "data-voice-phase": "{status}", class: "flex flex-col items-center gap-3 rounded-[22px] bg-composer px-4 py-4 ring-1 ring-ink/[0.08] shadow-sm",
-                    div { class: "flex size-16 items-center justify-center rounded-full transition-transform duration-300 {orb}",
+                    // Tapped while you're talking: go ahead now, without waiting out the pause.
+                    button {
+                        r#type: "button",
+                        "data-voice-orb": true,
+                        "aria-label": if now == Phase::Hearing { "Send what I've said now" } else { "Voice chat" },
+                        disabled: now != Phase::Hearing,
+                        class: "flex size-16 items-center justify-center rounded-full transition-transform duration-300 disabled:cursor-default {orb}",
+                        onclick: move |_| go_now.set(true),
                         span { class: "text-ink", Icon { name: orb_icon, size: 26 } }
                     }
                     p { role: "status", class: "text-[14px] font-medium text-ink", "{status}" }
-                    if !heard().is_empty() {
-                        p { class: "max-w-full truncate text-[12px] text-ink-tertiary", "You said: {heard}" }
+                    if !heard_words().is_empty() {
+                        p { class: "max-w-full truncate text-[12px] text-ink-tertiary", "You said: {heard_words}" }
                     }
                     if let Some(p) = problem {
                         p { role: "alert", class: "text-center text-[12px] text-danger", "{p}" }
@@ -1213,6 +1334,18 @@ mod tests {
         assert_eq!(past_spoken(full, "Hello there, this is the first sentence.").map(|at| full[at..].trim()), Some("And this is the rest of it."));
         assert_eq!(past_spoken(full, ""), None);
         assert_eq!(past_spoken(full, "Something else entirely"), None);
+    }
+
+    #[test]
+    fn the_wait_before_answering_reads_plainly() {
+        assert_eq!(wait_words(800), "0.8 seconds");
+        assert_eq!(wait_words(1_000), "1 second");
+        assert_eq!(wait_words(30_000), "30 seconds");
+        assert_eq!(wait_words(60_000), "1 minute");
+        assert_eq!(wait_words(90_000), "1 minute 30 seconds");
+        assert_eq!(wait_words(300_000), "5 minutes");
+        assert_eq!((WAITS.first(), WAITS.last()), (Some(&800), Some(&300_000)), "the server's bounds");
+        assert!(WAITS.windows(2).all(|w| w[0] < w[1]));
     }
 
     #[test]

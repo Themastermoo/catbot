@@ -5776,6 +5776,32 @@ fn fake_voice_api(seen: std::sync::Arc<std::sync::Mutex<Vec<Value>>>) -> Router 
 }
 
 #[tokio::test]
+async fn voice_chat_streams_the_microphone_to_the_voice_detector() {
+    use base64::Engine as _;
+    let s = setup().await;
+    // A second of quiet, in pieces as the app sends them: nobody talking (stage V3b).
+    let quiet = base64::engine::general_purpose::STANDARD.encode(vec![0u8; 16_000 * 2 / 5]);
+    for piece in 0..3 {
+        let (status, heard) = s.call("POST", "/api/voice/hear", Some(json!({ "id": "chat-1", "pcm": quiet, "fresh": piece == 0 }))).await;
+        assert_eq!((status, heard["state"].as_str()), (200, Some("quiet")), "{heard}");
+    }
+    // "Go ahead now" with nothing said: still quiet, nothing sent to Whisper.
+    let (_, heard) = s.call("POST", "/api/voice/hear", Some(json!({ "id": "chat-1", "pcm": "", "now": true }))).await;
+    assert_eq!(heard["state"], "quiet");
+    let (status, _) = s.call("POST", "/api/voice/hear", Some(json!({ "pcm": quiet }))).await;
+    assert_eq!(status, 400, "which voice chat");
+    s.call("POST", "/api/voice/hear/close", Some(json!({ "id": "chat-1" }))).await;
+
+    // The wait before answering: 0.8 seconds to 5 minutes.
+    let (status, shown) = s.call("PUT", "/api/voice", Some(json!({ "listen": { "waitMs": 4000 } }))).await;
+    assert_eq!((status, shown["settings"]["listen"]["waitMs"].as_u64()), (200, Some(4000)), "{shown}");
+    for wrong in [500, 300_001] {
+        let (status, _) = s.call("PUT", "/api/voice", Some(json!({ "listen": { "waitMs": wrong } }))).await;
+        assert_eq!(status, 400, "{wrong}");
+    }
+}
+
+#[tokio::test]
 async fn voice_listens_and_speaks_here_and_online_and_checks_what_it_downloads() {
     let s = setup().await;
     let home = s._dir.path().join("home");

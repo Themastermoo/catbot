@@ -31,6 +31,7 @@ pub mod grok_move;
 pub mod mausbot;
 pub mod chief;
 pub mod handoffs;
+pub mod hearing;
 pub mod limits;
 pub mod reactions;
 pub mod secrets;
