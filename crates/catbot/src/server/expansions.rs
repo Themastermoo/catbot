@@ -396,6 +396,66 @@ async fn wait_ready(port: u16, key: &str) -> bool {
     false
 }
 
+// ---- The pass-through (stage E4) ------------------------------------------------------------------
+//
+// `/x/<id>/<path>` reaches the expansion's engine at `/<path>`, through Catbot's own doors: at
+// home as Catbot's own pages are, and from a paired device with its key, so Studio works from
+// the phone and the work PC too. The engine gets its key with every request, and never a
+// device's key or cookies.
+
+/// The most a request to an engine may carry.
+const MOST_BODY: usize = 64 * 1024 * 1024;
+
+/// Headers that belong to one hop, not the whole way.
+fn hop_only(name: &str) -> bool {
+    matches!(name, "connection" | "keep-alive" | "transfer-encoding" | "upgrade" | "te" | "trailer" | "proxy-authorization" | "proxy-authenticate" | "host" | "content-length")
+}
+
+/// `<any> /x/<id>/<path>`: passed to the expansion's engine.
+pub async fn pass_through(app: &Arc<App>, id: &str, rest: &[&str], req: axum::extract::Request) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    let refuse = |status: StatusCode, why: String| (status, [(axum::http::header::CONTENT_TYPE, "application/json")], json!({ "error": why }).to_string()).into_response();
+    let Some(known) = KNOWN.iter().find(|k| k.id == id) else {
+        return refuse(StatusCode::NOT_FOUND, format!("Catbot doesn't know an expansion called \"{id}\""));
+    };
+    let Some(engine) = engine(app, id).filter(|e| e.state == "running") else {
+        let why = if installed(app).contains_key(id) { format!("{}'s engine isn't running; Settings › Expansions says why", known.name) } else { format!("{} isn't installed", known.name) };
+        return refuse(StatusCode::SERVICE_UNAVAILABLE, why);
+    };
+    let (parts, body) = req.into_parts();
+    let mut url = format!("http://127.0.0.1:{}/{}", engine.port, rest.join("/"));
+    if let Some(query) = parts.uri.query() {
+        url.push('?');
+        url.push_str(query);
+    }
+    let body = match axum::body::to_bytes(body, MOST_BODY).await {
+        Ok(body) => body,
+        Err(_) => return refuse(StatusCode::PAYLOAD_TOO_LARGE, "that's too big to pass on (64 MB at most)".into()),
+    };
+    let mut ask = crate::http::client().request(parts.method.clone(), &url).timeout(std::time::Duration::from_secs(600));
+    for (name, value) in &parts.headers {
+        let lower = name.as_str();
+        if hop_only(lower) || matches!(lower, "authorization" | "cookie" | "origin" | "referer") || lower == plug::KEY_HEADER {
+            continue;
+        }
+        ask = ask.header(name, value);
+    }
+    // Who's asking, and where the engine's pages live, so it can make its own links.
+    let away = parts.extensions.get::<super::remote::Away>().map(|a| a.0.clone());
+    ask = ask.header(plug::KEY_HEADER, &engine.key).header(plug::PREFIX_HEADER, format!("/x/{id}")).header(plug::DEVICE_HEADER, away.as_deref().unwrap_or("home"));
+    let answer = match ask.body(body).send().await {
+        Ok(answer) => answer,
+        Err(e) => return refuse(StatusCode::BAD_GATEWAY, format!("{}'s engine didn't answer: {e}", known.name)),
+    };
+    let mut reply = axum::response::Response::builder().status(answer.status().as_u16());
+    for (name, value) in answer.headers() {
+        if !hop_only(name.as_str()) {
+            reply = reply.header(name.as_str(), value.as_bytes());
+        }
+    }
+    reply.body(axum::body::Body::from_stream(answer.bytes_stream())).unwrap_or_else(|_| refuse(StatusCode::BAD_GATEWAY, "the engine's answer couldn't be passed on".into()))
+}
+
 // ---- New versions, downloads and installs (stage E2) ------------------------------------------
 
 /// This computer, as an expansion's downloads name it: `linux-x86_64`, `windows-x86_64`.

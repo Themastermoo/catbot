@@ -40,6 +40,11 @@ pub mod engine {
     pub const CATBOT_VERSION: &str = "CATBOT_VERSION";
     /// Answered with 200 once the engine is ready. Catbot waits up to 20 seconds for it.
     pub const HEALTH: &str = "/health";
+    /// Requests to `/x/<id>/<path>` on Catbot come to the engine as `/<path>` (expansion stage
+    /// E4), with these two headers added: where the engine's pages live in Catbot (`/x/<id>`), so
+    /// it can make its own links, and who asked ("home", or a paired device's name).
+    pub const PREFIX_HEADER: &str = "x-catbot-prefix";
+    pub const DEVICE_HEADER: &str = "x-catbot-device";
 }
 
 /// What an expansion says about itself.

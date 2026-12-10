@@ -16,7 +16,7 @@
 //! (departments and the team map), channels, the task board, automations, archived bots, the
 //! Chief, pages, email, skills, hand-offs, pets, and home setup (computers, connected apps,
 //! Composio, ComfyUI, Blender, the move from Grok Bot), and the audit log (stage 36.5). Keys still come back only as their last
-//! four. Home-only still: pairing and removing devices, updates, a computer's live screen (its
+//! four. Expansions (stage E1 on) and their pages at `/x/<id>/` (E4) come through too. Home-only still: pairing and removing devices, updates, a computer's live screen (its
 //! page can't carry a device's key), and anything the reference server answers.
 
 use std::sync::Arc;
@@ -168,6 +168,8 @@ fn home_too(segments: &[&str], method: &Method) -> bool {
         ["api", "handoffs" | "pets"] => method == Method::GET || method == Method::PUT,
         ["api", "channels"] => method == Method::POST,
         ["api", "teams", "preview" | "import" | "export"] => method == Method::POST,
+        // An expansion's pages and routes, with the device's key (stage E4).
+        ["x", ..] => true,
         _ => false,
     }
 }

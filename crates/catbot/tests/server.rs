@@ -6017,6 +6017,23 @@ async fn an_installed_expansion_s_engine_runs_beside_catbot_behind_its_key() {
     assert_eq!(client.get(&health).send().await.unwrap().status(), 401);
     assert_eq!(client.get(&health).header("x-catbot-expansion-key", &engine.key).send().await.unwrap().status(), 200);
 
+    // Its pages and routes through Catbot's doors (stage E4): the path and the question as
+    // asked, its key added, and nothing of the device's.
+    let (status, asked) = s.call("POST", "/x/studio/projects/new?kind=battle", Some(json!({ "name": "Round one" }))).await;
+    assert_eq!(status, 200, "{asked}");
+    assert_eq!((asked["method"].as_str(), asked["path"].as_str()), (Some("POST"), Some("/projects/new?kind=battle")));
+    assert_eq!(serde_json::from_str::<Value>(asked["body"].as_str().unwrap()).unwrap()["name"], "Round one");
+    assert_eq!((asked["headers"]["x-catbot-prefix"].as_str(), asked["headers"]["x-catbot-device"].as_str()), (Some("/x/studio"), Some("home")));
+    let (_, pairing) = s.call("POST", "/api/devices/pairing", None).await;
+    let (_, paired) = s.away(None, "POST", "/api/pair", Some(json!({ "code": pairing["pairing"]["code"], "name": "Moo's phone" }))).await;
+    let device_key = paired["key"].as_str().unwrap().to_string();
+    let (status, asked) = s.away(Some(&device_key), "GET", "/x/studio/", None).await;
+    assert_eq!((status, asked["path"].as_str(), asked["headers"]["x-catbot-device"].as_str()), (200, Some("/"), Some("Moo's phone")), "{asked}");
+    assert!(asked["headers"]["authorization"].is_null(), "the device's key stays with Catbot: {asked}");
+    assert_eq!(s.away(None, "GET", "/x/studio/", None).await.0, 401, "not without a paired device's key");
+    let (status, nobody) = s.call("GET", "/x/nothing/", None).await;
+    assert_eq!(status, 404, "{nobody}");
+
     // It stops: started again, behind a new key.
     let _ = client.get(format!("http://127.0.0.1:{}/crash", engine.port)).header("x-catbot-expansion-key", &engine.key).send().await;
     until_engine("restarting").await;
@@ -6025,8 +6042,11 @@ async fn an_installed_expansion_s_engine_runs_beside_catbot_behind_its_key() {
     assert_ne!(again.key, engine.key);
     assert_eq!(std::fs::read_to_string(studio.join("data/started.txt")).unwrap().lines().count(), 2);
 
-    // Removed: its engine stops.
+    // Removed: its engine stops, and its pages say so.
     s.call("DELETE", "/api/expansions/studio", None).await;
+    let (status, gone) = s.call("GET", "/x/studio/", None).await;
+    assert_eq!(status, 503, "{gone}");
+    assert!(gone["error"].as_str().unwrap().contains("isn't installed"));
     assert!(server::expansions::engine(&s.app, "studio").is_none());
     let mut closed = false;
     for _ in 0..50 {

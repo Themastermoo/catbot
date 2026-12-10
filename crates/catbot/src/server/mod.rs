@@ -457,6 +457,12 @@ async fn dispatch(State(app): State<Arc<App>>, req: Request) -> Response {
     let method = req.method().clone();
     let segments: Vec<&str> = path.trim_start_matches('/').split('/').collect();
     match segments.as_slice() {
+        // An expansion's own pages and routes, passed to its engine (stage E4).
+        ["x", id, rest @ ..] => {
+            let (id, rest): (String, Vec<String>) = (id.to_string(), rest.iter().map(|s| s.to_string()).collect());
+            let rest: Vec<&str> = rest.iter().map(String::as_str).collect();
+            expansions::pass_through(&app, &id, &rest, req).await
+        }
         ["api", "events"] if method == Method::GET => events::events(app, req, events::Door::Home).await,
         ["api", "memory", rest @ ..] if method == Method::GET => respond(memory::route(&app, rest, &req)),
         ["api", "attachments", id] if method == Method::GET => attachments::serve(&app, id).await,
