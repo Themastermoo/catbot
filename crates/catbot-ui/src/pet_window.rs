@@ -162,7 +162,9 @@ fn window_config() -> Config {
     #[cfg(windows)]
     {
         use dioxus::desktop::tao::platform::windows::WindowBuilderExtWindows;
-        window = window.with_skip_taskbar(true);
+        // No shadow: it gives the window a Windows 11 frame, a rounded white box behind the pet
+        // (stage 37.3).
+        window = window.with_skip_taskbar(true).with_undecorated_shadow(false);
     }
     Config::new()
         .with_window(window)
@@ -407,6 +409,30 @@ fn span(desktop: &dioxus::desktop::DesktopContext) -> f64 {
 }
 
 /// Sets the window's size, its limits moving with it.
+/// Windows: makes a pet's window see-through again (stage 37.3). tao does it once when the window
+/// opens, and Windows can drop it when the screen's drawing restarts (locking the PC, a remote
+/// session, a change of display), leaving a white box behind the pet. So it's done again now and
+/// then. And the corners aren't rounded: Windows 11 rounds a window's backing.
+#[cfg(windows)]
+fn keep_see_through(desktop: &dioxus::desktop::DesktopContext) {
+    use dioxus::desktop::tao::platform::windows::WindowExtWindows;
+    use windows_sys::Win32::Graphics::Dwm::{
+        DWM_BB_BLURREGION, DWM_BB_ENABLE, DWM_BLURBEHIND, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND, DwmEnableBlurBehindWindow, DwmSetWindowAttribute,
+    };
+    use windows_sys::Win32::Graphics::Gdi::{CreateRectRgn, DeleteObject};
+    let hwnd = desktop.window.hwnd() as windows_sys::Win32::Foundation::HWND;
+    // SAFETY: the window is this pet's own and open; the region is made here and freed here.
+    unsafe {
+        // An empty region, as tao uses: nothing blurred, all see-through.
+        let region = CreateRectRgn(0, 0, -1, -1);
+        let behind = DWM_BLURBEHIND { dwFlags: DWM_BB_ENABLE | DWM_BB_BLURREGION, fEnable: 1, hRgnBlur: region, fTransitionOnMaximized: 0 };
+        let _ = DwmEnableBlurBehindWindow(hwnd, &behind);
+        let _ = DeleteObject(region);
+        let corners = DWMWCP_DONOTROUND;
+        let _ = DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE as u32, &corners as *const i32 as *const _, 4);
+    }
+}
+
 fn resize(desktop: &dioxus::desktop::DesktopContext, size: (f64, f64)) {
     let window = &desktop.window;
     let size = LogicalSize::new(size.0, size.1);
@@ -451,16 +477,23 @@ fn Pet(pet: PetInfo, index: usize) -> Element {
 
     // On Windows a see-through web view can paint white until its window is first resized
     // (stage 36.6: a white square behind the pet at work); one nudge after it opens settles it.
+    // The white came back later (stage 37.3), so the window is made see-through again every few
+    // seconds too.
     #[cfg(windows)]
     {
         let nudged = desktop.clone();
         use_future(move || {
             let nudged = nudged.clone();
             async move {
+                keep_see_through(&nudged);
                 tokio::time::sleep(Duration::from_millis(400)).await;
                 resize(&nudged, (PET.0 + 1.0, PET.1 + 1.0));
                 tokio::time::sleep(Duration::from_millis(60)).await;
                 resize(&nudged, PET);
+                loop {
+                    keep_see_through(&nudged);
+                    tokio::time::sleep(Duration::from_secs(3)).await;
+                }
             }
         });
     }
