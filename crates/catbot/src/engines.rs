@@ -335,6 +335,10 @@ const fn local(id: &'static str, name: &'static str, url: &'static str, key_page
     Engine { id, name, kind: Kind::Api, url, needs_key: false, key_page, ..BLANK }
 }
 
+/// The start of the names of Catbot's copies of Ollama's models, each with room for a longer
+/// chat (stage 37.1, `server::local_ai::room`). They're Catbot's own, so pickers leave them out.
+pub const ROOMY: &str = "catbot/";
+
 /// Every engine, in the order the picker shows them.
 pub const ALL: &[Engine] = &[
     Engine {

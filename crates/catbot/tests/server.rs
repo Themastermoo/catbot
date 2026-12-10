@@ -6503,6 +6503,114 @@ async fn ollama_is_offered_started_and_its_models_got_and_removed() {
     assert!(!after["ollama"]["models"].as_array().unwrap().iter().any(|m| m["name"] == "llama3.1:8b"));
 }
 
+/// A stand-in for Ollama for stage 37.1: one model, which says how big it is, copies made with
+/// `/api/create`, and chats that note which model they were sent to.
+#[derive(Clone, Default)]
+struct Roomy {
+    models: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    created: std::sync::Arc<std::sync::Mutex<Vec<Value>>>,
+    asked: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    removed: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+}
+
+fn roomy_ollama(seen: Roomy) -> Router {
+    use axum::{Json, extract::State, routing::delete};
+    let tags = |State(r): State<Roomy>| async move {
+        let list: Vec<Value> = r.models.lock().unwrap().iter().map(|n| json!({ "name": n, "digest": "d1", "size": 5_000_000_000u64, "details": {} })).collect();
+        Json(json!({ "models": list }))
+    };
+    let models = |State(r): State<Roomy>| async move {
+        Json(json!({ "data": r.models.lock().unwrap().iter().map(|n| json!({ "id": n })).collect::<Vec<_>>() }))
+    };
+    let show = |Json(_): Json<Value>| async move {
+        Json(json!({ "capabilities": ["completion", "tools"], "model_info": {
+            "general.architecture": "qwen3", "qwen3.context_length": 40960, "qwen3.block_count": 36,
+            "qwen3.attention.head_count": 32, "qwen3.attention.head_count_kv": 8, "qwen3.embedding_length": 4096,
+        } }))
+    };
+    let create = |State(r): State<Roomy>, Json(b): Json<Value>| async move {
+        let name = b["model"].as_str().unwrap_or_default().to_string();
+        let mut models = r.models.lock().unwrap();
+        if !models.contains(&name) {
+            models.push(name);
+        }
+        r.created.lock().unwrap().push(b);
+        Json(json!({ "status": "success" }))
+    };
+    let remove = |State(r): State<Roomy>, Json(b): Json<Value>| async move {
+        let name = b["model"].as_str().unwrap_or_default().to_string();
+        r.models.lock().unwrap().retain(|n| *n != name);
+        r.removed.lock().unwrap().push(name);
+        Json(json!({}))
+    };
+    let chat = |State(r): State<Roomy>, Json(b): Json<Value>| async move {
+        r.asked.lock().unwrap().push(b["model"].as_str().unwrap_or_default().to_string());
+        Response::builder()
+            .header("content-type", "text/event-stream")
+            .body(Body::from("data: {\"choices\":[{\"delta\":{\"content\":\"roomy reply\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"))
+            .unwrap()
+    };
+    Router::new()
+        .route("/api/version", get(|| async { Json(json!({ "version": "0.33.0" })) }))
+        .route("/api/tags", get(tags))
+        .route("/api/show", post(show))
+        .route("/api/create", post(create))
+        .route("/api/delete", delete(remove))
+        .route("/v1/models", get(models))
+        .route("/v1/chat/completions", post(chat))
+        .with_state(seen)
+}
+
+#[tokio::test]
+async fn an_ollama_bot_gets_a_copy_of_its_model_with_room_for_a_longer_chat() {
+    let s = setup().await;
+    let seen = Roomy::default();
+    seen.models.lock().unwrap().push("qwen3:8b".into());
+    let ollama = listen(roomy_ollama(seen.clone())).await;
+    s.app.with_store(|store| store.set_engine_key("ollama", "", Some(&format!("http://{ollama}/v1"))));
+    let mut events = s.events().await;
+    until(&mut events, "hello", |f| f["kind"] == "hello").await;
+
+    // Auto: the room the model gets (what fits this computer's card; 16384 with none found).
+    let (_, local) = s.call("GET", "/api/local-ai", None).await;
+    assert!(local["room"]["size"].is_null(), "{local}");
+    let auto = local["ollama"]["models"][0]["room"].as_u64().unwrap();
+    assert!((8192..=40960).contains(&auto), "{local}");
+
+    // A turn goes to Catbot's copy, made once with that room.
+    let (_, bot) = s.call("POST", "/api/bots", Some(json!({ "name": "Q" }))).await;
+    let path = format!("/api/bots/{}", bot["bot"]["id"].as_str().unwrap());
+    let selection = json!({ "modelSelection": { "instanceId": "ollama", "model": "qwen3:8b" } });
+    assert_eq!(s.call("PATCH", &path, Some(selection)).await.0, 200);
+    for _ in 0..2 {
+        s.call("POST", &format!("{path}/messages"), Some(json!({ "text": "Say hello" }))).await;
+        let done = until(&mut events, "turn.completed", |f| runtime(f, "turn.completed")).await;
+        assert_eq!(done["event"]["ok"], true, "{done}");
+    }
+    assert_eq!(*seen.asked.lock().unwrap(), vec!["catbot/qwen3-8b", "catbot/qwen3-8b"]);
+    assert_eq!(*seen.created.lock().unwrap(), vec![json!({ "model": "catbot/qwen3-8b", "from": "qwen3:8b", "parameters": { "num_ctx": auto }, "stream": false })]);
+
+    // The copy isn't shown among the models, nor offered in a bot's picker.
+    let (_, local) = s.call("GET", "/api/local-ai", None).await;
+    assert_eq!(local["ollama"]["models"].as_array().unwrap().len(), 1, "{local}");
+    let (_, picker) = s.call("GET", "/api/engines/ollama/models", None).await;
+    assert_eq!(picker["models"], json!(["qwen3:8b"]), "{picker}");
+
+    // A size chosen in Settings remakes the copy; never more than the model was made for.
+    assert_eq!(s.call("POST", "/api/local-ai/ollama/room", Some(json!({ "size": 1234 }))).await.0, 400);
+    let (status, chosen) = s.call("POST", "/api/local-ai/ollama/room", Some(json!({ "size": 65536 }))).await;
+    assert_eq!((status, chosen["room"]["size"].as_u64(), chosen["ollama"]["models"][0]["room"].as_u64()), (200, Some(65536), Some(40960)), "{chosen}");
+    s.call("POST", &format!("{path}/messages"), Some(json!({ "text": "Again" }))).await;
+    until(&mut events, "turn.completed", |f| runtime(f, "turn.completed")).await;
+    assert_eq!(seen.created.lock().unwrap().last().unwrap()["parameters"]["num_ctx"], 40960);
+    let (_, back) = s.call("POST", "/api/local-ai/ollama/room", Some(json!({ "size": null }))).await;
+    assert!(back["room"]["size"].is_null());
+
+    // Removing the model removes Catbot's copy too.
+    assert_eq!(s.call("POST", "/api/local-ai/ollama/remove", Some(json!({ "model": "qwen3:8b" }))).await.0, 200);
+    assert_eq!(*seen.removed.lock().unwrap(), vec!["qwen3:8b", "catbot/qwen3-8b"]);
+}
+
 /// A stand-in chat API that answers with each status in `plan` in turn (then 200s), saying
 /// "Hello from {name}." when it answers.
 fn flaky_api(name: &'static str, plan: std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<u16>>>) -> Router {

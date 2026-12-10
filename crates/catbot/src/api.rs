@@ -60,6 +60,11 @@ pub struct ApiTurn {
     pub effort: Option<String>,
 }
 
+/// Where a turn's model is sent under another name: a copy with room for a longer chat (an Ollama
+/// model, stage 37.1), and how many tokens it holds, found before the turn's first message.
+/// `None` from it sends the model as it is.
+pub type Room = std::pin::Pin<Box<dyn std::future::Future<Output = Option<(String, u64)>> + Send>>;
+
 /// What a bot on a chat API is told about working, after its own instructions.
 pub fn tool_guide(folder: &std::path::Path) -> String {
     format!(
@@ -72,17 +77,24 @@ pub fn tool_guide(folder: &std::path::Path) -> String {
 }
 
 /// Starts the turn; its events arrive on the returned `Running`.
-pub fn start(turn: ApiTurn) -> Running {
+pub fn start(turn: ApiTurn, room: Option<Room>) -> Running {
     let (tx, events) = mpsc::channel(256);
     let answers = Answerer::local();
-    let task = tokio::spawn(run(turn, tx, answers.clone()));
+    let task = tokio::spawn(run(turn, room, tx, answers.clone()));
     Running::in_process(events, task, answers)
 }
 
-async fn run(turn: ApiTurn, tx: mpsc::Sender<Event>, answers: Answerer) {
+async fn run(mut turn: ApiTurn, room: Option<Room>, tx: mpsc::Sender<Event>, answers: Answerer) {
     let started = std::time::Instant::now();
     let _ = tx.send(Event::Started { session_id: String::new(), model: Some(turn.model.clone()) }).await;
     let mut used = Used::default();
+    if let Some(room) = room
+        && let Some((copy, window)) = room.await
+    {
+        turn.model = copy;
+        used.window = Some(window);
+        let _ = tx.send(Event::Context { tokens: None, window: Some(window) }).await;
+    }
     let (ok, result) = match converse(&turn, &tx, &answers, &mut used).await {
         Ok(reply) => (true, Some(reply)),
         Err(message) => {
@@ -109,6 +121,8 @@ struct Used {
     cost: Option<f64>,
     /// The API turned `stream_options` away: don't ask again this turn.
     no_usage_option: bool,
+    /// How many tokens the model holds, where Catbot set it (stage 37.1).
+    window: Option<u64>,
 }
 
 /// Counts serialized JSON bytes without allocating intermediate strings.
@@ -201,7 +215,7 @@ async fn converse(turn: &ApiTurn, tx: &mpsc::Sender<Event>, answers: &Answerer, 
         account(used, &round, &messages);
         // How full the model's context was this round, for `/context` (stage 34.5).
         if let Some((tokens, _)) = round.usage {
-            let _ = tx.send(Event::Context { tokens: Some(tokens.input + tokens.cache_read), window: None }).await;
+            let _ = tx.send(Event::Context { tokens: Some(tokens.input + tokens.cache_read), window: used.window }).await;
         }
         if !round.text.trim().is_empty() {
             let _ = tx.send(Event::Text { text: round.text.clone() }).await;
@@ -571,7 +585,7 @@ pub async fn models(access: &Access) -> Result<Vec<String>, String> {
         .as_array()
         .map(|list| list.iter().filter_map(|m| m["id"].as_str().map(str::to_string)).collect())
         .unwrap_or_default();
-    ids.retain(|id| !not_chat.iter().any(|word| id.to_lowercase().contains(word)));
+    ids.retain(|id| !not_chat.iter().any(|word| id.to_lowercase().contains(word)) && !id.starts_with(crate::engines::ROOMY));
     ids.sort();
     Ok(ids)
 }

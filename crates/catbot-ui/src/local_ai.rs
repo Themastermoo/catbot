@@ -38,6 +38,11 @@ pub fn use_local_ai() -> (Signal<Option<Result<Value, String>>>, Signal<u32>) {
     (seen, checked)
 }
 
+/// A count of tokens, short: 8192 is "8k", 40960 "40k".
+pub fn tokens(n: u64) -> String {
+    if n >= 1024 { format!("{}k", n / 1024) } else { n.to_string() }
+}
+
 /// A size in bytes as GB, the way Ollama shows it.
 pub fn gb(bytes: u64) -> String {
     let gb = bytes as f64 / 1_000_000_000.0;
@@ -239,6 +244,17 @@ fn Models(one: Value, all: Value) -> Element {
             removing.set(None);
         });
     };
+    // How many tokens of chat each model holds (stage 37.1): Auto, or a size.
+    let room = all["room"]["size"].as_u64();
+    let sizes: Vec<u64> = all["room"]["sizes"].as_array().into_iter().flatten().filter_map(Value::as_u64).collect();
+    let mut set_room = move |size: Option<u64>| {
+        problem.set(None);
+        spawn(async move {
+            if let Err(err) = api::post("/api/local-ai/ollama/room", &json!({ "size": size })).await {
+                problem.set(Some(err));
+            }
+        });
+    };
     let mut get_typed = move |_: ()| {
         let name = typed.peek().trim().to_string();
         if !name.is_empty() {
@@ -258,6 +274,7 @@ fn Models(one: Value, all: Value) -> Element {
                     let size = m["size"].as_u64().map(gb).unwrap_or_default();
                     let detail = [m["parameters"].as_str(), m["quantization"].as_str()].into_iter().flatten().collect::<Vec<_>>().join(" · ");
                     let thinks = m["thinks"] == true;
+                    let holds = m["room"].as_u64().map(tokens);
                     let confirming = asked().as_deref() == Some(model.as_str());
                     let gone = removing().as_deref() == Some(model.as_str());
                     let (ask, yes) = (model.clone(), model.clone());
@@ -269,6 +286,7 @@ fn Models(one: Value, all: Value) -> Element {
                                     "{size}"
                                     if !detail.is_empty() { " · {detail}" }
                                     if thinks { " · thinks" }
+                                    if let Some(holds) = holds { " · remembers {holds}" }
                                 }
                             }
                             if gone {
@@ -310,6 +328,22 @@ fn Models(one: Value, all: Value) -> Element {
                             p { class: if failed { "mt-0.5 text-[12px] text-danger" } else { "mt-0.5 text-[12px] text-ink-tertiary" }, "{words}" }
                         }
                     }
+                }
+            }
+            if !sizes.is_empty() {
+                div { class: "mt-2 flex items-center gap-2", "data-ollama-room": true,
+                    span { class: "min-w-0 flex-1 text-[13px] text-ink", "Memory per chat" }
+                    select { class: "rounded-lg bg-raised px-2 py-1 text-[13px] text-ink ring-1 ring-ink/10 focus:outline-none", "aria-label": "Memory per chat",
+                        onchange: move |e| set_room(e.value().parse::<u64>().ok()),
+                        option { value: "auto", selected: room.is_none(), "Auto" }
+                        for size in sizes {
+                            option { value: "{size}", selected: room == Some(size), "{tokens(size)}" }
+                        }
+                    }
+                }
+                p { class: "text-[12px] text-ink-tertiary",
+                    "How much of a chat a model keeps in mind, in tokens. More lets a bot keep track of longer tasks. "
+                    "Auto gives each model as much as fits on your graphics card beside it; past that, it runs slower."
                 }
             }
             h4 { class: "mt-3 text-[12px] font-semibold text-ink-secondary", "Get a model" }
@@ -428,6 +462,11 @@ pub fn NewBotLocal(chosen: Signal<Option<(String, String)>>) -> Element {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn token_counts_are_short() {
+        assert_eq!((tokens(8192), tokens(40960), tokens(131072), tokens(500)), ("8k".into(), "40k".into(), "128k".into(), "500".into()));
+    }
 
     #[test]
     fn sizes_and_lines() {

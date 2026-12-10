@@ -912,7 +912,9 @@ fn start_api(app: &Arc<App>, bot: &Bot, thread: &str, codex: Option<std::path::P
     let roots = std::iter::once(bot.folder.clone()).chain(app.memory.clone()).chain(codex).collect();
     let workspace = crate::tools::Workspace { folder: bot.folder.clone(), roots, mode: bot.mode, catbot: tools.map(|t| (t.access.clone(), t.tools.clone())) };
     let effort = bot.effort.clone().filter(|e| engines::effort_levels(engine, &model).is_some_and(|l| l.contains(&e.as_str())));
-    Ok(api::start(api::ApiTurn { engine, access, model, system, history, pictures, workspace, effort }))
+    // An Ollama model goes as Catbot's copy with room for a longer chat (stage 37.1).
+    let room = (engine.id == "ollama").then(|| Box::pin(super::local_ai::room(app.clone(), model.clone())) as api::Room);
+    Ok(api::start(api::ApiTurn { engine, access, model, system, history, pictures, workspace, effort }, room))
 }
 
 /// Starts a turn on an agent program: the program found on this computer, the session to carry

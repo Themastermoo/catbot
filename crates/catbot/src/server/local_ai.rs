@@ -15,8 +15,19 @@
 //! - `POST /api/local-ai/ollama/pull {model}`, `DELETE /api/local-ai/ollama/pull?model=`:
 //!   gets a model (with `local-ai` frames for progress), or stops getting it.
 //! - `POST /api/local-ai/ollama/remove {model}`: removes one.
+//! - `POST /api/local-ai/ollama/room {size}`: how many tokens of chat each model holds; `null`
+//!   is Auto.
 //!
 //! The rest of the time an engine on this computer is like any other (`engines.rs`).
+//!
+//! **Room for a longer chat (stage 37.1).** On a graphics card under 24 GB, Ollama gives a model
+//! only 4096 tokens unless asked, and the OpenAI-style address Catbot talks to can't ask. A
+//! bot's instructions and tools can fill most of that, and Ollama quietly drops the start of what
+//! doesn't fit, so a model loses its task. So an Ollama bot's turn goes to Catbot's own copy of
+//! its model (`catbot/<model>`, sharing the model's files), made with more room. Moo's choices
+//! (2026-12-10): a copy, so other programs and Ollama's own settings are untouched and no
+//! password is needed; and Auto, the most that fits on the graphics card beside the model, with
+//! a choice of size in Settings.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -88,10 +99,13 @@ fn program(id: &str) -> Option<std::path::PathBuf> {
     engines::find_program(name).or_else(|| also.into_iter().find(|p| p.is_file()))
 }
 
-/// Cached `(model_name, digest) -> thinks` so discovery doesn't hammer `/api/show` on every refresh.
-static THINK_CACHE: OnceLock<Mutex<HashMap<(String, String), bool>>> = OnceLock::new();
+/// Cached `(model_name, digest) -> (thinks, facts)` so discovery doesn't hammer `/api/show` on
+/// every refresh.
+static THINK_CACHE: OnceLock<Mutex<Looked>> = OnceLock::new();
+/// What `/api/show` said of each `(model, digest)`.
+type Looked = HashMap<(String, String), (bool, Facts)>;
 
-fn think_cache() -> &'static Mutex<HashMap<(String, String), bool>> {
+fn think_cache() -> &'static Mutex<Looked> {
     THINK_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
@@ -109,7 +123,14 @@ async fn look(app: &App, id: &str) -> Value {
             Ok(answer) => answer.json().await.unwrap_or(Value::Null),
             Err(_) => Value::Null,
         };
-        let raw_models: Vec<Value> = tags["models"].as_array().cloned().unwrap_or_default();
+        // Catbot's own copies (stage 37.1) aren't shown: each is its model, with more room.
+        let raw_models: Vec<Value> = tags["models"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|m| !m["name"].as_str().unwrap_or_default().starts_with(engines::ROOMY))
+            .cloned()
+            .collect();
         // Probe uncached models concurrently; reuse cached capability when `(name, digest)` matches.
         let lookups = raw_models.iter().map(|m| {
             let base = base.clone();
@@ -117,30 +138,31 @@ async fn look(app: &App, id: &str) -> Value {
             let digest = m["digest"].as_str().unwrap_or_default().to_string();
             async move {
                 if !digest.is_empty()
-                    && let Some(&cached) = think_cache().lock().unwrap_or_else(|e| e.into_inner()).get(&(name.clone(), digest.clone()))
+                    && let Some(&(thinks, facts)) = think_cache().lock().unwrap_or_else(|e| e.into_inner()).get(&(name.clone(), digest.clone()))
                 {
-                    return (name, cached);
+                    return (name, thinks, facts);
                 }
                 let shown: Value = match http.post(format!("{base}/api/show")).timeout(quick).json(&json!({ "model": name })).send().await {
                     Ok(answer) => answer.json().await.unwrap_or(Value::Null),
                     Err(_) => Value::Null,
                 };
                 let thinks = shown["capabilities"].as_array().is_some_and(|c| c.iter().any(|x| x == "thinking"));
+                let facts = facts(&shown);
                 if !digest.is_empty() && !shown.is_null() {
                     let mut cache = think_cache().lock().unwrap_or_else(|e| e.into_inner());
                     if cache.len() > 256 {
                         cache.clear();
                     }
-                    cache.insert((name.clone(), digest), thinks);
+                    cache.insert((name.clone(), digest), (thinks, facts));
                 }
-                (name, thinks)
+                (name, thinks, facts)
             }
         });
-        let thinkers: Vec<(String, bool)> = futures_util::future::join_all(lookups).await;
+        let found: Vec<(String, bool, Facts)> = futures_util::future::join_all(lookups).await;
         let models: Vec<Value> = raw_models
             .iter()
-            .zip(thinkers.iter())
-            .map(|(m, (name, thinks))| {
+            .zip(found.iter())
+            .map(|(m, (name, thinks, facts))| {
                 json!({
                     "name": name,
                     "size": m["size"],
@@ -148,10 +170,12 @@ async fn look(app: &App, id: &str) -> Value {
                     "quantization": m["details"]["quantization_level"],
                     "family": m["details"]["family"],
                     "thinks": thinks,
+                    "most": facts.most,
+                    "perToken": facts.per_token,
                 })
             })
             .collect();
-        engines::note_thinkers(thinkers);
+        engines::note_thinkers(found.into_iter().map(|(name, thinks, _)| (name, thinks)).collect::<Vec<_>>());
         json!({ "running": true, "version": version["version"], "models": models })
     } else {
         let Ok(answer) = http.get(format!("{base}/v1/models")).timeout(quick).send().await else {
@@ -359,6 +383,123 @@ fn start(id: &str) -> Result<String, String> {
     Ok(program.display().to_string())
 }
 
+// ---- Room for a longer chat (stage 37.1) -------------------------------------------------------
+
+/// The setting: how many tokens of chat each Ollama model holds, or Auto when it isn't set.
+const ROOM: &str = "ollama_context";
+/// The sizes that can be chosen, in tokens; Auto picks from them too.
+pub const SIZES: [u64; 5] = [8192, 16384, 32768, 65536, 131072];
+/// What Ollama gives a model when not asked, on a graphics card under 24 GB.
+const OLLAMA_GIVES: u64 = 4096;
+
+/// What a model says of itself that sizes its chat: the most tokens it was made for, and the
+/// bytes its memory of the chat takes per token (at Ollama's usual 16 bits).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Facts {
+    pub most: Option<u64>,
+    pub per_token: Option<u64>,
+}
+
+/// Reads them from what `/api/show` says (`model_info`, keyed by the model's architecture).
+pub fn facts(shown: &Value) -> Facts {
+    let info = &shown["model_info"];
+    let arch = info["general.architecture"].as_str().unwrap_or_default();
+    let n = |key: &str| info[format!("{arch}.{key}")].as_u64().filter(|n| *n > 0);
+    let heads = n("attention.head_count");
+    // Where a model lists heads per layer, the count of query heads stands in (more, not less).
+    let kv_heads = n("attention.head_count_kv").or(heads);
+    let width = n("embedding_length").zip(heads).map(|(e, h)| e / h);
+    let (keys, values) = (n("attention.key_length").or(width), n("attention.value_length").or(width));
+    let per_token = match (n("block_count"), kv_heads, keys, values) {
+        (Some(layers), Some(kv), Some(k), Some(v)) => Some(layers * kv * (k + v) * 2),
+        _ => None,
+    };
+    Facts { most: n("context_length"), per_token }
+}
+
+/// Auto: the most of `SIZES` whose memory fits on a graphics card of `gpu` GB beside a model of
+/// `bytes` (with a tenth of the card and three quarters of a GB kept free), never less than the
+/// smallest, and never more than the model was made for. With no card or facts to go by, 16384.
+pub fn auto_room(bytes: u64, facts: Facts, gpu: Option<f64>) -> u64 {
+    let pick = match (gpu, facts.per_token) {
+        (Some(gpu), Some(per_token)) => {
+            let gib = 1024f64.powi(3);
+            let free = gpu * gib * 0.9 - bytes as f64 - 0.75 * gib;
+            SIZES.iter().rev().find(|&&n| (n * per_token) as f64 <= free).copied().unwrap_or(SIZES[0])
+        }
+        _ => 16384,
+    };
+    facts.most.map_or(pick, |most| pick.min(most))
+}
+
+/// The size chosen in Settings, or `None` for Auto.
+fn chosen_size(app: &App) -> Option<u64> {
+    app.with_store(|store| store.setting(ROOM)).flatten().and_then(|v| v.as_u64())
+}
+
+/// The size a model gets: the one chosen (no more than it was made for), else Auto's.
+pub fn size_for(chosen: Option<u64>, auto: u64, facts: Facts) -> u64 {
+    match chosen {
+        Some(n) => facts.most.map_or(n, |most| n.min(most)),
+        None => auto,
+    }
+}
+
+/// The name of Catbot's copy of a model: `catbot/` and the model's name with `:` and `/` as `-`.
+pub fn copy_name(model: &str) -> String {
+    format!("{}{}", engines::ROOMY, model.replace([':', '/'], "-"))
+}
+
+/// Copies already made since Catbot started: (Ollama's address, model, its digest, size).
+static MADE: Mutex<Vec<(String, String, String, u64)>> = Mutex::new(Vec::new());
+
+/// The copy of an Ollama model to send a turn to, and how many tokens it holds, making (or
+/// remaking) it when the size or the model has changed since. `None`, and the model is sent as
+/// it is, where Ollama can't say what it is, it isn't bigger than Ollama's own, or the copy
+/// can't be made.
+pub async fn room(app: Arc<App>, model: String) -> Option<(String, u64)> {
+    let base = base(&app, "ollama");
+    let http = crate::http::client();
+    let quick = Duration::from_secs(5);
+    let tags: Value = http.get(format!("{base}/api/tags")).timeout(quick).send().await.ok()?.json().await.ok()?;
+    let listed = tags["models"].as_array()?.iter().find(|m| {
+        let name = m["name"].as_str().unwrap_or_default();
+        name == model || name.strip_suffix(":latest") == Some(model.as_str())
+    })?;
+    let digest = listed["digest"].as_str().unwrap_or_default().to_string();
+    let answer = http.post(format!("{base}/api/show")).timeout(quick).json(&json!({ "model": model })).send().await.ok()?;
+    if !answer.status().is_success() {
+        return None;
+    }
+    let shown: Value = answer.json().await.ok()?;
+    let facts = facts(&shown);
+    let (gpu, _) = cached_memory().await;
+    let size = size_for(chosen_size(&app), auto_room(listed["size"].as_u64().unwrap_or(0), facts, gpu), facts);
+    if size <= OLLAMA_GIVES {
+        return None;
+    }
+    let copy = copy_name(&model);
+    let key = (base.clone(), model.clone(), digest, size);
+    if MADE.lock().unwrap_or_else(|e| e.into_inner()).contains(&key) {
+        return Some((copy, size));
+    }
+    let made = http
+        .post(format!("{base}/api/create"))
+        .timeout(Duration::from_secs(120))
+        .json(&json!({ "model": copy, "from": model, "parameters": { "num_ctx": size }, "stream": false }))
+        .send()
+        .await
+        .ok()?;
+    if !made.status().is_success() {
+        eprintln!("catbot: Ollama couldn't make {copy} from {model}; sending {model} as it is");
+        return None;
+    }
+    let mut all = MADE.lock().unwrap_or_else(|e| e.into_inner());
+    all.retain(|(b, m, _, _)| !(b == &key.0 && m == &key.1));
+    all.push(key);
+    Some((copy, size))
+}
+
 // ---- Routes ------------------------------------------------------------------------------------
 
 async fn shown(app: &App) -> Value {
@@ -371,12 +512,20 @@ async fn shown(app: &App) -> Value {
         seen["url"] = json!(base(app, id));
         seen
     };
-    let ollama = one("ollama", ollama);
+    let mut ollama = one("ollama", ollama);
+    let setting = chosen_size(app);
+    if let Some(models) = ollama["models"].as_array_mut() {
+        for m in models {
+            let facts = Facts { most: m["most"].as_u64(), per_token: m["perToken"].as_u64() };
+            m["room"] = json!(size_for(setting, auto_room(m["size"].as_u64().unwrap_or(0), facts, gpu), facts));
+        }
+    }
     let have: Vec<String> = ollama["models"].as_array().into_iter().flatten().filter_map(|m| m["name"].as_str().map(str::to_string)).collect();
     json!({
         "ollama": ollama,
         "lmstudio": one("lmstudio", lmstudio),
         "memory": { "gpu": gpu, "ram": ram },
+        "room": { "size": setting, "sizes": SIZES },
         "suggested": SUGGESTED.iter().map(|(name, about, need)| json!({
             "name": name, "about": about, "needs": need, "fit": fit(*need, gpu, ram),
             "have": have.iter().any(|h| h == name),
@@ -394,7 +543,7 @@ pub async fn route(app: &Arc<App>, method: &axum::http::Method, rest: &[&str], q
     use axum::http::Method;
     match (method, rest) {
         (&Method::GET, []) => Ok((StatusCode::OK, shown(app).await)),
-        (_, [_, "start" | "use"] | ["ollama", "pull" | "remove"]) if !at_home => Err((StatusCode::FORBIDDEN, "AI on this computer is managed at home".into())),
+        (_, [_, "start" | "use"] | ["ollama", "pull" | "remove" | "room"]) if !at_home => Err((StatusCode::FORBIDDEN, "AI on this computer is managed at home".into())),
         (&Method::POST, [id, "use"]) => {
             engine(id)?;
             add(app, id)?;
@@ -437,8 +586,27 @@ pub async fn route(app: &Arc<App>, method: &axum::http::Method, rest: &[&str], q
                 let said: Value = answer.json().await.unwrap_or(Value::Null);
                 return Err((StatusCode::BAD_GATEWAY, said["error"].as_str().unwrap_or("Ollama couldn't remove it").to_string()));
             }
+            // Catbot's copy of it goes too; it only shares the model's files.
+            let _ = crate::http::client()
+                .delete(format!("{}/api/delete", base(app, "ollama")))
+                .timeout(Duration::from_secs(30))
+                .json(&json!({ "model": copy_name(&model) }))
+                .send()
+                .await;
             app.hub.send(json!({ "kind": "local-ai" }));
             app.hub.send(json!({ "kind": "engines" }));
+            Ok((StatusCode::OK, shown(app).await))
+        }
+        (&Method::POST, ["ollama", "room"]) => {
+            let size = match &body["size"] {
+                Value::Null => Value::Null,
+                n => match n.as_u64().filter(|n| SIZES.contains(n)) {
+                    Some(n) => json!(n),
+                    None => return Err(bad("the room is Auto (null) or one of 8192, 16384, 32768, 65536, 131072 tokens")),
+                },
+            };
+            app.try_store(|store| store.set_setting(ROOM, &size)).map_err(fail)?;
+            app.hub.send(json!({ "kind": "local-ai" }));
             Ok((StatusCode::OK, shown(app).await))
         }
         _ => Err((StatusCode::NOT_FOUND, "local AI doesn't do that".into())),
@@ -456,6 +624,33 @@ mod tests {
         assert_eq!(fit(40.0, Some(8.0), Some(32.0)), "too big");
         assert_eq!(fit(6.0, None, Some(16.0)), "slow");
         assert_eq!(fit(6.0, None, None), "unknown");
+    }
+
+    #[test]
+    fn a_model_gets_the_room_that_fits_beside_it() {
+        // Like Qwen3 8B: 36 layers, 8 of 32 heads keep memory, 128 wide: 144 KiB a token.
+        let shown = json!({ "model_info": {
+            "general.architecture": "qwen3", "qwen3.context_length": 40960, "qwen3.block_count": 36,
+            "qwen3.attention.head_count": 32, "qwen3.attention.head_count_kv": 8, "qwen3.embedding_length": 4096,
+        } });
+        let qwen = facts(&shown);
+        assert_eq!(qwen, Facts { most: Some(40960), per_token: Some(36 * 8 * 256 * 2) });
+        let gb = 1_000_000_000u64;
+        // 4 GB of model on an 8 GB card leaves room for 16384 (2.25 GiB), not 32768 (4.5 GiB);
+        // 5 GB, only for 8192.
+        assert_eq!(auto_room(4 * gb, qwen, Some(8.0)), 16384);
+        assert_eq!(auto_room(5 * gb, qwen, Some(8.0)), 8192);
+        // A model that fills the card still gets the smallest; a big card, no more than it was made for.
+        assert_eq!(auto_room(8 * gb, qwen, Some(8.0)), 8192);
+        assert_eq!(auto_room(5 * gb, qwen, Some(48.0)), 40960);
+        // Nothing to go by: 16384, or less where the model was made for less.
+        assert_eq!(auto_room(5 * gb, Facts::default(), None), 16384);
+        assert_eq!(auto_room(5 * gb, Facts { most: Some(8192), per_token: None }, Some(8.0)), 8192);
+        // A size chosen in Settings, no more than the model was made for.
+        assert_eq!(size_for(Some(65536), 16384, qwen), 40960);
+        assert_eq!(size_for(Some(8192), 16384, qwen), 8192);
+        assert_eq!(size_for(None, 16384, qwen), 16384);
+        assert_eq!(copy_name("hf.co/someone/model:Q4_K_M"), "catbot/hf.co-someone-model-Q4_K_M");
     }
 
     #[test]
