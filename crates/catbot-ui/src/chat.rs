@@ -1939,10 +1939,12 @@ fn Row(
                 "brief" => "Daily brief",
                 "trigger" => "Trigger",
                 "board" => "Task board",
+                // An expansion's own message to the bot, by its name (stage E4b).
+                f if f.starts_with("expansion:") => &f["expansion:".len()..],
                 _ => "Catbot",
             };
-            // The Chief's notes are for the Chief; a trigger's or a board item's are for whichever bot it starts.
-            let whom = if matches!(from.as_str(), "trigger" | "board") { "" } else { " · for the Chief" };
+            // The Chief's notes are for the Chief; a trigger's, a board item's or an expansion's are for whichever bot it starts.
+            let whom = if matches!(from.as_str(), "trigger" | "board") || from.starts_with("expansion:") { "" } else { " · for the Chief" };
             rsx! {
                 div { class: "flex w-full justify-start", "data-from-catbot": "{from}",
                     div { class: "flex w-full max-w-[min(var(--chat-prose-max),var(--chat-card-pct))] flex-col gap-1 rounded-xl border border-dashed border-hairline/60 px-3 py-2.5 text-[13px]", title: "{full_time}",

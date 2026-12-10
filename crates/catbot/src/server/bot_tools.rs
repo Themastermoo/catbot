@@ -46,6 +46,8 @@ pub fn tools_for(app: &App, bot_id: &str) -> Vec<Value> {
     tools.extend(super::comfyui::tools_for(app, bot_id));
     tools.extend(super::computers::tools_for(app, bot_id));
     tools.extend(super::secrets::tools_for(app, bot_id));
+    // The running expansions' tools (stage E4b).
+    tools.extend(super::expansions::tools_for(app, bot_id));
     tools
 }
 
@@ -106,6 +108,7 @@ pub async fn route(app: &Arc<App>, call: bool, req: Request) -> Answer {
         _ if name.starts_with("mail_") => super::email::call(app, &grant, name, &args).await,
         _ if super::apps::knows(app, &grant.bot_id, name) => super::apps::call(app, &grant, name, &args).await,
         _ if super::composio::knows(name) => super::composio::call_tool(app, &grant, name, &args).await,
+        _ if super::expansions::knows(app, name) => super::expansions::call(app, &grant, name, &args).await,
         _ => Err(format!("unknown tool {name}")),
     };
     Ok((StatusCode::OK, match answer {

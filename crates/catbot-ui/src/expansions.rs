@@ -48,6 +48,9 @@ pub fn ExpansionsSettings() -> Element {
             p { class: "px-1 text-[13px] text-ink-secondary",
                 "Expansions add bigger tools to Catbot, like downloadable content in a game. Each one is its own program, released on its own, and Catbot works the same without it."
             }
+            p { class: "px-1 text-[12px] text-ink-tertiary",
+                "An expansion is trusted like any program you install: it runs as you on this computer. Its tools for your bots still ask you first in the chat, and what it does through Catbot is in the audit log. Install only expansions you trust."
+            }
             match shown {
                 None => rsx! { p { class: "px-1 text-[13px] text-ink-tertiary", "Looking…" } },
                 Some(Err(err)) => rsx! { p { role: "alert", class: "px-1 text-[13px] text-danger", "{err}" } },

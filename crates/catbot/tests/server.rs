@@ -6034,6 +6034,40 @@ async fn an_installed_expansion_s_engine_runs_beside_catbot_behind_its_key() {
     let (status, nobody) = s.call("GET", "/x/nothing/", None).await;
     assert_eq!(status, 404, "{nobody}");
 
+    // Its tools, for bots (stage E4b): offered by name, asked first, run once approved.
+    let mut events = s.events().await;
+    until(&mut events, "hello", |f| f["kind"] == "hello").await;
+    let (_, made) = s.call("POST", "/api/bots", Some(json!({ "name": "Rhymer" }))).await;
+    let rhymer = made["bot"]["id"].as_str().unwrap().to_string();
+    let thread = made["bot"]["threadId"].as_str().unwrap().to_string();
+    assert_eq!(engine.tools.len(), 1, "only the well-named tool: {:?}", engine.tools);
+    s.call("POST", &format!("/api/bots/{rhymer}/messages"), Some(json!({ "text": r#"catbot-tool: studio_battle_start {"title": "Round one"}"#, "threadId": thread }))).await;
+    let card = until(&mut events, "card", |f| f["kind"] == "message" && f["message"]["kind"] == "team-change").await;
+    assert_eq!(card["message"]["teamChange"]["title"], "Catbot Studio › battle_start", "{card}");
+    until(&mut events, "done", |f| runtime(f, "turn.completed")).await;
+    let id = card["message"]["id"].as_str().unwrap().to_string();
+    let (_, answered) = s.call("POST", &format!("/api/threads/{thread}/team/{id}"), Some(json!({ "approve": true }))).await;
+    assert_eq!(answered["state"], "done", "{answered}");
+    let (_, page) = s.call("GET", &format!("/api/threads/{thread}/messages?limit=20"), None).await;
+    let card = page["messages"].as_array().unwrap().iter().find(|m| m["id"] == id.as_str()).unwrap().clone();
+    assert!(card.to_string().contains(&format!("Battle started: Round one (for {rhymer})")), "the engine's answer, on the card: {card}");
+
+    // The engine's way into Catbot, with its token: the bots, a message that starts a turn, and
+    // the chat's messages.
+    let from = format!("{}/api/from-expansion", s.base);
+    assert_eq!(client.get(format!("{from}/bots")).send().await.unwrap().status(), 401, "not without its token");
+    let bots: Value = client.get(format!("{from}/bots")).header("x-catbot-expansion-token", &engine.token).send().await.unwrap().json().await.unwrap();
+    assert!(bots["bots"].as_array().unwrap().iter().any(|b| b["name"] == "Rhymer"), "{bots}");
+    let sent = client.post(format!("{from}/bots/{rhymer}/messages")).header("x-catbot-expansion-token", &engine.token).json(&json!({ "text": "Write the first verse." })).send().await.unwrap();
+    assert_eq!(sent.status(), 202);
+    let shown = until(&mut events, "its message", |f| f["kind"] == "message" && f["message"]["fromCatbot"] == "expansion:Catbot Studio").await;
+    assert_eq!(shown["message"]["text"], "Write the first verse.");
+    until(&mut events, "done", |f| runtime(f, "turn.completed")).await;
+    let page: Value = client.get(format!("{from}/threads/{thread}/messages?limit=10")).header("x-catbot-expansion-token", &engine.token).send().await.unwrap().json().await.unwrap();
+    assert!(page["messages"].as_array().unwrap().iter().any(|m| m["role"] == "bot" && m["text"].as_str().unwrap_or_default().contains("Write the first verse")), "{page}");
+    let (_, audit) = s.call("GET", "/api/audit?kind=expansion", None).await;
+    assert!(audit.to_string().contains("Catbot Studio sent Rhymer a message") && audit.to_string().contains("battle_start ran"), "{audit}");
+
     // It stops: started again, behind a new key.
     let _ = client.get(format!("http://127.0.0.1:{}/crash", engine.port)).header("x-catbot-expansion-key", &engine.key).send().await;
     until_engine("restarting").await;

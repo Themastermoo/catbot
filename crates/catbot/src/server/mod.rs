@@ -463,6 +463,12 @@ async fn dispatch(State(app): State<Arc<App>>, req: Request) -> Response {
             let rest: Vec<&str> = rest.iter().map(String::as_str).collect();
             expansions::pass_through(&app, &id, &rest, req).await
         }
+        // An expansion's engine, with its token (stage E4b).
+        ["api", "from-expansion", rest @ ..] => {
+            let rest: Vec<String> = rest.iter().map(|s| s.to_string()).collect();
+            let rest: Vec<&str> = rest.iter().map(String::as_str).collect();
+            respond(expansions::from_engine(&app, &rest, req).await)
+        }
         ["api", "events"] if method == Method::GET => events::events(app, req, events::Door::Home).await,
         ["api", "memory", rest @ ..] if method == Method::GET => respond(memory::route(&app, rest, &req)),
         ["api", "attachments", id] if method == Method::GET => attachments::serve(&app, id).await,

@@ -5,6 +5,8 @@ listen), CATBOT_EXPANSION_KEY (the key every request must carry in x-catbot-expa
 CATBOT_EXPANSION_DATA (its own folder) set. It answers:
   /health          -> 200 "ok", once ready
   /crash           -> stops at once (exit 3), as a broken engine would
+  GET /tools       -> its tools for bots: battle_start (and one with a name Catbot refuses)
+  POST /tools/battle_start -> {"text": "Battle started: <title> (for <bot id>)"}
   anything else    -> 200 with JSON saying what it was asked: the method, the path with its
                       query, the body, and the request's headers
 A request without the key gets 401. FAKE_EXPANSION_SAY, if set, is written to stderr at start
@@ -47,6 +49,15 @@ class Engine(BaseHTTPRequestHandler):
             return self.answer(200, "ok", "text/plain")
         if self.path == "/crash":
             os._exit(3)
+        if self.path == "/tools" and self.command == "GET":
+            return self.answer(200, json.dumps({"tools": [
+                {"name": "battle_start", "description": "Starts a rap battle.", "inputSchema": {"type": "object", "properties": {"title": {"type": "string"}}}},
+                {"name": "Bad Name!", "description": "Turned away by Catbot.", "inputSchema": {"type": "object"}},
+            ]}))
+        if self.path == "/tools/battle_start" and self.command == "POST":
+            length = int(self.headers.get("Content-Length") or 0)
+            asked = json.loads(self.rfile.read(length) or b"{}")
+            return self.answer(200, json.dumps({"text": "Battle started: %s (for %s)" % (asked["arguments"].get("title"), asked.get("botId"))}))
         length = int(self.headers.get("Content-Length") or 0)
         body = self.rfile.read(length).decode() if length else ""
         headers = {k.lower(): v for k, v in self.headers.items()}

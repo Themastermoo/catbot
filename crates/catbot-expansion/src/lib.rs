@@ -45,6 +45,22 @@ pub mod engine {
     /// it can make its own links, and who asked ("home", or a paired device's name).
     pub const PREFIX_HEADER: &str = "x-catbot-prefix";
     pub const DEVICE_HEADER: &str = "x-catbot-device";
+
+    /// The engine's way into Catbot (expansion stage E4): Catbot's own address on this computer,
+    /// and a token for the `TOKEN_HEADER` header. With it the engine reaches
+    /// `/api/from-expansion/`: the bots (`GET bots`), a message to one, which starts its turn
+    /// (`POST bots/<bot id>/messages {text}`), and a chat's messages
+    /// (`GET threads/<thread id>/messages`). Every call is written in Catbot's audit log.
+    pub const CATBOT_URL: &str = "CATBOT_URL";
+    pub const TOKEN: &str = "CATBOT_EXPANSION_TOKEN";
+    pub const TOKEN_HEADER: &str = "x-catbot-expansion-token";
+
+    /// An engine's tools for Catbot's bots: `GET /tools` answers
+    /// `{"tools": [{"name", "description", "inputSchema"}]}` (lowercase names, at most 32 tools).
+    /// A bot sees each as `<id>_<name>`; the person approves every use in the chat first, and
+    /// then Catbot calls `POST /tools/<name>` with `{"arguments", "botId", "threadId"}`. The
+    /// engine answers `{"text": …}` (or `{"text": …, "isError": true}`).
+    pub const TOOLS: &str = "/tools";
 }
 
 /// What an expansion says about itself.

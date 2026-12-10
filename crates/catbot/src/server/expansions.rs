@@ -183,6 +183,9 @@ pub struct Engine {
     /// Where it listens, and the key it wants, once started.
     pub port: u16,
     pub key: String,
+    /// The engine's own token for Catbot (E4), and the tools it offers bots.
+    pub token: String,
+    pub tools: Vec<Value>,
     pub last_words: std::collections::VecDeque<String>,
     pub problem: Option<String>,
     /// Ends the supervisor and the program.
@@ -230,7 +233,7 @@ pub fn start(app: &Arc<App>, id: &str) {
         return;
     }
     let signal = Arc::new(tokio::sync::Notify::new());
-    let engine = Engine { version: now.version.clone(), state: "starting".into(), port: 0, key: String::new(), last_words: Default::default(), problem: None, stop: Some(signal.clone()) };
+    let engine = Engine { version: now.version.clone(), state: "starting".into(), port: 0, key: String::new(), token: String::new(), tools: Vec::new(), last_words: Default::default(), problem: None, stop: Some(signal.clone()) };
     if let Ok(mut all) = ENGINES.lock() {
         all.insert(slot(app, id), engine);
     }
@@ -264,6 +267,7 @@ async fn supervise(app: Arc<App>, id: String, folder: PathBuf, program: String, 
             }
         };
         let key = super::devices::new_key();
+        let token = super::devices::new_key();
         let _ = std::fs::create_dir_all(&data);
         let mut command = tokio::process::Command::new(folder.join(&program));
         // Nothing of Catbot's own environment but the computer's ordinary settings: keys that
@@ -280,6 +284,8 @@ async fn supervise(app: Arc<App>, id: String, folder: PathBuf, program: String, 
             .env(plug::KEY, &key)
             .env(plug::DATA, &data)
             .env(plug::CATBOT_VERSION, super::version::VERSION)
+            .env(plug::CATBOT_URL, catbot_url(&app))
+            .env(plug::TOKEN, &token)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
@@ -306,6 +312,8 @@ async fn supervise(app: Arc<App>, id: String, folder: PathBuf, program: String, 
             en.state = "starting".into();
             en.port = port;
             en.key = key.clone();
+            en.token = token.clone();
+            en.tools = Vec::new();
             en.problem = None;
         });
         for stream in [child.stdout.take().map(|s| Box::new(s) as Box<dyn tokio::io::AsyncRead + Unpin + Send>), child.stderr.take().map(|s| Box::new(s) as Box<dyn tokio::io::AsyncRead + Unpin + Send>)].into_iter().flatten() {
@@ -337,7 +345,11 @@ async fn supervise(app: Arc<App>, id: String, folder: PathBuf, program: String, 
             }
         };
         if ready {
-            set_engine(&app, &id, |en| en.state = "running".into());
+            let tools = offered_tools(port, &key).await;
+            set_engine(&app, &id, |en| {
+                en.state = "running".into();
+                en.tools = tools;
+            });
             tokio::select! {
                 _ = child.wait() => {}
                 _ = signal.notified() => {
@@ -380,6 +392,198 @@ fn passed_on(name: &str) -> bool {
         "CUDA_VISIBLE_DEVICES", "HIP_VISIBLE_DEVICES", "ROCR_VISIBLE_DEVICES", "SYSTEMROOT", "WINDIR", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "PROGRAMFILES", "COMSPEC", "PATHEXT",
     ];
     NAMES.iter().any(|n| n.eq_ignore_ascii_case(name)) || name.starts_with("LC_") || name.starts_with("XDG_")
+}
+
+/// Catbot's own address on this computer, for an engine to reach it.
+fn catbot_url(app: &App) -> String {
+    match app.local.get() {
+        Some(addr) if addr.ip().is_unspecified() => format!("http://127.0.0.1:{}", addr.port()),
+        Some(addr) => format!("http://{addr}"),
+        None => String::new(),
+    }
+}
+
+/// The tools an engine offers bots (`GET /tools`), checked: lowercase names, a description and
+/// an input schema each, at most 32. An engine with none answers 404, or nothing.
+async fn offered_tools(port: u16, key: &str) -> Vec<Value> {
+    let answer = crate::http::client().get(format!("http://127.0.0.1:{port}{}", plug::TOOLS)).header(plug::KEY_HEADER, key).timeout(std::time::Duration::from_secs(10)).send().await;
+    let Ok(answer) = answer else { return Vec::new() };
+    if !answer.status().is_success() {
+        return Vec::new();
+    }
+    let listed: Value = answer.json().await.unwrap_or(Value::Null);
+    listed["tools"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|t| t["name"].as_str().is_some_and(|n| (1..=48).contains(&n.len()) && n.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')))
+        .filter(|t| t["description"].is_string() && t["inputSchema"].is_object())
+        .take(32)
+        .map(|t| json!({ "name": t["name"], "description": t["description"].as_str().unwrap_or_default().chars().take(1000).collect::<String>(), "inputSchema": t["inputSchema"] }))
+        .collect()
+}
+
+// ---- Tools for bots, and the engine's way into Catbot (stage E4b) ----------------------------------
+//
+// Moo's choices (2026-12-09/10): an engine reaches bots, chats and approvals through a key of its
+// own, never secrets; every tool it offers asks through Catbot's approval cards and audit log;
+// expansions are trusted like an installed app (on the home PC any program can reach Catbot, so
+// the token is the expansion's proper route, not a wall).
+
+/// The name a bot sees for an engine's tool: `<id>_<name>`.
+fn tool_name(id: &str, name: &str) -> String {
+    format!("{}_{name}", id.replace('-', "_"))
+}
+
+/// The running engines' tools, for a bot (`bot_tools::tools_for`).
+pub fn tools_for(app: &App, _bot_id: &str) -> Vec<Value> {
+    let mut tools = Vec::new();
+    for known in KNOWN {
+        let Some(engine) = engine(app, known.id).filter(|e| e.state == "running") else { continue };
+        for tool in &engine.tools {
+            let description = format!("{}: {} The person approves each use first; you hear how it went with their next message.", known.name, tool["description"].as_str().unwrap_or_default());
+            tools.push(json!({ "name": tool_name(known.id, tool["name"].as_str().unwrap_or_default()), "description": description, "inputSchema": tool["inputSchema"] }));
+        }
+    }
+    tools
+}
+
+/// The expansion and its own name for a bot's tool name, if a running engine offers it.
+fn find_tool(app: &App, name: &str) -> Option<(&'static Known, String)> {
+    KNOWN.iter().find_map(|known| {
+        let engine = engine(app, known.id).filter(|e| e.state == "running")?;
+        engine.tools.iter().filter_map(|t| t["name"].as_str()).find(|t| tool_name(known.id, t) == name).map(|t| (known, t.to_string()))
+    })
+}
+
+pub fn knows(app: &App, name: &str) -> bool {
+    find_tool(app, name).is_some()
+}
+
+/// A bot's call to an expansion's tool: it waits for the person's yes in the chat.
+pub async fn call(app: &Arc<App>, grant: &super::bot_tools::Grant, name: &str, args: &Value) -> Result<String, String> {
+    let (known, tool) = find_tool(app, name).ok_or_else(|| format!("there's no tool {name} for you"))?;
+    let bot = app.with_store(|store| store.bot_by_id(&grant.bot_id)).flatten().ok_or("the bot is gone")?;
+    let shown = serde_json::to_string_pretty(args).unwrap_or_default();
+    let shown: String = if shown.chars().count() > 4000 { shown.chars().take(4000).collect::<String>() + "\n…" } else { shown };
+    let description = engine(app, known.id).and_then(|e| e.tools.iter().find(|t| t["name"] == tool.as_str()).and_then(|t| t["description"].as_str().map(str::to_string))).unwrap_or_default();
+    let mut lines = vec![format!("Expansion: {}", known.name), format!("Tool: {tool}")];
+    if !description.is_empty() {
+        lines.push(description.chars().take(300).collect());
+    }
+    lines.push(shown);
+    let detail = json!({
+        "kind": "team-change",
+        "heading": format!("{} wants to use {}", bot.name, known.name),
+        "askedBy": bot.name,
+        "title": format!("{} › {tool}", known.name),
+        "why": args["why"].as_str(),
+        "lines": lines,
+        "action": "app_call",
+        "target": bot.id,
+        "body": { "expansion": known.id, "tool": tool, "arguments": args, "bot": bot.id, "thread": grant.thread },
+        "state": "asking",
+    });
+    super::turns::save_and_send(app, &grant.thread, crate::store::Role::Step, &format!("{}: {tool}", known.name), Some(&detail));
+    Ok("It's waiting for the person's approval in the chat; they see exactly what you asked for. You'll hear how it went with their next message. Don't ask again.".into())
+}
+
+/// Runs an approved expansion tool call (`apps::run_approved`, from the approval card).
+pub async fn run_approved(app: &App, body: &Value) -> Result<String, String> {
+    let id = body["expansion"].as_str().unwrap_or_default();
+    let known = KNOWN.iter().find(|k| k.id == id).ok_or("that expansion is gone")?;
+    let engine = engine(app, id).filter(|e| e.state == "running").ok_or_else(|| format!("{}'s engine isn't running", known.name))?;
+    let tool = body["tool"].as_str().unwrap_or_default();
+    if !engine.tools.iter().any(|t| t["name"] == tool) {
+        return Err(format!("{} no longer offers {tool}", known.name));
+    }
+    let ask = json!({ "arguments": body["arguments"], "botId": body["bot"], "threadId": body["thread"] });
+    let answer = crate::http::client()
+        .post(format!("http://127.0.0.1:{}{}/{tool}", engine.port, plug::TOOLS))
+        .header(plug::KEY_HEADER, &engine.key)
+        .json(&ask)
+        .timeout(std::time::Duration::from_secs(600))
+        .send()
+        .await
+        .map_err(|e| format!("{}'s engine didn't answer: {e}", known.name))?;
+    let ok = answer.status().is_success();
+    let said: Value = answer.json().await.unwrap_or(Value::Null);
+    let text: String = said["text"].as_str().unwrap_or_default().chars().take(1500).collect();
+    audit(app, &format!("{}: {tool} ran after the person approved it", known.name));
+    if !ok || said["isError"] == true {
+        return Err(if text.is_empty() { format!("{} couldn't do it", known.name) } else { text });
+    }
+    Ok(if text.is_empty() { "Done.".into() } else { format!("Done. It answered: {text}") })
+}
+
+/// The expansion whose engine holds this token.
+fn by_token(app: &App, token: &str) -> Option<&'static Known> {
+    if token.len() != 64 {
+        return None;
+    }
+    KNOWN.iter().find(|k| engine(app, k.id).is_some_and(|e| e.state == "running" && e.token == token))
+}
+
+/// `/api/from-expansion/…`: an engine's way into Catbot, with its token (home door only).
+pub async fn from_engine(app: &Arc<App>, rest: &[&str], req: axum::extract::Request) -> super::Answer {
+    use axum::http::Method;
+    let token = req.headers().get(plug::TOKEN_HEADER).and_then(|v| v.to_str().ok()).unwrap_or_default().to_string();
+    let known = by_token(app, &token).ok_or((StatusCode::UNAUTHORIZED, "that isn't a running expansion's token".to_string()))?;
+    let method = req.method().clone();
+    let query = req.uri().query().map(str::to_string);
+    let body: Value = if method == Method::POST {
+        let bytes = axum::body::to_bytes(req.into_body(), 4 * 1024 * 1024).await.map_err(|_| (StatusCode::PAYLOAD_TOO_LARGE, "too big".to_string()))?;
+        serde_json::from_slice(&bytes).map_err(|e| (StatusCode::BAD_REQUEST, format!("body is not JSON: {e}")))?
+    } else {
+        Value::Null
+    };
+    match (&method, rest) {
+        (&Method::GET, ["bots"]) => {
+            let bots = app.with_store(|store| store.bots()).unwrap_or_default();
+            let shown: Vec<Value> = bots
+                .iter()
+                .map(|b| {
+                    let thread = app.with_store(|store| store.current_conversation(&b.id)).flatten().map(|c| c.id);
+                    json!({ "id": b.id, "name": b.name, "threadId": thread })
+                })
+                .collect();
+            Ok((StatusCode::OK, json!({ "bots": shown })))
+        }
+        (&Method::POST, ["bots", bot, "messages"]) => message_bot(app, known, bot, &body),
+        (&Method::GET, ["threads", thread, "messages"]) => {
+            let limit = query.as_deref().and_then(|q| q.split('&').find_map(|p| p.strip_prefix("limit="))).and_then(|l| l.parse::<usize>().ok()).unwrap_or(50).min(200);
+            let messages = app.with_store(|store| store.messages(thread, limit)).ok_or((StatusCode::NOT_FOUND, "no such chat".to_string()))?;
+            let shown: Vec<Value> = messages
+                .iter()
+                .filter(|m| matches!(m.role, crate::store::Role::Person | crate::store::Role::Bot))
+                .map(|m| json!({ "id": m.id, "role": if m.role == crate::store::Role::Person { "person" } else { "bot" }, "text": m.body, "at": m.at }))
+                .collect();
+            Ok((StatusCode::OK, json!({ "messages": shown })))
+        }
+        _ => Err((StatusCode::NOT_FOUND, "an expansion can't do that through Catbot".into())),
+    }
+}
+
+/// A message from an expansion to a bot: shown as from it, and the bot's turn starts.
+fn message_bot(app: &Arc<App>, known: &Known, bot_id: &str, body: &Value) -> super::Answer {
+    let text = body["text"].as_str().map(str::trim).filter(|t| !t.is_empty()).ok_or((StatusCode::BAD_REQUEST, "say what (\"text\")".to_string()))?.to_string();
+    let bot = app.with_store(|store| store.bot_by_id(bot_id)).flatten().ok_or((StatusCode::NOT_FOUND, "no such bot".to_string()))?;
+    let conversation = match body["threadId"].as_str() {
+        Some(thread) => app.with_store(|store| store.conversation(thread)).flatten().filter(|c| c.bot_id == bot.id),
+        None => app.with_store(|store| store.current_conversation(&bot.id)).flatten(),
+    };
+    let conversation = conversation.ok_or((StatusCode::NOT_FOUND, "that chat isn't the bot's".to_string()))?;
+    let thread = conversation.id.clone();
+    if app.turns.busy(&thread) || app.channel_busy(&thread) {
+        return Err((StatusCode::CONFLICT, format!("{} is already working there", bot.name)));
+    }
+    let from = format!("expansion:{}", known.name);
+    let message = super::turns::save_and_send(app, &thread, crate::store::Role::Person, &text, Some(&json!({ "fromCatbot": from }))).ok_or((StatusCode::INTERNAL_SERVER_ERROR, "couldn't write to the chat".to_string()))?;
+    let request_id = message["id"].as_str().and_then(super::wire::parse_message_id).ok_or((StatusCode::INTERNAL_SERVER_ERROR, "couldn't write to the chat".to_string()))?;
+    super::runs::started_by(app, &thread, json!({ "kind": "expansion", "name": known.name }));
+    super::turns::start(app.clone(), bot.clone(), conversation, request_id, text).map_err(|e| (StatusCode::CONFLICT, e.to_string()))?;
+    audit(app, &format!("{} sent {} a message", known.name, bot.name));
+    Ok((StatusCode::ACCEPTED, json!({ "threadId": thread, "messageId": message["id"] })))
 }
 
 /// Waits for an engine to answer `/health` with 200.
