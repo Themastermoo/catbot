@@ -12,13 +12,17 @@
 //! out Catbot says so and Moo presses Update, with the old version kept; any paired device may
 //! install and remove expansions.
 
-use std::path::PathBuf;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, LazyLock, Mutex};
+use std::time::Instant;
 
+use axum::http::StatusCode;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::App;
-use catbot_expansion::Manifest;
+use catbot_expansion::{Manifest, semver};
 
 /// An expansion Catbot knows where to find.
 pub struct Known {
@@ -95,6 +99,20 @@ fn shown(app: &App, known: &Known, installed: Option<&Installed>) -> Value {
         }
         shown
     });
+    let latest = LATEST.lock().ok().and_then(|l| l.get(known.id).cloned());
+    let latest = match latest {
+        Some((_, Ok(Some(latest)))) => {
+            let newer = installed.as_ref().and_then(|i| i["version"].as_str()).is_none_or(|v| newer(&latest.version, v));
+            let fits = latest.works_with.as_deref().and_then(|w| semver::VersionReq::parse(w).ok()).is_none_or(|w| {
+                semver::Version::parse(super::version::VERSION).is_ok_and(|v| w.matches(&v))
+            });
+            json!({ "version": latest.version, "newer": newer, "worksWith": latest.works_with, "fits": fits, "notes": latest.notes, "bytes": latest.bytes })
+        }
+        Some((_, Ok(None))) => json!({ "none": true }),
+        Some((_, Err(why))) => json!({ "problem": why }),
+        None => Value::Null,
+    };
+    let work = WORK.lock().ok().and_then(|w| w.get(known.id).cloned()).unwrap_or(Value::Null);
     json!({
         "id": known.id,
         "name": known.name,
@@ -102,6 +120,8 @@ fn shown(app: &App, known: &Known, installed: Option<&Installed>) -> Value {
         "repo": known.repo,
         "page": format!("https://github.com/{}", known.repo),
         "installed": installed,
+        "latest": latest,
+        "work": work,
     })
 }
 
@@ -116,17 +136,347 @@ pub fn list(app: &App) -> Value {
 
 /// `/api/expansions/…`, at home and from paired devices alike (Moo's choice: any paired device
 /// may install and remove expansions).
-pub async fn route(app: &std::sync::Arc<App>, method: &axum::http::Method, rest: &[&str], _body: Value) -> super::Answer {
-    use axum::http::{Method, StatusCode};
+pub async fn route(app: &Arc<App>, method: &axum::http::Method, rest: &[&str], _body: Value) -> super::Answer {
+    use axum::http::Method;
+    let known = |id: &str| KNOWN.iter().find(|k| k.id == id).ok_or((StatusCode::NOT_FOUND, format!("Catbot doesn't know an expansion called \"{id}\"")));
     match (method, rest) {
         (&Method::GET, []) => Ok((StatusCode::OK, list(app))),
+        // Looks for new versions now (Settings › Expansions does when it opens).
+        (&Method::POST, ["check"]) => {
+            for k in KNOWN {
+                // What it found, or why it couldn't, shows in the list.
+                let _ = look(app, k).await;
+            }
+            Ok((StatusCode::OK, list(app)))
+        }
+        (&Method::POST, [id, "install"]) => install(app, known(id)?).await,
+        (&Method::POST, [id, "back"]) => back(app, known(id)?),
+        (&Method::DELETE, [id]) => remove(app, known(id)?),
         _ => Err((StatusCode::NOT_FOUND, "expansions don't do that".into())),
     }
+}
+
+// ---- New versions, downloads and installs (stage E2) ------------------------------------------
+
+/// This computer, as an expansion's downloads name it: `linux-x86_64`, `windows-x86_64`.
+pub fn platform() -> String {
+    format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH)
+}
+
+/// An expansion's download for this computer, in its GitHub release:
+/// `<id>-<version>-<platform>.zip`, with `expansion.toml` at its top. The release also holds
+/// `SHA256SUMS`, which Catbot checks the download against, and may hold `expansion.toml` itself,
+/// so Catbot knows which Catbot versions it works with before downloading it.
+pub fn package_name(id: &str, version: &str) -> String {
+    format!("{id}-{version}-{}.zip", platform())
+}
+
+/// An expansion's newest release, as Catbot found it.
+#[derive(Clone, Debug)]
+pub struct Latest {
+    pub version: String,
+    url: String,
+    bytes: u64,
+    sha: String,
+    works_with: Option<String>,
+    notes: Option<String>,
+}
+
+/// What Catbot found when it last looked: the newest release, none yet, or why it couldn't tell.
+type Found = Result<Option<Latest>, String>;
+/// What Catbot last found for each expansion, and when.
+static LATEST: LazyLock<Mutex<HashMap<String, (Instant, Found)>>> = LazyLock::new(Default::default);
+/// Downloads and installs under way, or the last one's problem, by id.
+static WORK: LazyLock<Mutex<HashMap<String, Value>>> = LazyLock::new(Default::default);
+
+fn set_work(app: &App, id: &str, work: Option<Value>) {
+    if let Ok(mut all) = WORK.lock() {
+        match work {
+            Some(w) => all.insert(id.to_string(), w),
+            None => all.remove(id),
+        };
+    }
+    app.hub.send(json!({ "kind": "expansions" }));
+}
+
+fn busy(id: &str) -> bool {
+    WORK.lock().is_ok_and(|w| w.get(id).is_some_and(|w| w["doing"].is_string()))
+}
+
+/// `a` is a newer version than `b`.
+fn newer(a: &str, b: &str) -> bool {
+    match (semver::Version::parse(a), semver::Version::parse(b)) {
+        (Ok(a), Ok(b)) => a > b,
+        _ => a != b,
+    }
+}
+
+/// Looks for an expansion's newest release, and keeps what it found.
+async fn look(app: &App, known: &Known) -> Found {
+    let found = find_latest(app, known).await;
+    if let Ok(mut all) = LATEST.lock() {
+        all.insert(known.id.to_string(), (Instant::now(), found.clone()));
+    }
+    found
+}
+
+/// The installed expansions' new versions, every few hours with Catbot's own (`updates.rs`).
+pub async fn check_installed(app: &App) {
+    let installed = installed(app);
+    for known in KNOWN.iter().filter(|k| installed.contains_key(k.id)) {
+        if let Err(why) = look(app, known).await {
+            eprintln!("catbot: couldn't look for a new {}: {why}", known.name);
+        }
+    }
+    app.hub.send(json!({ "kind": "expansions" }));
+}
+
+async fn find_latest(app: &App, known: &Known) -> Found {
+    let (status, release) = super::version::github(app, &format!("{}/releases/latest", known.repo)).await?;
+    if status == 404 {
+        return Ok(None);
+    }
+    if status != 200 {
+        return Err(format!("GitHub answered {status}"));
+    }
+    let tag = release["tag_name"].as_str().unwrap_or_default();
+    let version = tag.trim_start_matches('v').to_string();
+    semver::Version::parse(&version).map_err(|_| format!("its newest release, \"{tag}\", isn't named for a version"))?;
+    let name = package_name(known.id, &version);
+    let asset = release["assets"].as_array().into_iter().flatten().find(|a| a["name"] == name.as_str());
+    let Some(asset) = asset else {
+        return Err(format!("{} {version} has no download for this computer ({})", known.name, platform()));
+    };
+    let url = asset["browser_download_url"].as_str().unwrap_or_default().to_string();
+    let bytes = asset["size"].as_u64().unwrap_or(0);
+    let sums_url = super::updates::asset(&release, "SHA256SUMS").ok_or(format!("{} {version} has no SHA256SUMS, so its download can't be checked", known.name))?;
+    let sums = small_text(sums_url).await?;
+    let sha = sha_for(&sums, &name).ok_or(format!("{} {version}'s SHA256SUMS doesn't list {name}", known.name))?;
+    let works_with = match super::updates::asset(&release, catbot_expansion::FILE) {
+        Some(url) => {
+            let manifest = Manifest::parse(&small_text(url).await?)?;
+            (manifest.id == known.id).then(|| manifest.works_with.to_string())
+        }
+        None => None,
+    };
+    let notes = release["body"].as_str().map(|b| b.trim().chars().take(2000).collect::<String>()).filter(|b| !b.is_empty());
+    Ok(Some(Latest { version, url, bytes, sha, works_with, notes }))
+}
+
+/// A small text file from a release (at most 64 KB).
+async fn small_text(url: &str) -> Result<String, String> {
+    let answer = super::updates::client()?.get(url).send().await.map_err(|e| format!("couldn't reach GitHub: {e}"))?;
+    if !answer.status().is_success() {
+        return Err(format!("GitHub answered {} for {url}", answer.status()));
+    }
+    let bytes = answer.bytes().await.map_err(|e| e.to_string())?;
+    if bytes.len() > 64 * 1024 {
+        return Err(format!("{url} is too big to be what it says"));
+    }
+    String::from_utf8(bytes.to_vec()).map_err(|_| format!("{url} isn't text"))
+}
+
+/// The checksum `SHA256SUMS` gives a file: lines of `<sha256>  <name>` (or `*<name>`).
+fn sha_for(sums: &str, name: &str) -> Option<String> {
+    sums.lines().find_map(|line| {
+        let (sha, file) = line.trim().split_once(char::is_whitespace)?;
+        (file.trim().trim_start_matches('*') == name && sha.len() == 64 && sha.chars().all(|c| c.is_ascii_hexdigit())).then(|| sha.to_lowercase())
+    })
+}
+
+/// `POST /api/expansions/<id>/install`: downloads the newest version, checks it and puts it in
+/// place, keeping the one before it. Answers at once; the work shows in the list.
+async fn install(app: &Arc<App>, known: &'static Known) -> super::Answer {
+    if busy(known.id) {
+        return Err((StatusCode::CONFLICT, format!("{} is already being installed", known.name)));
+    }
+    let latest = look(app, known).await.map_err(|why| (StatusCode::BAD_GATEWAY, format!("Couldn't look for {}: {why}", known.name)))?;
+    let Some(latest) = latest else {
+        return Err((StatusCode::NOT_FOUND, format!("{} has no release yet", known.name)));
+    };
+    if let Some(works_with) = &latest.works_with
+        && let Ok(range) = semver::VersionReq::parse(works_with)
+        && !semver::Version::parse(super::version::VERSION).is_ok_and(|v| range.matches(&v))
+    {
+        return Err((StatusCode::CONFLICT, format!("{} {} works with Catbot {works_with}, and this is Catbot {}. Update Catbot first.", known.name, latest.version, super::version::VERSION)));
+    }
+    if installed(app).get(known.id).is_some_and(|i| i.version == latest.version) {
+        return Err((StatusCode::CONFLICT, format!("{} {} is already installed", known.name, latest.version)));
+    }
+    set_work(app, known.id, Some(json!({ "doing": "downloading", "version": latest.version, "got": 0, "of": latest.bytes })));
+    let working = app.clone();
+    let version = latest.version.clone();
+    tokio::spawn(async move {
+        let done = fetch_and_put(&working, known, &latest).await;
+        match done {
+            Ok(()) => {
+                set_work(&working, known.id, None);
+                audit(&working, &format!("installed {} {}", known.name, latest.version));
+            }
+            Err(why) => set_work(&working, known.id, Some(json!({ "problem": format!("{} {} wasn't installed: {why}", known.name, latest.version) }))),
+        }
+    });
+    Ok((StatusCode::ACCEPTED, json!({ "installing": version })))
+}
+
+async fn fetch_and_put(app: &Arc<App>, known: &Known, latest: &Latest) -> Result<(), String> {
+    let id = known.id;
+    let home = dir(app).join(id);
+    let download = home.join(".download").join(package_name(id, &latest.version));
+    let limit = if latest.bytes > 0 { latest.bytes } else { 2 * 1024 * 1024 * 1024 };
+    let progress = {
+        let app = app.clone();
+        let (version, of) = (latest.version.clone(), latest.bytes);
+        move |got: u64| set_work(&app, id, Some(json!({ "doing": "downloading", "version": version, "got": got, "of": of })))
+    };
+    super::updates::fetch(&latest.url, &download, limit, &latest.sha, progress).await?;
+    set_work(app, id, Some(json!({ "doing": "installing", "version": latest.version })));
+    let (part, target) = (home.join(format!("{}.part", latest.version)), home.join(&latest.version));
+    let zip = download.clone();
+    let unpacking = part.clone();
+    tokio::task::spawn_blocking(move || unpack(&zip, &unpacking)).await.map_err(|e| e.to_string())??;
+    let _ = std::fs::remove_dir_all(home.join(".download"));
+    let manifest = std::fs::read_to_string(part.join(catbot_expansion::FILE)).map_err(|_| format!("its download has no {}", catbot_expansion::FILE)).and_then(|t| Manifest::parse(&t));
+    let checked = manifest.and_then(|m| {
+        if m.id != id {
+            return Err(format!("its download is \"{}\", not {}", m.id, known.name));
+        }
+        if m.version.to_string() != latest.version {
+            return Err(format!("its download says it's version {}, not {}", m.version, latest.version));
+        }
+        if !m.fits(super::version::VERSION) {
+            return Err(format!("it works with Catbot {}, and this is Catbot {}. Update Catbot first.", m.works_with, super::version::VERSION));
+        }
+        if let Some(engine) = &m.engine
+            && !part.join(engine).is_file()
+        {
+            return Err(format!("its download has no engine at {engine}"));
+        }
+        Ok(())
+    });
+    if let Err(why) = checked {
+        let _ = std::fs::remove_dir_all(&part);
+        return Err(why);
+    }
+    let _ = std::fs::remove_dir_all(&target);
+    std::fs::rename(&part, &target).map_err(|e| format!("couldn't put it in place: {e}"))?;
+    // Recorded, keeping the version before it; any older one goes.
+    let before = installed(app).get(id).map(|i| i.version.clone());
+    let previous = before.filter(|b| *b != latest.version);
+    save(app, id, Some(Installed { version: latest.version.clone(), previous: previous.clone() }))?;
+    tidy(&home, &[latest.version.as_str(), previous.as_deref().unwrap_or("")]);
+    Ok(())
+}
+
+/// Takes a download apart into `into`: every file inside it, nothing outside it.
+fn unpack(zip: &Path, into: &Path) -> Result<(), String> {
+    let _ = std::fs::remove_dir_all(into);
+    std::fs::create_dir_all(into).map_err(|e| e.to_string())?;
+    let file = std::fs::File::open(zip).map_err(|e| e.to_string())?;
+    let mut archive = zip::ZipArchive::new(file).map_err(|e| format!("its download isn't a zip: {e}"))?;
+    for i in 0..archive.len() {
+        let mut entry = archive.by_index(i).map_err(|e| e.to_string())?;
+        let Some(relative) = entry.enclosed_name() else {
+            return Err(format!("its download holds a file outside itself ({}), so it wasn't used", entry.name()));
+        };
+        let path = into.join(relative);
+        if entry.is_dir() {
+            std::fs::create_dir_all(&path).map_err(|e| e.to_string())?;
+            continue;
+        }
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        let mut out = std::fs::File::create(&path).map_err(|e| e.to_string())?;
+        std::io::copy(&mut entry, &mut out).map_err(|e| e.to_string())?;
+        #[cfg(unix)]
+        if let Some(mode) = entry.unix_mode() {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode & 0o755));
+        }
+    }
+    Ok(())
+}
+
+/// Keeps only the named versions' folders (and the expansion's own `data/`).
+fn tidy(home: &Path, keep: &[&str]) {
+    let Ok(entries) = std::fs::read_dir(home) else { return };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name != DATA && !keep.contains(&name.as_str()) && entry.path().is_dir() {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
+/// A line in the audit log: what was done to an expansion.
+fn audit(app: &App, what: &str) {
+    super::audit::note_by(app, "", "", "expansion", what, Value::Null, Value::Null);
+}
+
+/// An expansion's own data (Studio's projects, say), kept when it's removed or updated.
+pub const DATA: &str = "data";
+
+fn save(app: &App, id: &str, installed_now: Option<Installed>) -> Result<(), String> {
+    let mut all = installed(app);
+    match installed_now {
+        Some(i) => all.insert(id.to_string(), i),
+        None => all.remove(id),
+    };
+    app.with_store(|store| store.set_setting(SETTING, &json!(all))).ok_or("couldn't save what's installed".to_string())?;
+    app.hub.send(json!({ "kind": "expansions" }));
+    Ok(())
+}
+
+/// `POST /api/expansions/<id>/back`: back to the version before, kept for this.
+fn back(app: &App, known: &Known) -> super::Answer {
+    let now = installed(app).get(known.id).cloned().ok_or((StatusCode::NOT_FOUND, format!("{} isn't installed", known.name)))?;
+    let previous = now.previous.clone().filter(|p| version_dir(app, known.id, p).is_dir()).ok_or((StatusCode::CONFLICT, format!("There's no earlier {} to go back to", known.name)))?;
+    let manifest = manifest(app, known.id, &previous).map_err(|why| (StatusCode::CONFLICT, format!("The earlier {} can't be read: {why}", known.name)))?;
+    if !manifest.fits(super::version::VERSION) {
+        return Err((StatusCode::CONFLICT, format!("{} {previous} works with Catbot {}, and this is Catbot {}", known.name, manifest.works_with, super::version::VERSION)));
+    }
+    save(app, known.id, Some(Installed { version: previous.clone(), previous: Some(now.version.clone()) })).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    audit(app, &format!("went back to {} {previous}", known.name));
+    Ok((StatusCode::OK, list(app)))
+}
+
+/// `DELETE /api/expansions/<id>`: removes it. Its own data (`data/`, Studio's projects) stays.
+fn remove(app: &App, known: &Known) -> super::Answer {
+    if busy(known.id) {
+        return Err((StatusCode::CONFLICT, format!("{} is being installed; wait for it to finish", known.name)));
+    }
+    if !installed(app).contains_key(known.id) {
+        return Err((StatusCode::NOT_FOUND, format!("{} isn't installed", known.name)));
+    }
+    save(app, known.id, None).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    tidy(&dir(app).join(known.id), &[]);
+    let _ = std::fs::remove_dir_all(dir(app).join(known.id).join(".download"));
+    set_work(app, known.id, None);
+    audit(app, &format!("removed {}", known.name));
+    Ok((StatusCode::OK, list(app)))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_download_s_checksum_is_found_in_sha256sums() {
+        let sha = "a".repeat(64);
+        let sums = format!("{sha}  studio-0.1.0-linux-x86_64.zip\n{}  *studio-0.1.0-windows-x86_64.zip\n", "B".repeat(64));
+        assert_eq!(sha_for(&sums, "studio-0.1.0-linux-x86_64.zip"), Some(sha));
+        assert_eq!(sha_for(&sums, "studio-0.1.0-windows-x86_64.zip"), Some("b".repeat(64)));
+        assert_eq!(sha_for(&sums, "studio-0.2.0-linux-x86_64.zip"), None);
+        assert_eq!(sha_for("nothash  studio-0.1.0-linux-x86_64.zip", "studio-0.1.0-linux-x86_64.zip"), None);
+    }
+
+    #[test]
+    fn versions_compare_as_versions() {
+        assert!(newer("0.10.0", "0.9.0"));
+        assert!(!newer("0.1.0", "0.1.0"));
+        assert!(!newer("0.1.0", "0.2.0"));
+    }
 
     #[test]
     fn studio_is_the_first_known_expansion() {

@@ -748,7 +748,10 @@ pub fn set_held(app: &App, bot_id: &str, held: bool, help: Option<String>) {
 pub async fn wait_while_held(app: &App, bot_id: &str) -> bool {
     let until = Instant::now() + MOST_HELD;
     loop {
+        // Listening before looking: a hand-back between the look and the wait isn't missed.
         let back = app.computers.handed_back.notified();
+        tokio::pin!(back);
+        back.as_mut().enable();
         if !is_held(app, bot_id) {
             return true;
         }

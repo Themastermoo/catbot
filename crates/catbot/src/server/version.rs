@@ -61,7 +61,7 @@ pub fn newer(theirs: &str, ours: &str) -> bool {
     a > b
 }
 
-async fn github(app: &App, path: &str) -> Result<(u16, Value), String> {
+pub(super) async fn github(app: &App, path: &str) -> Result<(u16, Value), String> {
     let api = app.updates.place().api.clone();
     let reply = crate::http::client()
         .get(format!("{api}/repos/{path}"))

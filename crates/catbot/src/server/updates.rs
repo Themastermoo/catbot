@@ -280,11 +280,11 @@ pub fn note_phone_back(app: &App, found: Option<&Value>) {
 }
 
 /// A release's asset by name: its download address.
-fn asset<'a>(release: &'a Value, name: &str) -> Option<&'a str> {
+pub(super) fn asset<'a>(release: &'a Value, name: &str) -> Option<&'a str> {
     release["assets"].as_array()?.iter().find(|a| a["name"] == name)?["browser_download_url"].as_str()
 }
 
-fn client() -> Result<reqwest::Client, String> {
+pub(super) fn client() -> Result<reqwest::Client, String> {
     use std::sync::OnceLock;
     static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
     Ok(CLIENT
@@ -310,7 +310,7 @@ pub async fn release_json(release: &Value) -> Result<Option<Value>, String> {
 }
 
 /// Downloads `url` into `into`, no bigger than `bytes`, and checks its SHA-256.
-async fn fetch(url: &str, into: &Path, bytes: u64, sha: &str, progress: impl Fn(u64)) -> Result<(), String> {
+pub(super) async fn fetch(url: &str, into: &Path, bytes: u64, sha: &str, progress: impl Fn(u64)) -> Result<(), String> {
     let answer = client()?.get(url).send().await.map_err(|e| format!("couldn't download it: {e}"))?;
     if !answer.status().is_success() {
         return Err(format!("the download answered {}", answer.status()));
@@ -946,6 +946,8 @@ pub fn started(app: std::sync::Arc<App>) {
                 }
                 tell(&app, json!({}));
             }
+            // And the installed expansions' new versions (stage E2).
+            super::expansions::check_installed(&app).await;
             tokio::time::sleep(Duration::from_secs(6 * 60 * 60)).await;
         }
     });

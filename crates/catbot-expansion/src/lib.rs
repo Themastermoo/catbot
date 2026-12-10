@@ -17,6 +17,7 @@
 //! works_with = ">=0.2.16, <0.3.0"
 //! ```
 
+pub use semver;
 use semver::{Version, VersionReq};
 use serde::Deserialize;
 

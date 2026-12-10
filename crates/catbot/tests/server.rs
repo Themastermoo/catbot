@@ -5810,6 +5810,174 @@ async fn expansions_are_listed_with_whether_they_fit_this_catbot() {
     assert!(list["expansions"][0]["installed"]["problem"].as_str().unwrap().contains("install it again"));
 }
 
+/// A stand-in GitHub for an expansion's releases: `/repos/Themastermoo/catbot-studio/releases/latest`
+/// (404 until one is published) and its files at `/dl/<name>` (stage E2).
+fn fake_expansion_github(release: std::sync::Arc<std::sync::Mutex<Value>>, files: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, Vec<u8>>>>) -> Router {
+    Router::new()
+        .route("/repos/Themastermoo/catbot-studio/releases/latest", get(move || {
+            let release = release.lock().unwrap().clone();
+            async move {
+                if release.is_null() {
+                    Response::builder().status(404).body(Body::from("{\"message\":\"Not Found\"}")).unwrap()
+                } else {
+                    Response::builder().header("content-type", "application/json").body(Body::from(release.to_string())).unwrap()
+                }
+            }
+        }))
+        .route("/dl/{name}", get(move |axum::extract::Path(name): axum::extract::Path<String>| {
+            let found = files.lock().unwrap().get(&name).cloned();
+            async move {
+                match found {
+                    Some(bytes) => Response::builder().body(Body::from(bytes)).unwrap(),
+                    None => Response::builder().status(404).body(Body::empty()).unwrap(),
+                }
+            }
+        }))
+}
+
+/// Publishes a Studio release on the stand-in: its zip for this computer (holding
+/// `expansion.toml`, the engine and `extra` files), `SHA256SUMS` (with `sha` in place of the real
+/// checksum, if given) and `expansion.toml`.
+fn publish_expansion(
+    gh: SocketAddr,
+    release: &std::sync::Mutex<Value>,
+    files: &std::sync::Mutex<std::collections::HashMap<String, Vec<u8>>>,
+    version: &str,
+    works_with: &str,
+    sha: Option<&str>,
+    extra: &[(&str, &[u8])],
+) {
+    use sha2::Digest;
+    use std::io::Write;
+    let platform = format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH);
+    let name = format!("studio-{version}-{platform}.zip");
+    let describe = format!("id = \"studio\"\nname = \"Catbot Studio\"\nversion = \"{version}\"\nlicence = \"AGPL-3.0-or-later\"\nworks_with = \"{works_with}\"\nengine = \"bin/studio-engine\"\n");
+    let mut zipped = std::io::Cursor::new(Vec::new());
+    {
+        let mut zip = zip::ZipWriter::new(&mut zipped);
+        let options = zip::write::SimpleFileOptions::default();
+        zip.start_file("expansion.toml", options).unwrap();
+        zip.write_all(describe.as_bytes()).unwrap();
+        zip.start_file("bin/studio-engine", options.unix_permissions(0o755)).unwrap();
+        zip.write_all(format!("#!/bin/sh\necho studio {version}\n").as_bytes()).unwrap();
+        for (path, bytes) in extra {
+            zip.start_file(*path, options).unwrap();
+            zip.write_all(bytes).unwrap();
+        }
+        zip.finish().unwrap();
+    }
+    let zipped = zipped.into_inner();
+    let real = format!("{:x}", sha2::Sha256::digest(&zipped));
+    let mut files = files.lock().unwrap();
+    files.insert(name.clone(), zipped.clone());
+    files.insert("SHA256SUMS".into(), format!("{}  {name}\n", sha.unwrap_or(&real)).into_bytes());
+    files.insert("expansion.toml".into(), describe.into_bytes());
+    let asset = |file: &str, size: usize| json!({ "name": file, "size": size, "browser_download_url": format!("http://{gh}/dl/{file}") });
+    *release.lock().unwrap() = json!({
+        "tag_name": format!("v{version}"), "body": "Pictures, sound and video.",
+        "assets": [asset(&name, zipped.len()), asset("SHA256SUMS", 100), asset("expansion.toml", 200)],
+    });
+}
+
+#[tokio::test]
+async fn an_expansion_is_downloaded_checked_installed_updated_and_removed() {
+    use server::updates::{Place, Platform};
+    let s = setup().await;
+    let release = std::sync::Arc::new(std::sync::Mutex::new(Value::Null));
+    let files = std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+    let gh = listen(fake_expansion_github(release.clone(), files.clone())).await;
+    s.app.updates.set_place(Place { platform: Platform::Home, dir: None, api: format!("http://{gh}"), code: None, appimage: None, installer: vec![] });
+    let here = env!("CARGO_PKG_VERSION");
+    let studio = s._dir.path().join("home/expansions/studio");
+    // Asks for an install, and waits for it to finish: the expansion as listed then.
+    let install = || async {
+        let (status, answer) = s.call("POST", "/api/expansions/studio/install", None).await;
+        if status != 202 {
+            return (status, answer);
+        }
+        for _ in 0..100 {
+            let (_, list) = s.call("GET", "/api/expansions", None).await;
+            let studio = list["expansions"][0].clone();
+            if !studio["work"]["doing"].is_string() {
+                return (200, studio);
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        panic!("the install didn't finish");
+    };
+
+    // No release yet: said so, and nothing to install (stage E2).
+    let (status, list) = s.call("POST", "/api/expansions/check", None).await;
+    assert_eq!((status, list["expansions"][0]["latest"]["none"].as_bool()), (200, Some(true)), "{list}");
+    let (status, answer) = install().await;
+    assert_eq!(status, 404, "{answer}");
+    assert!(answer["error"].as_str().unwrap_or(&answer.to_string()).contains("has no release yet"), "{answer}");
+
+    // A release: found, downloaded, checked against SHA256SUMS and put in place.
+    publish_expansion(gh, &release, &files, "0.1.0", &format!(">={here}"), None, &[("web/index.html", b"<h1>Studio</h1>")]);
+    let (_, list) = s.call("POST", "/api/expansions/check", None).await;
+    let latest = &list["expansions"][0]["latest"];
+    assert_eq!((latest["version"].as_str(), latest["newer"].as_bool(), latest["fits"].as_bool()), (Some("0.1.0"), Some(true), Some(true)), "{latest}");
+    let (_, listed) = install().await;
+    assert_eq!((listed["installed"]["version"].as_str(), listed["installed"]["fits"].as_bool()), (Some("0.1.0"), Some(true)), "{listed}");
+    assert!(listed["work"].is_null(), "{listed}");
+    assert_eq!(std::fs::read_to_string(studio.join("0.1.0/web/index.html")).unwrap(), "<h1>Studio</h1>");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_ne!(std::fs::metadata(studio.join("0.1.0/bin/studio-engine")).unwrap().permissions().mode() & 0o111, 0, "the engine can run");
+    }
+    assert!(!studio.join(".download").exists(), "the download is cleared away");
+    let (status, _) = s.call("POST", "/api/expansions/studio/install", None).await;
+    assert_eq!(status, 409, "already installed");
+    std::fs::create_dir_all(studio.join("data")).unwrap();
+    std::fs::write(studio.join("data/project.txt"), "a song").unwrap();
+
+    // A download that isn't what its release names: not used, and it says why.
+    publish_expansion(gh, &release, &files, "0.2.0", &format!(">={here}"), Some(&"0".repeat(64)), &[]);
+    let (_, listed) = install().await;
+    assert!(listed["work"]["problem"].as_str().unwrap().contains("checksum"), "{listed}");
+    assert_eq!(listed["installed"]["version"], "0.1.0", "the one in use stays");
+    assert!(!studio.join("0.2.0").exists());
+
+    // A download that reaches outside its own folder: refused.
+    publish_expansion(gh, &release, &files, "0.2.0", &format!(">={here}"), None, &[("../escaped.txt", b"out")]);
+    let (_, listed) = install().await;
+    assert!(listed["work"]["problem"].as_str().unwrap().contains("outside itself"), "{listed}");
+    assert!(!studio.join("escaped.txt").exists() && !s._dir.path().join("home/expansions/escaped.txt").exists());
+
+    // An update: the new version in use, the old one kept to go back to, the data untouched.
+    publish_expansion(gh, &release, &files, "0.2.0", &format!(">={here}"), None, &[]);
+    let (_, listed) = install().await;
+    assert_eq!((listed["installed"]["version"].as_str(), listed["installed"]["previous"].as_str()), (Some("0.2.0"), Some("0.1.0")), "{listed}");
+    assert_eq!(listed["latest"]["newer"], false);
+    assert!(studio.join("0.1.0").is_dir() && studio.join("0.2.0").is_dir());
+
+    // Back to the one before.
+    let (status, list) = s.call("POST", "/api/expansions/studio/back", None).await;
+    assert_eq!(status, 200, "{list}");
+    let installed = &list["expansions"][0]["installed"];
+    assert_eq!((installed["version"].as_str(), installed["previous"].as_str()), (Some("0.1.0"), Some("0.2.0")));
+
+    // A release made for a newer Catbot: offered, but not installed until Catbot is updated.
+    publish_expansion(gh, &release, &files, "0.3.0", ">=99.0.0", None, &[]);
+    let (_, list) = s.call("POST", "/api/expansions/check", None).await;
+    assert_eq!(list["expansions"][0]["latest"]["fits"], false);
+    let (status, answer) = install().await;
+    assert_eq!(status, 409, "{answer}");
+    assert!(answer.to_string().contains("Update Catbot first"), "{answer}");
+
+    // Removed: its versions go, its data stays.
+    let (status, list) = s.call("DELETE", "/api/expansions/studio", None).await;
+    assert_eq!(status, 200, "{list}");
+    assert!(list["expansions"][0]["installed"].is_null());
+    assert!(!studio.join("0.1.0").exists() && !studio.join("0.2.0").exists());
+    assert_eq!(std::fs::read_to_string(studio.join("data/project.txt")).unwrap(), "a song");
+    let (_, audit) = s.call("GET", "/api/audit?kind=expansion", None).await;
+    let said = audit.to_string();
+    assert!(said.contains("installed Catbot Studio 0.1.0") && said.contains("removed Catbot Studio"), "{audit}");
+}
+
 #[tokio::test]
 async fn voice_chat_streams_the_microphone_to_the_voice_detector() {
     use base64::Engine as _;
