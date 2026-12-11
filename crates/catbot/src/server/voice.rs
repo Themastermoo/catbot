@@ -70,6 +70,10 @@ pub struct Listen {
     /// Voice chat: how long a quiet ends what you're saying (Settings › Voice › Wait before
     /// answering), 0.8 s to 5 minutes (stage V3b).
     pub wait_ms: u32,
+    /// Voice chat: what talking over a bot does (Settings › Voice › When I talk over a bot, stage
+    /// V4a): "keep" stops it speaking and lets it work on, "stop" stops its work too, "off" rests
+    /// the microphone while it speaks, as before.
+    pub talk_over: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -91,7 +95,7 @@ pub struct Reply {
 
 impl Default for Listen {
     fn default() -> Self {
-        Listen { on: false, place: "local".into(), model: "base.en".into(), online_model: "gpt-4o-mini-transcribe".into(), send_at_once: false, wait_ms: super::hearing::WAIT_LEAST }
+        Listen { on: false, place: "local".into(), model: "base.en".into(), online_model: "gpt-4o-mini-transcribe".into(), send_at_once: false, wait_ms: super::hearing::WAIT_LEAST, talk_over: "keep".into() }
     }
 }
 
@@ -128,6 +132,7 @@ fn changed(mut now: Settings, change: &Value) -> Result<Settings, String> {
     ok(&now.listen.model, &LISTEN_MODELS.iter().map(|m| m.id).collect::<Vec<_>>(), "the listening model")?;
     ok(&now.reply.local, &["kokoro", "piper"], "the voice on this computer")?;
     ok(&now.reply.online, &["openai", "elevenlabs"], "the online voice")?;
+    ok(&now.listen.talk_over, &["keep", "stop", "off"], "talking over a bot")?;
     if !(super::hearing::WAIT_LEAST..=super::hearing::WAIT_MOST).contains(&now.listen.wait_ms) {
         return Err("the wait before answering is 0.8 seconds to 5 minutes".into());
     }
@@ -1148,6 +1153,9 @@ mod tests {
         assert!(now.listen.on && now.listen.place == "online" && now.listen.model == "base.en");
         assert!(changed(now.clone(), &json!({ "reply": { "local": "festival" } })).is_err());
         assert!(changed(now.clone(), &json!({ "listen": { "model": "huge" } })).is_err());
+        assert_eq!(now.listen.talk_over, "keep", "talking over a bot stops it speaking, by default");
+        assert_eq!(changed(now.clone(), &json!({ "listen": { "talkOver": "off" } })).unwrap().listen.talk_over, "off");
+        assert!(changed(now.clone(), &json!({ "listen": { "talkOver": "shout" } })).is_err());
         let voiced = changed(now, &json!({ "bots": { "b1": { "kokoro": "11" } } })).unwrap();
         assert_eq!(voiced.bots["b1"]["kokoro"], "11");
         let cleared = changed(voiced, &json!({ "bots": { "b1": { "kokoro": "" } } })).unwrap();

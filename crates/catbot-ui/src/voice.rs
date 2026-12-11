@@ -55,6 +55,11 @@ impl VoiceInfo {
         self.0.read()["settings"]["listen"]["sendAtOnce"] == true
     }
 
+    /// What talking over a bot in voice chat does: "keep", "stop" or "off" (stage V4a).
+    pub fn talk_over(&self) -> String {
+        self.0.read()["settings"]["listen"]["talkOver"].as_str().unwrap_or("keep").to_string()
+    }
+
     /// The engine replies are spoken with now: "kokoro", "piper", "openai" or "elevenlabs".
     pub fn reply_engine(&self) -> String {
         let reply = &self.0.read()["settings"]["reply"];
@@ -335,6 +340,20 @@ pub fn VoiceSettings() -> Element {
                         Choice { value: if send_at_once { "send".to_string() } else { "check".to_string() }, label: "After you speak", options: vec![("check".into(), "Put the words in the box".into()), ("send".into(), "Send right away".into())], on_pick: move |p: String| change(info, json!({ "listen": { "sendAtOnce": p == "send" } }), problem) }
                     }
                     WaitSlider { wait_ms: s["listen"]["waitMs"].as_u64().unwrap_or(800), on_pick: move |ms: u64| change(info, json!({ "listen": { "waitMs": ms } }), problem) }
+                    div { class: ROW, "data-voice-talk-over": true,
+                        span { class: "flex min-w-0 flex-1 flex-col",
+                            span { class: "text-[14px] text-ink", "When I talk over a bot" }
+                            span { class: "text-[12px] text-ink-tertiary",
+                                "In voice chat. If the bot hears itself through your speakers and stops, use headphones or choose Off."
+                            }
+                        }
+                        Choice {
+                            value: s["listen"]["talkOver"].as_str().unwrap_or("keep").to_string(),
+                            label: "When I talk over a bot",
+                            options: vec![("keep".into(), "It goes quiet, keeps working".into()), ("stop".into(), "It stops".into()), ("off".into(), "Off".into())],
+                            on_pick: move |p: String| change(info, json!({ "listen": { "talkOver": p } }), problem),
+                        }
+                    }
                 }
             }
             h3 { class: SECTION, "Voice reply" }
@@ -700,6 +719,13 @@ pub struct Speaker {
     bot: Signal<String>,
     /// The reply being written now: which turn, and its text spoken (or queued) so far.
     live: Signal<Option<(String, String)>>,
+    /// The piece being played now.
+    now: Signal<Option<String>>,
+    /// What wasn't spoken when the person cut in or pressed Stop speaking (stage V4a): the piece
+    /// cut off first, then the rest, kept to be picked up again.
+    pub set_aside: Signal<Vec<String>>,
+    /// The turn the person cut in on: what more it writes is set aside, not spoken.
+    hushed: Signal<Option<String>>,
 }
 
 impl Speaker {
@@ -711,13 +737,24 @@ impl Speaker {
             problem: Signal::new(None),
             bot: Signal::new(bot),
             live: Signal::new(None),
+            now: Signal::new(None),
+            set_aside: Signal::new(Vec::new()),
+            hushed: Signal::new(None),
         }
     }
 
     /// Reads a reply after any before it: only the part not already spoken while it was written.
     pub fn read(mut self, id: String, text: String) {
-        let spoken = self.live.write().take().map(|(_, spoken)| spoken).unwrap_or_default();
+        let live = self.live.write().take();
+        let hushed = live.as_ref().is_some_and(|(turn, _)| self.hushed.peek().as_deref() == Some(turn.as_str()));
+        let spoken = live.map(|(_, spoken)| spoken).unwrap_or_default();
         let rest = past_spoken(&text, &spoken).map_or(text.as_str(), |at| &text[at..]);
+        if hushed {
+            // Cut in on: the rest is set aside, not spoken.
+            self.hushed.set(None);
+            self.set_aside.write().extend(all_pieces(rest));
+            return;
+        }
         self.add(&id, rest);
     }
 
@@ -727,6 +764,11 @@ impl Speaker {
         let mut live = self.live.write();
         if live.as_ref().is_none_or(|(t, _)| t != turn) {
             *live = Some((turn.to_string(), String::new()));
+            // A new reply: what was set aside from an earlier one isn't picked up any more.
+            if self.hushed.peek().as_deref() != Some(turn) {
+                self.hushed.set(None);
+                self.set_aside.write().clear();
+            }
         }
         let Some((_, spoken)) = live.as_mut() else { return };
         // The text can only grow; if it didn't (a fresh start), begin again.
@@ -739,9 +781,27 @@ impl Speaker {
         }
         *spoken = text[..upto].to_string();
         drop(live);
+        if self.hushed.peek().as_deref() == Some(turn) {
+            self.set_aside.write().extend(pieces);
+            return;
+        }
         for piece in pieces {
             self.add("live", &piece);
         }
+    }
+
+    /// The person cut in, or pressed Stop speaking (stage V4a): speaking stops at once, and the
+    /// piece cut off and the ones after it are set aside. More of the reply being written now is
+    /// set aside too, not spoken.
+    pub fn cut_in(mut self) {
+        let mut aside: Vec<String> = self.now.peek().iter().cloned().collect();
+        aside.extend(self.queue.write().drain(..).map(|p| p.text));
+        self.set_aside.set(aside);
+        let turn = self.live.peek().as_ref().map(|(turn, _)| turn.clone());
+        self.hushed.set(turn);
+        stop_playing();
+        self.now.set(None);
+        self.playing.set(None);
     }
 
     /// Reads this reply now, stopping whatever was being read.
@@ -753,6 +813,7 @@ impl Speaker {
     pub fn stop(mut self) {
         self.queue.write().clear();
         stop_playing();
+        self.now.set(None);
         self.playing.set(None);
     }
 
@@ -787,10 +848,12 @@ impl Speaker {
 
     fn next(mut self) {
         let Some(piece) = self.queue.write().pop_front() else {
+            self.now.set(None);
             self.playing.set(None);
             return;
         };
         self.prepare();
+        self.now.set(Some(piece.text.clone()));
         self.playing.set(Some(piece.id.clone()));
         spawn(async move {
             let taken = |s: &Self| s.playing.peek().as_deref() != Some(piece.id.as_str());
@@ -1088,6 +1151,17 @@ pub fn MicButton(disabled: bool, on_words: EventHandler<String>, on_problem: Eve
     }
 }
 
+/// Whether talking over a bot cuts in, by the setting (stage V4a).
+fn cuts_in(talk_over: &str) -> bool {
+    talk_over != "off"
+}
+
+/// Whether voice chat's microphone rests: while the bot thinks, and while it speaks if talking
+/// over it is Off (stage V4a). Otherwise it listens.
+fn mic_rests(playing: bool, waiting: bool, talk_over: &str) -> bool {
+    if playing { !cuts_in(talk_over) } else { waiting }
+}
+
 /// Voice chat's microphone on its way to Catbot: what the page has handed over since the last
 /// send, and whether the microphone rested before it.
 #[derive(Default)]
@@ -1113,6 +1187,9 @@ enum Phase {
 pub fn VoiceChat(bot_id: String, thread: String, name: String, working: bool) -> Element {
     let mut state = use_context::<Signal<State>>();
     let speaker = use_context::<Speaker>();
+    let info = use_context::<VoiceInfo>();
+    let talk_over = info.talk_over();
+    let over = use_signal(String::new);
     let mut phase = use_signal(|| Phase::Starting);
     let mut muted = use_signal(|| false);
     let mut heard_words = use_signal(String::new);
@@ -1153,6 +1230,7 @@ pub fn VoiceChat(bot_id: String, thread: String, name: String, working: bool) ->
                 }
             });
             spawn(async move {
+                let mut heard_over = 0u8;
                 loop {
                     crate::events::pause(120).await;
                     let (pcm, fresh, now) = {
@@ -1185,6 +1263,20 @@ pub fn VoiceChat(bot_id: String, thread: String, name: String, working: bool) ->
                         }
                     };
                     let current = phase.peek().clone();
+                    let talking = heard["state"] == "talking";
+                    // Talking over the bot (stage V4a): heard twice running, to be sure it's you.
+                    heard_over = if talking && speaker.playing.peek().is_some() { heard_over + 1 } else { 0 };
+                    if heard_over >= 2 && cuts_in(&over.peek()) {
+                        heard_over = 0;
+                        speaker.cut_in();
+                        heard_words.set(String::new());
+                        phase.set(Phase::Hearing);
+                        if *over.peek() == "stop" {
+                            let (bot, thread) = target.peek().clone();
+                            let _ = api::post(&format!("/api/bots/{bot}/interrupt"), &json!({ "threadId": thread })).await;
+                        }
+                        continue;
+                    }
                     match heard["state"].as_str().unwrap_or_default() {
                         "talking" if current == Phase::Listening => phase.set(Phase::Hearing),
                         "quiet" if current == Phase::Hearing => phase.set(Phase::Listening),
@@ -1224,15 +1316,17 @@ pub fn VoiceChat(bot_id: String, thread: String, name: String, working: bool) ->
         speaker.stop();
         open.set(false);
     });
-    // The bot done and nothing left to read: listen again. While a reply is read, the microphone
-    // rests, so it doesn't hear the bot.
+    // The bot done and nothing left to read: listen again. While the bot thinks, the microphone
+    // rests; while it speaks, it listens for you talking over it, unless that's Off (stage V4a).
     let playing = speaker.playing.read().is_some();
     let now = phase();
-    use_effect(use_reactive!(|working, playing, now| {
+    let mut over_now = over;
+    use_effect(use_reactive!(|working, playing, now, talk_over| {
+        over_now.set(talk_over.clone());
         if now == Phase::Waiting && !working && !playing {
             phase.set(Phase::Listening);
         }
-        let rest = playing || now == Phase::Waiting;
+        let rest = mic_rests(playing, now == Phase::Waiting, &talk_over);
         document::eval(&format!("window.catbotVoice && window.catbotVoice.pause({rest});"));
     }));
     let toggle_mute = move |_| {
@@ -1291,7 +1385,7 @@ pub fn VoiceChat(bot_id: String, thread: String, name: String, working: bool) ->
                             "{mute_label}"
                         }
                         if playing {
-                            button { r#type: "button", "data-voice-skip": true, class: "flex h-11 items-center gap-2 rounded-full bg-raised px-4 text-[14px] text-ink ring-1 ring-ink/10 hover:bg-raised-hover", onclick: move |_| speaker.stop(), "Stop speaking" }
+                            button { r#type: "button", "data-voice-skip": true, class: "flex h-11 items-center gap-2 rounded-full bg-raised px-4 text-[14px] text-ink ring-1 ring-ink/10 hover:bg-raised-hover", onclick: move |_| speaker.cut_in(), "Stop speaking" }
                         }
                         button { r#type: "button", "data-voice-end": true, class: "flex h-11 items-center gap-2 rounded-full bg-raised px-4 text-[14px] text-ink ring-1 ring-ink/10 hover:bg-raised-hover", onclick: move |_| open.set(false),
                             Icon { name: "x", size: 16 }
@@ -1346,6 +1440,17 @@ mod tests {
         assert_eq!(wait_words(300_000), "5 minutes");
         assert_eq!((WAITS.first(), WAITS.last()), (Some(&800), Some(&300_000)), "the server's bounds");
         assert!(WAITS.windows(2).all(|w| w[0] < w[1]));
+    }
+
+    #[test]
+    fn talking_over_a_bot_keeps_the_microphone_open_unless_off() {
+        // Speaking: the microphone listens for you cutting in, unless that's Off.
+        assert!(!mic_rests(true, true, "keep") && !mic_rests(true, false, "stop"));
+        assert!(mic_rests(true, true, "off"));
+        // Thinking: it rests, whatever the setting; listening for you: it's open.
+        assert!(mic_rests(false, true, "keep") && mic_rests(false, true, "off"));
+        assert!(!mic_rests(false, false, "off"));
+        assert!(cuts_in("keep") && cuts_in("stop") && !cuts_in("off"));
     }
 
     #[test]
