@@ -273,6 +273,10 @@ pub fn message(m: &Message, parent: Option<i64>) -> Value {
             if let Some(bot) = detail["botId"].as_str() {
                 fields["botId"] = json!(bot);
             }
+            // Read aloud and cut off here (voice stage V4b).
+            if let Some(to) = detail["spokenTo"].as_u64() {
+                fields["spokenTo"] = json!(to);
+            }
             fields
         }
         Role::Step if detail["kind"] == "image" => json!({

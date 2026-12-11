@@ -30,6 +30,14 @@ const SIMPLE_BUBBLE_MAX: &str = "max-w-[min(var(--chat-bubble-max),var(--chat-bu
 /// Their small round controls in the message box (`SIMPLE_CONTROL`).
 const SIMPLE_CONTROL: &str = "flex size-7 shrink-0 items-center justify-center rounded-full bg-ink/[0.06] text-ink-tertiary ring-[0.5px] ring-inset ring-ink/[0.08] hover:bg-ink/[0.09] hover:text-ink disabled:opacity-40";
 
+/// A reply cut off where it was read aloud to (voice stage V4b): what was heard, and the rest.
+/// None where it was heard to the end, or the mark isn't a place in it.
+fn cut_off(text: &str, spoken_to: Option<usize>) -> Option<(&str, &str)> {
+    let to = spoken_to.filter(|to| *to < text.len() && text.is_char_boundary(*to))?;
+    let (heard, unheard) = text.split_at(to);
+    (!unheard.trim().is_empty()).then_some((heard, unheard))
+}
+
 /// One message of the transcript.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Msg {
@@ -51,6 +59,8 @@ pub struct Msg {
     pub scheduled: Option<(f64, bool)>,
     /// Sent while the bot worked (stage 29.14): waiting for the turn to end, or steered into it.
     pub held: Held,
+    /// A reply read aloud and cut off: how far into it the person heard (voice stage V4b).
+    pub spoken_to: Option<usize>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -231,7 +241,8 @@ impl Msg {
         } else {
             Held::No
         };
-        Some(Msg { id, at, send_id, body, attachments, reactions, bot_id, scheduled, held })
+        let spoken_to = wire["spokenTo"].as_u64().map(|to| to as usize);
+        Some(Msg { id, at, send_id, body, attachments, reactions, bot_id, scheduled, held, spoken_to })
     }
 
     fn is_step(&self) -> bool {
@@ -528,7 +539,7 @@ pub fn Chat(bot: Bot) -> Element {
                     }
                 }
             }
-            crate::voice::Reader { replies, loaded }
+            crate::voice::Reader { replies, loaded, thread: bot.thread_id.clone() }
             crate::voice::LiveReader { live: thread_live }
             if (speaker.chat_open)() {
                 crate::voice::VoiceChat { bot_id: bot.id.clone(), thread: bot.thread_id.clone(), name: bot.name.clone(), working }
@@ -590,7 +601,7 @@ fn LiveTurn(
     rsx! {
         div { class: "contents", "data-live-turn": true,
             if !live.text.is_empty() {
-                Row { message: Msg { id: "live".into(), at: js_now(), send_id: None, body: Body::Reply(live.text), attachments: Vec::new(), reactions: Vec::new(), bot_id: live.bot_id, scheduled: None, held: Held::No }, bot_id, bot_color, speakers, room, live: true }
+                Row { message: Msg { id: "live".into(), at: js_now(), send_id: None, body: Body::Reply(live.text), attachments: Vec::new(), reactions: Vec::new(), bot_id: live.bot_id, scheduled: None, held: Held::No, spoken_to: None }, bot_id, bot_color, speakers, room, live: true }
             }
             TurnLine { steps: live.steps, started: live.started, thinking: live.thinking, writing: live.writing, thread, who, color: tint, mark: mark.unwrap_or_default() }
         }
@@ -1990,7 +2001,21 @@ fn Row(
                     }
                     div { class: "flex w-full items-center justify-start gap-1.5",
                         div { class: "{shape}", title: "{full_time}",
-                            div { class: "chat-md min-w-0 [&>*+*]:mt-2", dangerous_inner_html: "{html}" }
+                            // Read aloud and cut off (voice stage V4b): what was heard as usual, a
+                            // mark, and the rest a little dimmer.
+                            if let Some((heard, unheard)) = (!live).then(|| cut_off(text, message.spoken_to)).flatten() {
+                                if !heard.trim().is_empty() {
+                                    div { class: "chat-md min-w-0 [&>*+*]:mt-2", dangerous_inner_html: "{markdown::to_html_cached(heard).1}" }
+                                }
+                                div { "data-cut-off": true, class: "my-1.5 flex items-center gap-2 text-[11px] text-ink-tertiary",
+                                    span { class: "h-px flex-1 bg-hairline" }
+                                    span { "Cut off here" }
+                                    span { class: "h-px flex-1 bg-hairline" }
+                                }
+                                div { "data-unheard": true, class: "chat-md min-w-0 opacity-55 [&>*+*]:mt-2", dangerous_inner_html: "{markdown::to_html_cached(unheard).1}" }
+                            } else {
+                                div { class: "chat-md min-w-0 [&>*+*]:mt-2", dangerous_inner_html: "{html}" }
+                            }
                         }
                         crate::voice::SpeakButton { id: message.id.clone(), text: text.clone() }
                         span { class: "ml-2 self-end pb-1 text-[11px] tabular-nums text-ink-tertiary opacity-0 transition-opacity group-hover:opacity-100", "{when}" }
@@ -3115,6 +3140,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_reply_cut_off_aloud_splits_where_it_was_heard_to() {
+        let text = "Heard this. Not this.";
+        assert_eq!(cut_off(text, Some(12)), Some(("Heard this. ", "Not this.")));
+        assert_eq!(cut_off(text, None), None);
+        assert_eq!(cut_off(text, Some(text.len())), None, "heard to the end");
+        assert_eq!(cut_off("Done.   ", Some(5)), None, "only spaces left");
+        assert_eq!(cut_off("é", Some(1)), None, "not a place in it");
+    }
+
+    #[test]
     fn token_counts_read_short() {
         assert_eq!([token_count(640), token_count(8_400), token_count(9_000), token_count(84_321), token_count(200_000), token_count(1_000_000), token_count(1_250_000)],
             ["640", "8.4k", "9k", "84k", "200k", "1M", "1.2M"]);
@@ -3122,7 +3157,7 @@ mod tests {
     use serde_json::json;
 
     fn step(id: &str, name: &str, at: f64) -> Msg {
-        Msg { id: id.into(), at, send_id: None, body: Body::Step { name: name.into(), ok: Some(true) }, attachments: Vec::new(), reactions: Vec::new(), bot_id: None, scheduled: None, held: Held::No }
+        Msg { id: id.into(), at, send_id: None, body: Body::Step { name: name.into(), ok: Some(true) }, attachments: Vec::new(), reactions: Vec::new(), bot_id: None, scheduled: None, held: Held::No, spoken_to: None }
     }
 
     #[test]
@@ -3164,7 +3199,7 @@ mod tests {
     }
 
     fn bot_said(id: &str, by: Option<&str>, text: &str) -> Msg {
-        Msg { id: id.into(), at: 1.0, send_id: None, body: Body::Reply(text.into()), attachments: Vec::new(), reactions: Vec::new(), bot_id: by.map(str::to_string), scheduled: None, held: Held::No }
+        Msg { id: id.into(), at: 1.0, send_id: None, body: Body::Reply(text.into()), attachments: Vec::new(), reactions: Vec::new(), bot_id: by.map(str::to_string), scheduled: None, held: Held::No, spoken_to: None }
     }
 
     fn who(id: &str, name: &str) -> Speaker {
@@ -3223,7 +3258,7 @@ mod tests {
 
     #[test]
     fn steps_fold_into_runs() {
-        let reply = Msg { id: "r".into(), at: 3.0, send_id: None, body: Body::Reply("done".into()), attachments: Vec::new(), reactions: Vec::new(), bot_id: None, scheduled: None, held: Held::No };
+        let reply = Msg { id: "r".into(), at: 3.0, send_id: None, body: Body::Reply("done".into()), attachments: Vec::new(), reactions: Vec::new(), bot_id: None, scheduled: None, held: Held::No, spoken_to: None };
         let items = group(&[step("a", "Read", 1.0), step("b", "Read", 1.0), step("c", "Bash", 2.0), reply.clone(), step("d", "Edit", 4.0)]);
         assert_eq!(items.len(), 3);
         assert!(matches!(&items[0], Item::Run(steps) if steps.len() == 3));

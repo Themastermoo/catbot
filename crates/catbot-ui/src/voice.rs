@@ -719,8 +719,12 @@ pub struct Speaker {
     bot: Signal<String>,
     /// The reply being written now: which turn, and its text spoken (or queued) so far.
     live: Signal<Option<(String, String)>>,
-    /// The piece being played now.
-    now: Signal<Option<String>>,
+    /// The piece being played now: the reply it's from (or "live"), and its text.
+    now: Signal<Option<(String, String)>>,
+    /// The chat whose replies are read, for marking where one was cut off (voice stage V4b).
+    pub thread: Signal<String>,
+    /// The finished reply being read: its id and its whole text.
+    reading: Signal<Option<(String, String)>>,
     /// What wasn't spoken when the person cut in or pressed Stop speaking (stage V4a): the piece
     /// cut off first, then the rest, kept to be picked up again.
     pub set_aside: Signal<Vec<String>>,
@@ -738,6 +742,8 @@ impl Speaker {
             bot: Signal::new(bot),
             live: Signal::new(None),
             now: Signal::new(None),
+            thread: Signal::new(String::new()),
+            reading: Signal::new(None),
             set_aside: Signal::new(Vec::new()),
             hushed: Signal::new(None),
         }
@@ -750,11 +756,14 @@ impl Speaker {
         let spoken = live.map(|(_, spoken)| spoken).unwrap_or_default();
         let rest = past_spoken(&text, &spoken).map_or(text.as_str(), |at| &text[at..]);
         if hushed {
-            // Cut in on: the rest is set aside, not spoken.
+            // Cut in on: the rest is set aside, not spoken, and the reply marked where it was.
             self.hushed.set(None);
             self.set_aside.write().extend(all_pieces(rest));
+            let aside = self.set_aside.peek().clone();
+            self.mark(&id, &text, &aside);
             return;
         }
+        self.reading.set(Some((id.clone(), text.clone())));
         self.add(&id, rest);
     }
 
@@ -794,8 +803,16 @@ impl Speaker {
     /// piece cut off and the ones after it are set aside. More of the reply being written now is
     /// set aside too, not spoken.
     pub fn cut_in(mut self) {
-        let mut aside: Vec<String> = self.now.peek().iter().cloned().collect();
+        let cut = self.now.peek().clone();
+        let mut aside: Vec<String> = cut.iter().map(|(_, text)| text.clone()).collect();
         aside.extend(self.queue.write().drain(..).map(|p| p.text));
+        // A finished reply: marked where it was cut off now. One being written: once it's done.
+        if let Some((id, _)) = cut.filter(|(id, _)| id != "live")
+            && let Some((reading, body)) = self.reading.peek().clone()
+            && reading == id
+        {
+            self.mark(&id, &body, &aside);
+        }
         self.set_aside.set(aside);
         let turn = self.live.peek().as_ref().map(|(turn, _)| turn.clone());
         self.hushed.set(turn);
@@ -805,9 +822,23 @@ impl Speaker {
     }
 
     /// Reads this reply now, stopping whatever was being read.
-    pub fn read_now(self, id: String, text: String) {
+    pub fn read_now(mut self, id: String, text: String) {
         self.stop();
+        self.reading.set(Some((id.clone(), text.clone())));
         self.add(&id, &text);
+    }
+
+    /// Tells Catbot how far into a reply the person heard, from what wasn't spoken (V4b).
+    fn mark(self, id: &str, body: &str, unheard: &[String]) {
+        let thread = self.thread.peek().clone();
+        let Some(to) = cut_at(body, unheard) else { return };
+        if thread.is_empty() || id.starts_with("optimistic-") {
+            return;
+        }
+        let path = format!("/api/threads/{thread}/messages/{id}/spoken");
+        spawn(async move {
+            let _ = api::post(&path, &json!({ "to": to })).await;
+        });
     }
 
     pub fn stop(mut self) {
@@ -853,7 +884,7 @@ impl Speaker {
             return;
         };
         self.prepare();
-        self.now.set(Some(piece.text.clone()));
+        self.now.set(Some((piece.id.clone(), piece.text.clone())));
         self.playing.set(Some(piece.id.clone()));
         spawn(async move {
             let taken = |s: &Self| s.playing.peek().as_deref() != Some(piece.id.as_str());
@@ -934,6 +965,25 @@ pub fn ready_pieces(text: &str, from: usize) -> (Vec<String>, usize) {
     (pieces, start)
 }
 
+/// Where in `body` the `unheard` pieces (its last ones) begin, by their letters: what was heard
+/// ends there. None when nothing went unheard.
+fn cut_at(body: &str, unheard: &[String]) -> Option<usize> {
+    let mut left: usize = unheard.iter().map(|p| p.chars().filter(|c| !c.is_whitespace()).count()).sum();
+    if left == 0 {
+        return None;
+    }
+    for (at, c) in body.char_indices().rev() {
+        if c.is_whitespace() {
+            continue;
+        }
+        left -= 1;
+        if left == 0 {
+            return Some(at);
+        }
+    }
+    Some(0)
+}
+
 /// All of a finished text's pieces, the last unfinished one included.
 fn all_pieces(text: &str) -> Vec<String> {
     let (mut pieces, upto) = ready_pieces(text, 0);
@@ -966,9 +1016,11 @@ fn past_spoken(full: &str, spoken: &str) -> Option<usize> {
 /// Reads new replies aloud as they arrive (with voice reply on, or in voice chat). Replies already
 /// there when the chat opened are left alone.
 #[component]
-pub fn Reader(replies: Vec<(String, String)>, loaded: bool) -> Element {
+pub fn Reader(replies: Vec<(String, String)>, loaded: bool, thread: String) -> Element {
     let info = use_context::<VoiceInfo>();
     let speaker = use_context::<Speaker>();
+    let mut reading_in = speaker.thread;
+    use_effect(use_reactive!(|thread| reading_in.set(thread)));
     let mut seen = use_signal(|| None::<HashSet<String>>);
     use_drop(move || speaker.stop());
     use_effect(use_reactive!(|replies, loaded| {
@@ -1440,6 +1492,17 @@ mod tests {
         assert_eq!(wait_words(300_000), "5 minutes");
         assert_eq!((WAITS.first(), WAITS.last()), (Some(&800), Some(&300_000)), "the server's bounds");
         assert!(WAITS.windows(2).all(|w| w[0] < w[1]));
+    }
+
+    #[test]
+    fn where_a_reply_was_cut_off_is_found_from_what_went_unheard() {
+        let body = "The build passed.  The tests are next,\nand then the notes.";
+        let unheard = vec!["The tests are next,\nand then the notes.".to_string()];
+        assert_eq!(cut_at(body, &unheard), body.find("The tests"));
+        let all = all_pieces(body);
+        assert_eq!(cut_at(body, &all), Some(0));
+        assert_eq!(cut_at(body, &[]), None);
+        assert_eq!(cut_at("Héllo wörld.", &["wörld.".to_string()]), Some("Héllo ".len()));
     }
 
     #[test]

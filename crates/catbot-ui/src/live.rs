@@ -648,7 +648,7 @@ fn random() -> f64 {
 
 /// The person's message as it's shown before the server has it.
 pub fn optimistic(text: &str, send_id: &str, now: f64, attachments: Vec<crate::attach::Attached>) -> Msg {
-    Msg { id: format!("optimistic-{send_id}"), at: now, send_id: Some(send_id.to_string()), body: Body::Person(text.to_string()), attachments, reactions: Vec::new(), bot_id: None, scheduled: None, held: Held::No }
+    Msg { id: format!("optimistic-{send_id}"), at: now, send_id: Some(send_id.to_string()), body: Body::Person(text.to_string()), attachments, reactions: Vec::new(), bot_id: None, scheduled: None, held: Held::No, spoken_to: None }
 }
 
 #[cfg(test)]
@@ -789,7 +789,7 @@ mod tests {
     #[test]
     fn earlier_pages_go_in_front() {
         let mut s = state();
-        let m = |id: &str| Msg { id: id.into(), at: 0.0, send_id: None, body: Body::Reply(id.into()), attachments: Vec::new(), reactions: Vec::new(), bot_id: None, scheduled: None, held: Held::No };
+        let m = |id: &str| Msg { id: id.into(), at: 0.0, send_id: None, body: Body::Reply(id.into()), attachments: Vec::new(), reactions: Vec::new(), bot_id: None, scheduled: None, held: Held::No, spoken_to: None };
         s.loaded("t1", vec![m("c"), m("d")], true, false);
         s.loaded("t1", vec![m("a"), m("b")], false, true);
         let ids: Vec<_> = s.threads["t1"].messages.iter().map(|m| m.id.as_str()).collect();
@@ -818,7 +818,7 @@ mod tests {
     #[test]
     fn earlier_load_does_not_mark_unloaded_thread_loaded() {
         let mut s = state();
-        let m = |id: &str| Msg { id: id.into(), at: 0.0, send_id: None, body: Body::Reply(id.into()), attachments: Vec::new(), reactions: Vec::new(), bot_id: None, scheduled: None, held: Held::No };
+        let m = |id: &str| Msg { id: id.into(), at: 0.0, send_id: None, body: Body::Reply(id.into()), attachments: Vec::new(), reactions: Vec::new(), bot_id: None, scheduled: None, held: Held::No, spoken_to: None };
         s.threads.get_mut("t1").unwrap().loaded = false;
         s.loaded("t1", vec![m("cb-1")], false, true);
         assert!(!s.threads["t1"].loaded, "reconnect reload must still fetch the newest page");

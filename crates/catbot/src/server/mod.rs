@@ -34,6 +34,7 @@ pub mod handoffs;
 pub mod hearing;
 pub mod limits;
 pub mod reactions;
+pub mod spoken;
 pub mod secrets;
 pub mod usage;
 pub mod voice;
@@ -1453,7 +1454,7 @@ fn send_message(app: &Arc<App>, bot: Bot, body: Value) -> Answer {
         detail["attachments"] = json!(described);
     }
     // Reactions the bot hasn't heard about go with this message.
-    let reacted = format!("{}{}", reactions::untold_note(app, &conversation.id), changes::untold_note(app, &conversation.id));
+    let reacted = format!("{}{}{}", reactions::untold_note(app, &conversation.id), changes::untold_note(app, &conversation.id), spoken::untold_note(app, &conversation.id));
     if !reacted.is_empty() {
         detail["reactionNote"] = json!(reacted);
     }
@@ -1736,6 +1737,11 @@ async fn thread_route(app: &Arc<App>, thread: &str, rest: &[String], req: Reques
         (Method::POST, ["messages", message, "reactions"]) => {
             let message = urlencoding_decode(message);
             reactions::react(app, thread, &message, &json_body(req).await?)
+        }
+        // How far a reply read aloud was heard (voice stage V4b).
+        (Method::POST, ["messages", message, "spoken"]) => {
+            let message = urlencoding_decode(message);
+            spoken::mark(app, thread, &message, &json_body(req).await?)
         }
         (Method::POST, ["steer"]) => {
             let body = json_body(req).await?;

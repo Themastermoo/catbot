@@ -1899,6 +1899,55 @@ async fn reactions_show_on_messages_and_reach_the_bot_once() {
 }
 
 #[tokio::test]
+async fn a_reply_cut_off_aloud_is_marked_and_the_bot_hears_where_once() {
+    let s = setup().await;
+    let mut events = s.events().await;
+    until(&mut events, "hello", |f| f["kind"] == "hello").await;
+    let (_, made) = s.call("POST", "/api/bots", Some(json!({ "name": "Scout" }))).await;
+    let bot = made["bot"]["id"].as_str().unwrap().to_string();
+    let thread = made["bot"]["threadId"].as_str().unwrap().to_string();
+    s.call("POST", &format!("/api/bots/{bot}/messages"), Some(json!({ "text": "Plan the garden, from the beds to the fence", "threadId": thread }))).await;
+    let reply = until(&mut events, "reply", |f| f["kind"] == "message" && f["message"]["role"] == "bot" && f["message"]["kind"] == "text").await;
+    until(&mut events, "done", |f| runtime(f, "turn.completed")).await;
+    let (reply_id, text) = (reply["message"]["id"].as_str().unwrap().to_string(), reply["message"]["text"].as_str().unwrap().to_string());
+    let to = text.char_indices().filter(|(_, c)| *c == ' ').map(|(i, _)| i + 1).nth(2).unwrap();
+    let path = format!("/api/threads/{thread}/messages/{reply_id}/spoken");
+
+    // Marked, shown live and when the chat is read again.
+    let (status, answer) = s.call("POST", &path, Some(json!({ "to": to }))).await;
+    assert_eq!(status, 200, "{answer}");
+    let patch = until(&mut events, "patch", |f| f["kind"] == "message.patch").await;
+    assert_eq!(patch["message"]["spokenTo"], to);
+    let (_, page) = s.call("GET", &format!("/api/threads/{thread}/messages?limit=10"), None).await;
+    let shown = page["messages"].as_array().unwrap().iter().find(|m| m["id"] == reply_id.as_str()).unwrap().clone();
+    assert_eq!(shown["spokenTo"], to);
+
+    // Not a place in the reply, the person's own message, another chat's: refused.
+    assert_eq!(s.call("POST", &path, Some(json!({ "to": text.len() + 5 }))).await.0, 400);
+    assert_eq!(s.call("POST", &path, Some(json!({ "to": "half" }))).await.0, 400);
+    let mine = page["messages"].as_array().unwrap().iter().find(|m| m["role"] == "user").unwrap()["id"].as_str().unwrap().to_string();
+    assert_eq!(s.call("POST", &format!("/api/threads/{thread}/messages/{mine}/spoken"), Some(json!({ "to": 1 }))).await.0, 400);
+    assert_eq!(s.call("POST", &format!("/api/threads/{thread}/messages/cb-999999/spoken"), Some(json!({ "to": 1 }))).await.0, 404);
+
+    // The next message tells the bot where it was cut off, once.
+    s.call("POST", &format!("/api/bots/{bot}/messages"), Some(json!({ "text": "Sorry, go on", "threadId": thread }))).await;
+    let next = until(&mut events, "reply", |f| f["kind"] == "message" && f["message"]["role"] == "bot" && f["message"]["kind"] == "text").await;
+    until(&mut events, "done", |f| runtime(f, "turn.completed")).await;
+    let said = next["message"]["text"].as_str().unwrap();
+    assert!(said.contains("[Read aloud, your reply") && said.contains("was cut off after"), "{said}");
+    s.call("POST", &format!("/api/bots/{bot}/messages"), Some(json!({ "text": "Again", "threadId": thread }))).await;
+    let again = until(&mut events, "reply", |f| f["kind"] == "message" && f["message"]["role"] == "bot" && f["message"]["kind"] == "text").await;
+    assert!(!again["message"]["text"].as_str().unwrap().contains("Read aloud"));
+    until(&mut events, "done", |f| runtime(f, "turn.completed")).await;
+
+    // Heard to the end (picked up again): the mark goes.
+    assert_eq!(s.call("POST", &path, Some(json!({ "to": null }))).await.0, 200);
+    let (_, page) = s.call("GET", &format!("/api/threads/{thread}/messages?limit=10"), None).await;
+    let shown = page["messages"].as_array().unwrap().iter().find(|m| m["id"] == reply_id.as_str()).unwrap().clone();
+    assert!(shown.get("spokenTo").is_none(), "{shown}");
+}
+
+#[tokio::test]
 async fn a_chat_branches_from_a_message_and_the_bot_is_shown_it() {
     let s = setup().await;
     let mut events = s.events().await;
