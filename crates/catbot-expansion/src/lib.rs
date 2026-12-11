@@ -49,8 +49,11 @@ pub mod engine {
     /// The engine's way into Catbot (expansion stage E4): Catbot's own address on this computer,
     /// and a token for the `TOKEN_HEADER` header. With it the engine reaches
     /// `/api/from-expansion/`: the bots (`GET bots`), a message to one, which starts its turn
-    /// (`POST bots/<bot id>/messages {text}`), and a chat's messages
-    /// (`GET threads/<thread id>/messages`). Every call is written in Catbot's audit log.
+    /// (`POST bots/<bot id>/messages {text}`), a chat's messages
+    /// (`GET threads/<thread id>/messages`), and a notice in the person's Inbox
+    /// (`POST notices {text, level?, key?}`, level `info`, `warning` or `trouble`; a key keeps one
+    /// row per key until read, and `{key, clear: true}` marks it done; twenty an hour). Every
+    /// call is written in Catbot's audit log.
     pub const CATBOT_URL: &str = "CATBOT_URL";
     pub const TOKEN: &str = "CATBOT_EXPANSION_TOKEN";
     pub const TOKEN_HEADER: &str = "x-catbot-expansion-token";

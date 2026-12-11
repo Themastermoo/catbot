@@ -55,6 +55,11 @@ impl VoiceInfo {
         self.0.read()["settings"]["listen"]["sendAtOnce"] == true
     }
 
+    /// Whether voice chat picks up again by itself after a cut-in with no words (stage V4c).
+    pub fn pick_up_after_noise(&self) -> bool {
+        self.0.read()["settings"]["listen"]["pickUpAfterNoise"] != false
+    }
+
     /// What talking over a bot in voice chat does: "keep", "stop" or "off" (stage V4a).
     pub fn talk_over(&self) -> String {
         self.0.read()["settings"]["listen"]["talkOver"].as_str().unwrap_or("keep").to_string()
@@ -352,6 +357,20 @@ pub fn VoiceSettings() -> Element {
                             label: "When I talk over a bot",
                             options: vec![("keep".into(), "It goes quiet, keeps working".into()), ("stop".into(), "It stops".into()), ("off".into(), "Off".into())],
                             on_pick: move |p: String| change(info, json!({ "listen": { "talkOver": p } }), problem),
+                        }
+                    }
+                    {
+                        let after_noise = s["listen"]["pickUpAfterNoise"] != false;
+                        rsx! {
+                            div { class: ROW, "data-voice-pick-up": true,
+                                span { class: "flex min-w-0 flex-1 flex-col",
+                                    span { class: "text-[14px] text-ink", "Pick up after a noise" }
+                                    span { class: "text-[12px] text-ink-tertiary",
+                                        "If a cough or a door cuts a bot off and no words are heard, it goes on by itself. Say \u{201c}keep going\u{201d} or press Pick up any time."
+                                    }
+                                }
+                                crate::settings::Switch { checked: after_noise, disabled: false, label: "Pick up after a noise", on_toggle: move |_| change(info, json!({ "listen": { "pickUpAfterNoise": !after_noise } }), problem) }
+                            }
                         }
                     }
                 }
@@ -725,6 +744,10 @@ pub struct Speaker {
     pub thread: Signal<String>,
     /// The finished reply being read: its id and its whole text.
     reading: Signal<Option<(String, String)>>,
+    /// The reply the set-aside pieces are from: its id and whole text (stage V4c).
+    aside_of: Signal<Option<(String, String)>>,
+    /// Picked up again and being spoken: the reply, marked heard once it ends (stage V4c).
+    resuming: Signal<Option<String>>,
     /// What wasn't spoken when the person cut in or pressed Stop speaking (stage V4a): the piece
     /// cut off first, then the rest, kept to be picked up again.
     pub set_aside: Signal<Vec<String>>,
@@ -744,6 +767,8 @@ impl Speaker {
             now: Signal::new(None),
             thread: Signal::new(String::new()),
             reading: Signal::new(None),
+            aside_of: Signal::new(None),
+            resuming: Signal::new(None),
             set_aside: Signal::new(Vec::new()),
             hushed: Signal::new(None),
         }
@@ -777,6 +802,7 @@ impl Speaker {
             if self.hushed.peek().as_deref() != Some(turn) {
                 self.hushed.set(None);
                 self.set_aside.write().clear();
+                self.aside_of.set(None);
             }
         }
         let Some((_, spoken)) = live.as_mut() else { return };
@@ -807,6 +833,8 @@ impl Speaker {
         let mut aside: Vec<String> = cut.iter().map(|(_, text)| text.clone()).collect();
         aside.extend(self.queue.write().drain(..).map(|p| p.text));
         // A finished reply: marked where it was cut off now. One being written: once it's done.
+        self.resuming.set(None);
+        self.aside_of.set(None);
         if let Some((id, _)) = cut.filter(|(id, _)| id != "live")
             && let Some((reading, body)) = self.reading.peek().clone()
             && reading == id
@@ -828,10 +856,39 @@ impl Speaker {
         self.add(&id, &text);
     }
 
-    /// Tells Catbot how far into a reply the person heard, from what wasn't spoken (V4b).
-    fn mark(self, id: &str, body: &str, unheard: &[String]) {
+    /// Whether there's a reply cut off to pick up again (stage V4c).
+    pub fn can_pick_up(&self) -> bool {
+        self.aside_of.read().is_some() && !self.set_aside.read().is_empty()
+    }
+
+    /// Goes on speaking the reply cut off, from the start of the piece cut off (stage V4c). Once
+    /// it's all been heard, its mark goes. False if there's nothing to pick up.
+    pub fn pick_up(mut self) -> bool {
+        let Some((id, body)) = self.aside_of.peek().clone() else { return false };
+        let pieces = std::mem::take(&mut *self.set_aside.write());
+        if pieces.is_empty() {
+            return false;
+        }
+        self.aside_of.set(None);
+        stop_playing();
+        self.queue.write().clear();
+        self.playing.set(None);
+        self.reading.set(Some((id.clone(), body)));
+        self.resuming.set(Some(id.clone()));
+        for piece in pieces {
+            self.queue.write().push_back(Piece { id: id.clone(), text: piece, audio: Signal::new(Fetch::Idle) });
+        }
+        self.prepare();
+        self.next();
+        true
+    }
+
+    /// Tells Catbot how far into a reply the person heard, from what wasn't spoken (V4b), and
+    /// keeps which reply it is, to pick up again (V4c).
+    fn mark(mut self, id: &str, body: &str, unheard: &[String]) {
         let thread = self.thread.peek().clone();
         let Some(to) = cut_at(body, unheard) else { return };
+        self.aside_of.set(Some((id.to_string(), body.to_string())));
         if thread.is_empty() || id.starts_with("optimistic-") {
             return;
         }
@@ -881,6 +938,15 @@ impl Speaker {
         let Some(piece) = self.queue.write().pop_front() else {
             self.now.set(None);
             self.playing.set(None);
+            // Picked up again and spoken to the end: heard, so its mark goes.
+            if let Some(id) = self.resuming.write().take() {
+                let thread = self.thread.peek().clone();
+                if !thread.is_empty() {
+                    spawn(async move {
+                        let _ = api::post(&format!("/api/threads/{thread}/messages/{id}/spoken"), &json!({ "to": null })).await;
+                    });
+                }
+            }
             return;
         };
         self.prepare();
@@ -1203,6 +1269,26 @@ pub fn MicButton(disabled: bool, on_words: EventHandler<String>, on_problem: Eve
     }
 }
 
+/// Whether what was said asks the bot to go on where it was cut off (stage V4c): a short line
+/// such as "keep going", "go on", "where were you" or "pick up where I interrupted you".
+fn asks_to_pick_up(said: &str) -> bool {
+    let words: Vec<String> = said
+        .to_lowercase()
+        .split(|c: char| !c.is_alphanumeric() && c != '\'')
+        .filter(|w| !w.is_empty())
+        .map(str::to_string)
+        .collect();
+    if words.is_empty() || words.len() > 9 {
+        return false;
+    }
+    let line = words.join(" ");
+    let line = ["sorry ", "okay ", "ok ", "oh ", "please ", "yeah ", "yes "].iter().fold(line, |l, start| l.strip_prefix(start).map(str::to_string).unwrap_or(l));
+    let line = line.strip_suffix(" please").unwrap_or(&line).to_string();
+    const WHOLE: [&str; 9] = ["keep going", "go on", "continue", "carry on", "where were you", "you were saying", "resume", "pick up", "pick it up"];
+    const PART: [&str; 5] = ["pick up where", "pick up from where", "where you left off", "where i interrupted", "where you were"];
+    WHOLE.contains(&line.as_str()) || PART.iter().any(|p| line.contains(p))
+}
+
 /// Whether talking over a bot cuts in, by the setting (stage V4a).
 fn cuts_in(talk_over: &str) -> bool {
     talk_over != "off"
@@ -1242,6 +1328,9 @@ pub fn VoiceChat(bot_id: String, thread: String, name: String, working: bool) ->
     let info = use_context::<VoiceInfo>();
     let talk_over = info.talk_over();
     let over = use_signal(String::new);
+    let after_noise = info.pick_up_after_noise();
+    let mut noise_picks_up = use_signal(|| true);
+    use_effect(use_reactive!(|after_noise| noise_picks_up.set(after_noise)));
     let mut phase = use_signal(|| Phase::Starting);
     let mut muted = use_signal(|| false);
     let mut heard_words = use_signal(String::new);
@@ -1283,6 +1372,8 @@ pub fn VoiceChat(bot_id: String, thread: String, name: String, working: bool) ->
             });
             spawn(async move {
                 let mut heard_over = 0u8;
+                // Cut in on the bot, and nothing said since: a wordless "said" is a false alarm.
+                let mut cut_lately = false;
                 loop {
                     crate::events::pause(120).await;
                     let (pcm, fresh, now) = {
@@ -1320,6 +1411,7 @@ pub fn VoiceChat(bot_id: String, thread: String, name: String, working: bool) ->
                     heard_over = if talking && speaker.playing.peek().is_some() { heard_over + 1 } else { 0 };
                     if heard_over >= 2 && cuts_in(&over.peek()) {
                         heard_over = 0;
+                        cut_lately = true;
                         speaker.cut_in();
                         heard_words.set(String::new());
                         phase.set(Phase::Hearing);
@@ -1334,8 +1426,26 @@ pub fn VoiceChat(bot_id: String, thread: String, name: String, working: bool) ->
                         "quiet" if current == Phase::Hearing => phase.set(Phase::Listening),
                         "said" if matches!(current, Phase::Listening | Phase::Hearing) => {
                             let words = heard["text"].as_str().unwrap_or_default().trim().to_string();
+                            // Cut in with no words (a cough, a door): it goes on by itself after a
+                            // moment, if that's on (stage V4c).
                             if words.is_empty() {
+                                if cut_lately && *noise_picks_up.peek() && speaker.can_pick_up() {
+                                    crate::events::pause(600).await;
+                                    if speaker.pick_up() {
+                                        cut_lately = false;
+                                        phase.set(Phase::Waiting);
+                                        continue;
+                                    }
+                                }
                                 phase.set(Phase::Listening);
+                                continue;
+                            }
+                            cut_lately = false;
+                            // "Keep going", "pick up where I interrupted you": picked up by Catbot
+                            // itself, no call to the bot (stage V4c).
+                            if asks_to_pick_up(&words) && speaker.can_pick_up() && speaker.pick_up() {
+                                heard_words.set(words);
+                                phase.set(Phase::Waiting);
                                 continue;
                             }
                             document::eval("window.catbotVoice.pause(true);");
@@ -1438,6 +1548,15 @@ pub fn VoiceChat(bot_id: String, thread: String, name: String, working: bool) ->
                         }
                         if playing {
                             button { r#type: "button", "data-voice-skip": true, class: "flex h-11 items-center gap-2 rounded-full bg-raised px-4 text-[14px] text-ink ring-1 ring-ink/10 hover:bg-raised-hover", onclick: move |_| speaker.cut_in(), "Stop speaking" }
+                        } else if speaker.can_pick_up() {
+                            button { r#type: "button", "data-voice-pick-up-now": true, class: "flex h-11 items-center gap-2 rounded-full bg-raised px-4 text-[14px] text-ink ring-1 ring-ink/10 hover:bg-raised-hover",
+                                onclick: move |_| {
+                                    if speaker.pick_up() {
+                                        phase.set(Phase::Waiting);
+                                    }
+                                },
+                                "Pick up"
+                            }
                         }
                         button { r#type: "button", "data-voice-end": true, class: "flex h-11 items-center gap-2 rounded-full bg-raised px-4 text-[14px] text-ink ring-1 ring-ink/10 hover:bg-raised-hover", onclick: move |_| open.set(false),
                             Icon { name: "x", size: 16 }
@@ -1492,6 +1611,16 @@ mod tests {
         assert_eq!(wait_words(300_000), "5 minutes");
         assert_eq!((WAITS.first(), WAITS.last()), (Some(&800), Some(&300_000)), "the server's bounds");
         assert!(WAITS.windows(2).all(|w| w[0] < w[1]));
+    }
+
+    #[test]
+    fn picking_up_again_is_asked_for_in_a_few_words() {
+        for said in ["Keep going.", "go on", "Sorry, go on", "Pick up where I interrupted you.", "pick up from where I interrupted you", "Where were you?", "Okay, continue please", "carry on where you left off"] {
+            assert!(asks_to_pick_up(said), "{said}");
+        }
+        for said in ["", "Go on and tell me about the build instead of the tests", "keep going with the plan but use the second option", "What's next?", "Stop"] {
+            assert!(!asks_to_pick_up(said), "{said}");
+        }
     }
 
     #[test]

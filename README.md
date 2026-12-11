@@ -401,7 +401,10 @@ expansion depends on pinned to a Catbot release tag; changes to it only ever add
   - `CATBOT_EXPANSION_DATA`: its own folder, kept across updates and removal;
   - `CATBOT_URL` and `CATBOT_EXPANSION_TOKEN`: its way into Catbot, at
     `/api/from-expansion/` with the token in `x-catbot-expansion-token`: `GET bots`,
-    `POST bots/<id>/messages {text}` (starts the bot's turn), `GET threads/<id>/messages`.
+    `POST bots/<id>/messages {text}` (starts the bot's turn), `GET threads/<id>/messages`, and
+    `POST notices {text, level?, key?}` (a line in the person's Inbox from the expansion, which
+    opens its tab; `level` is `info`, `warning` or `trouble`; a `key` keeps one row per key until
+    it's read, and `{key, clear: true}` marks it done once things are well again; twenty an hour).
   An engine that stops is started again; after five stops in ten minutes it's left stopped.
 - **Its pages**: Catbot passes `/x/<id>/<path>` to the engine's `/<path>`, at home and from paired
   devices, adding `x-catbot-prefix` (`/x/<id>`) and `x-catbot-device`.

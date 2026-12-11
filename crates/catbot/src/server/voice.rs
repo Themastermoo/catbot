@@ -74,6 +74,9 @@ pub struct Listen {
     /// V4a): "keep" stops it speaking and lets it work on, "stop" stops its work too, "off" rests
     /// the microphone while it speaks, as before.
     pub talk_over: String,
+    /// Voice chat: after cutting in with no words (a cough, a door), the bot picks up again by
+    /// itself (Settings › Voice › Pick up after a noise, stage V4c; on by default, Moo's choice).
+    pub pick_up_after_noise: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -95,7 +98,7 @@ pub struct Reply {
 
 impl Default for Listen {
     fn default() -> Self {
-        Listen { on: false, place: "local".into(), model: "base.en".into(), online_model: "gpt-4o-mini-transcribe".into(), send_at_once: false, wait_ms: super::hearing::WAIT_LEAST, talk_over: "keep".into() }
+        Listen { on: false, place: "local".into(), model: "base.en".into(), online_model: "gpt-4o-mini-transcribe".into(), send_at_once: false, wait_ms: super::hearing::WAIT_LEAST, talk_over: "keep".into(), pick_up_after_noise: true }
     }
 }
 
@@ -1156,6 +1159,8 @@ mod tests {
         assert_eq!(now.listen.talk_over, "keep", "talking over a bot stops it speaking, by default");
         assert_eq!(changed(now.clone(), &json!({ "listen": { "talkOver": "off" } })).unwrap().listen.talk_over, "off");
         assert!(changed(now.clone(), &json!({ "listen": { "talkOver": "shout" } })).is_err());
+        assert!(now.listen.pick_up_after_noise, "picks up after a noise, by default");
+        assert!(!changed(now.clone(), &json!({ "listen": { "pickUpAfterNoise": false } })).unwrap().listen.pick_up_after_noise);
         let voiced = changed(now, &json!({ "bots": { "b1": { "kokoro": "11" } } })).unwrap();
         assert_eq!(voiced.bots["b1"]["kokoro"], "11");
         let cleared = changed(voiced, &json!({ "bots": { "b1": { "kokoro": "" } } })).unwrap();

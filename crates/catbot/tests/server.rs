@@ -6135,6 +6135,46 @@ async fn an_installed_expansion_s_engine_runs_beside_catbot_behind_its_key() {
     let (_, audit) = s.call("GET", "/api/audit?kind=expansion", None).await;
     assert!(audit.to_string().contains("Catbot Studio sent Rhymer a message") && audit.to_string().contains("battle_start ran"), "{audit}");
 
+    // A notice for the person's Inbox (stage E4c): from the expansion and opening its tab, one row
+    // per key until it's read, done once the engine says it's well again, and twenty an hour.
+    let notices = format!("{from}/notices");
+    let notice = |body: Value| {
+        let (client, notices, token) = (client.clone(), notices.clone(), engine.token.clone());
+        async move {
+            let answer = client.post(&notices).header("x-catbot-expansion-token", &token).json(&body).send().await.unwrap();
+            let status = answer.status().as_u16();
+            (status, answer.json::<Value>().await.unwrap_or(Value::Null))
+        }
+    };
+    assert_eq!(client.post(&notices).json(&json!({ "text": "hi" })).send().await.unwrap().status(), 401, "not without its token");
+    let (status, _) = notice(json!({ "level": "trouble", "text": "ComfyUI on the NVIDIA card stopped", "key": "copy.comfyui-nvidia" })).await;
+    assert_eq!(status, 201);
+    let (status, _) = notice(json!({ "level": "trouble", "text": "ComfyUI on the NVIDIA card stopped\nRestarted 3 times in 10 minutes", "key": "copy.comfyui-nvidia" })).await;
+    assert_eq!(status, 201);
+    let (_, inbox) = s.call("GET", "/api/inbox", None).await;
+    let from_studio: Vec<Value> = inbox["rows"].as_array().unwrap().iter().filter(|r| r["origin"]["expansion"] == "studio").cloned().collect();
+    assert_eq!(from_studio.len(), 1, "one row per key: {inbox}");
+    let row = &from_studio[0];
+    assert_eq!((row["kind"].as_str(), row["tab"].as_str(), row["level"].as_str(), row["from"]["name"].as_str()), (Some("notice"), Some("info"), Some("trouble"), Some("Catbot Studio")), "{row}");
+    assert!(row["text"].as_str().unwrap().contains("Restarted 3 times") && row["unread"] == true, "the newest, unread: {row}");
+    let (_, count) = s.call("GET", "/api/inbox/count", None).await;
+    assert!(count["count"].as_u64().unwrap() >= 1, "{count}");
+    for wrong in [json!({ "text": " " }), json!({ "text": "x", "level": "loud" }), json!({ "text": "x", "key": "has space" }), json!({ "clear": true })] {
+        assert_eq!(notice(wrong.clone()).await.0, 400, "{wrong}");
+    }
+    let (status, cleared) = notice(json!({ "key": "copy.comfyui-nvidia", "clear": true })).await;
+    assert_eq!((status, cleared["cleared"].as_u64()), (200, Some(1)), "{cleared}");
+    let (_, inbox) = s.call("GET", "/api/inbox", None).await;
+    let row = inbox["rows"].as_array().unwrap().iter().find(|r| r["origin"]["expansion"] == "studio").unwrap().clone();
+    assert_eq!(row["tab"], "done", "{row}");
+    let (_, audit) = s.call("GET", "/api/audit?kind=expansion", None).await;
+    assert!(audit.to_string().contains("Catbot Studio put a notice in the Inbox: ComfyUI on the NVIDIA card stopped"), "{audit}");
+    for n in 2..server::inbox::NOTICES_HOURLY {
+        assert_eq!(notice(json!({ "level": "info", "text": format!("note {n}") })).await.0, 201, "notice {n}");
+    }
+    assert_eq!(notice(json!({ "text": "one too many" })).await.0, 429, "twenty an hour");
+
+
     // It stops: started again, behind a new key.
     let _ = client.get(format!("http://127.0.0.1:{}/crash", engine.port)).header("x-catbot-expansion-key", &engine.key).send().await;
     until_engine("restarting").await;

@@ -54,6 +54,10 @@ pub struct Row {
     pub thread: String,
     pub title: String,
     pub message: Option<String>,
+    /// The expansion a notice is from (its id): it opens that tab, not a chat.
+    pub expansion: String,
+    /// An expansion's notice: "info", "warning" or "trouble".
+    pub level: String,
     pub text: String,
     /// When, in ms since the epoch.
     pub at: f64,
@@ -96,6 +100,8 @@ impl Row {
             thread: w["origin"]["threadId"].as_str().unwrap_or_default().to_string(),
             title: w["origin"]["title"].as_str().unwrap_or_default().to_string(),
             message: w["origin"]["messageId"].as_str().map(str::to_string),
+            expansion: w["origin"]["expansion"].as_str().unwrap_or_default().to_string(),
+            level: w["level"].as_str().unwrap_or_default().to_string(),
             text: w["text"].as_str().unwrap_or_default().to_string(),
             at: w["at"].as_f64().unwrap_or(0.0),
             unread: w["unread"] == true,
@@ -121,6 +127,11 @@ impl Row {
             (Some(Card::Question), _) => "Asks you a question".into(),
             (Some(Card::Fix { .. }), _) => "Needs fixing".into(),
             (_, "result") => "Trigger report".into(),
+            (_, "notice") if !self.expansion.is_empty() => match self.level.as_str() {
+                "trouble" => "Trouble".into(),
+                "info" => "News".into(),
+                _ => "Needs a look".into(),
+            },
             (_, "notice") => "Needs a look".into(),
             _ => "Message".into(),
         }
@@ -385,8 +396,24 @@ impl Default for Inbox {
 }
 
 /// Opens a chat from the Inbox: in the main view, or on a phone instead of the panel.
+/// Opens where a row came from: its chat, or the expansion's tab for an expansion's notice.
+pub fn open_row_place(state: Signal<State>, ui: Ui, inbox: Inbox, row: &Row) {
+    if row.expansion.is_empty() {
+        return open_chat(state, ui, inbox, &row.place, &row.thread);
+    }
+    let (mut showing, mut settings) = (ui.expansion, ui.settings_open);
+    settings.set(false);
+    showing.set(Some(row.expansion.clone()));
+    close_on_phone(inbox);
+}
+
 pub fn open_chat(state: Signal<State>, ui: Ui, inbox: Inbox, bot: &str, thread: &str) {
     crate::chats::open(state, ui, bot, thread);
+    close_on_phone(inbox);
+}
+
+/// On a phone the Inbox covers the screen: it closes once something is opened from it.
+fn close_on_phone(inbox: Inbox) {
     let mut open = inbox.open;
     spawn(async move {
         let mut phone = document::eval("dioxus.send(window.matchMedia('(max-width: 767px)').matches)");
@@ -482,7 +509,7 @@ pub fn InboxPanel() -> Element {
             let mut reading = inbox.reading;
             reading.set(Some(row.id.clone()));
         } else {
-            open_chat(state, ui, inbox, &row.place, &row.thread);
+            open_row_place(state, ui, inbox, &row);
         }
     };
     let run = move |(row, action): (Row, Action)| match action {
@@ -497,7 +524,7 @@ pub fn InboxPanel() -> Element {
         }
         Action::Open => {
             inbox.read(&row);
-            open_chat(state, ui, inbox, &row.place, &row.thread);
+            open_row_place(state, ui, inbox, &row);
         }
         Action::Fix => fix(ui, &row),
         Action::Check => {
@@ -993,6 +1020,18 @@ mod tests {
         assert_eq!(news.headline(), "Morning: all clear");
         assert_eq!(actions(&news), [Action::Done, Action::Open]);
         assert!(news.matches("morning CLEAR") && !news.matches("rain"));
+    }
+
+    #[test]
+    fn an_expansion_s_notice_reads_as_its_level_and_opens_its_tab() {
+        let notice = row(json!({ "id": "in-9", "kind": "notice", "tab": "info", "level": "trouble", "from": { "name": "Catbot Studio", "color": "slate" }, "origin": { "expansion": "studio" }, "text": "ComfyUI on the NVIDIA card stopped\nRestarted 3 times", "unread": true }));
+        assert_eq!((notice.expansion.as_str(), notice.subject(), notice.headline()), ("studio", "Trouble".to_string(), "ComfyUI on the NVIDIA card stopped".to_string()));
+        assert_eq!(notice.place_label(), None, "no chat to name");
+        assert_eq!(actions(&notice), [Action::Done, Action::Open]);
+        let note = row(json!({ "id": "in-10", "kind": "notice", "tab": "info", "level": "info", "from": { "name": "Catbot Studio" }, "origin": { "expansion": "studio" }, "text": "x" }));
+        assert_eq!(note.subject(), "News");
+        let failed = row(json!({ "id": "in-11", "kind": "notice", "tab": "info", "from": { "name": "Scout" }, "origin": { "threadId": "t1" }, "text": "x" }));
+        assert_eq!((failed.expansion.as_str(), failed.subject()), ("", "Needs a look".to_string()));
     }
 
     #[test]

@@ -551,6 +551,7 @@ pub async fn from_engine(app: &Arc<App>, rest: &[&str], req: axum::extract::Requ
             Ok((StatusCode::OK, json!({ "bots": shown })))
         }
         (&Method::POST, ["bots", bot, "messages"]) => message_bot(app, known, bot, &body),
+        (&Method::POST, ["notices"]) => notice(app, known, &body),
         (&Method::GET, ["threads", thread, "messages"]) => {
             let limit = query.as_deref().and_then(|q| q.split('&').find_map(|p| p.strip_prefix("limit="))).and_then(|l| l.parse::<usize>().ok()).unwrap_or(50).min(200);
             let messages = app.with_store(|store| store.messages(thread, limit)).ok_or((StatusCode::NOT_FOUND, "no such chat".to_string()))?;
@@ -563,6 +564,34 @@ pub async fn from_engine(app: &Arc<App>, rest: &[&str], req: axum::extract::Requ
         }
         _ => Err((StatusCode::NOT_FOUND, "an expansion can't do that through Catbot".into())),
     }
+}
+
+/// A notice from an expansion for the person's Inbox: `{text, level?, key?}`, or `{key, clear:
+/// true}` once what it said is well again.
+fn notice(app: &Arc<App>, known: &Known, body: &Value) -> super::Answer {
+    let key = match body.get("key") {
+        None | Some(Value::Null) => None,
+        Some(k) => Some(
+            k.as_str()
+                .filter(|k| !k.is_empty() && k.len() <= 100 && k.chars().all(|c| c.is_ascii_alphanumeric() || "-_.:".contains(c)))
+                .ok_or((StatusCode::BAD_REQUEST, "a key is up to 100 letters, digits, - _ . or :".to_string()))?,
+        ),
+    };
+    if body["clear"] == true {
+        let key = key.ok_or((StatusCode::BAD_REQUEST, "which notices (\"key\")".to_string()))?;
+        let cleared = super::inbox::expansion_clear(app, known.id, key);
+        return Ok((StatusCode::OK, json!({ "cleared": cleared })));
+    }
+    let text = body["text"].as_str().map(str::trim).filter(|t| !t.is_empty()).ok_or((StatusCode::BAD_REQUEST, "say what (\"text\")".to_string()))?;
+    let level = match body["level"].as_str() {
+        None => "warning",
+        Some(l @ ("info" | "warning" | "trouble")) => l,
+        Some(_) => return Err((StatusCode::BAD_REQUEST, "level is info, warning or trouble".into())),
+    };
+    let id = super::inbox::expansion_notice(app, known.id, level, text, key).map_err(|e| (StatusCode::TOO_MANY_REQUESTS, e))?;
+    let first: String = text.lines().next().unwrap_or_default().chars().take(120).collect();
+    audit(app, &format!("{} put a notice in the Inbox: {first}", known.name));
+    Ok((StatusCode::CREATED, json!({ "id": id })))
 }
 
 /// A message from an expansion to a bot: shown as from it, and the bot's turn starts.

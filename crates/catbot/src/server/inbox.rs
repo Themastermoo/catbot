@@ -20,6 +20,10 @@
 //! * `POST /api/inbox/:id/read`     one row read
 //! * `POST /api/inbox/:id/done`     a line of news done with (an ask has to be answered)
 //!
+//! An expansion's engine can file a notice too (`POST /api/from-expansion/notices`): a line from
+//! the expansion rather than a chat, which opens the expansion's tab. A notice with a `key` keeps
+//! one row per key until it's read, and the engine can mark it done once things are well again.
+//!
 //! Each change sends an `inbox` frame; a new message also carries its row, for a notification.
 
 use std::collections::HashMap;
@@ -40,11 +44,15 @@ const ROWS_SHOWN: usize = 200;
 const TEXT_MAX: usize = 2000;
 /// Messages from one chat in an hour: enough for real news, too few for a loop to bury the person.
 pub const MESSAGES_HOURLY: usize = 10;
+/// Notices from one expansion in an hour.
+pub const NOTICES_HOURLY: usize = 20;
 
 /// One change at a time to the kept lines.
 static CHANGING: Mutex<()> = Mutex::new(());
 /// When each chat last sent the person messages, for the hourly limit.
 static SENT: Mutex<Option<HashMap<String, Vec<std::time::Instant>>>> = Mutex::new(None);
+/// When each expansion last filed notices, for its hourly limit.
+static NOTICED: Mutex<Option<HashMap<String, Vec<std::time::Instant>>>> = Mutex::new(None);
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -65,6 +73,12 @@ pub struct Line {
     /// trigger keeps one row.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub job: Option<String>,
+    /// The expansion a notice is from (its id), for a line with no chat.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expansion: Option<String>,
+    /// An expansion's notice: "info", "warning" or "trouble".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub level: Option<String>,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -288,7 +302,29 @@ fn line_tab(line: &Line) -> &'static str {
     if line.done || (line.kind == "result" && line.seen) { "done" } else { "info" }
 }
 
+/// An expansion's notice: from the expansion, and opening its tab.
+fn expansion_row(line: &Line, id: &str) -> Row {
+    let name = super::expansions::KNOWN.iter().find(|k| k.id == id).map(|k| k.name).unwrap_or(id);
+    Row {
+        id: line.id.clone(),
+        kind: "notice",
+        tab: line_tab(line),
+        at: line.at,
+        unread: !line.seen,
+        wire: json!({
+            "id": line.id,
+            "from": { "name": name, "color": "slate" },
+            "origin": { "expansion": id },
+            "level": line.level.as_deref().unwrap_or("info"),
+            "text": line.text,
+        }),
+    }
+}
+
 fn line_row_cached(store: &Store, lookup: &mut Lookup, line: &Line) -> Option<Row> {
+    if let Some(id) = &line.expansion {
+        return Some(expansion_row(line, id));
+    }
     let conversation = lookup.conversation(store, &line.thread_id)?.clone();
     let focus = if line.kind == "message" { line.id.strip_prefix("cb-").and_then(|n| n.parse().ok()) } else { None };
     Some(Row {
@@ -311,6 +347,9 @@ fn line_row_cached(store: &Store, lookup: &mut Lookup, line: &Line) -> Option<Ro
 }
 
 fn line_row(store: &Store, line: &Line) -> Option<Row> {
+    if let Some(id) = &line.expansion {
+        return Some(expansion_row(line, id));
+    }
     let conversation = store.conversation(&line.thread_id).ok().flatten()?;
     let focus = if line.kind == "message" { line.id.strip_prefix("cb-").and_then(|n| n.parse().ok()) } else { None };
     Some(Row {
@@ -459,7 +498,7 @@ pub fn read_chat(app: &App, thread: &str) {
     let marked = app.with_store(|store| store.set_unread(thread, false)).unwrap_or(false);
     let lines = change(app, |_, kept| {
         let mut any = false;
-        for line in kept.lines.iter_mut().filter(|l| l.thread_id == thread && !l.seen) {
+        for line in kept.lines.iter_mut().filter(|l| !l.thread_id.is_empty() && l.thread_id == thread && !l.seen) {
             line.seen = true;
             any = true;
         }
@@ -528,6 +567,49 @@ pub fn message_person(app: &App, grant: &super::bot_tools::Grant, args: &Value) 
     });
     answered_in(app, &grant.thread);
     Ok("It's in their Inbox and they were notified. Their answer comes as their next message in this chat.".into())
+}
+
+/// A notice from an expansion's engine: one line, or with a `key` one row per key until read.
+/// Refused past [`NOTICES_HOURLY`] in an hour.
+pub fn expansion_notice(app: &App, expansion: &str, level: &str, text: &str, key: Option<&str>) -> Result<String, String> {
+    {
+        let mut noticed = NOTICED.lock().unwrap_or_else(|e| e.into_inner());
+        let recent = noticed.get_or_insert_with(HashMap::new).entry(expansion.to_string()).or_default();
+        recent.retain(|at| at.elapsed() < std::time::Duration::from_secs(3600));
+        if recent.len() >= NOTICES_HOURLY {
+            return Err(format!("{NOTICES_HOURLY} notices in the last hour is the most allowed"));
+        }
+        recent.push(std::time::Instant::now());
+    }
+    let id = format!("in-{}", uuid::Uuid::new_v4().simple());
+    add(app, Line {
+        id: id.clone(),
+        kind: "notice".into(),
+        text: clip(text),
+        at: now_ms(),
+        job: key.map(|k| format!("expansion:{expansion}:{k}")),
+        expansion: Some(expansion.to_string()),
+        level: Some(level.to_string()),
+        ..Line::default()
+    });
+    Ok(id)
+}
+
+/// An expansion's notices with this key, done with (what they said is well again). How many.
+pub fn expansion_clear(app: &App, expansion: &str, key: &str) -> usize {
+    let job = format!("expansion:{expansion}:{key}");
+    let mut count = 0;
+    change(app, |_, kept| {
+        for line in kept.lines.iter_mut().filter(|l| l.job.as_deref() == Some(job.as_str()) && !l.done) {
+            line.done = true;
+            count += 1;
+        }
+        count > 0
+    });
+    if count > 0 {
+        changed(app);
+    }
+    count
 }
 
 /// The inbox's routes.
