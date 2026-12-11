@@ -221,12 +221,21 @@ pub async fn route(app: &Arc<App>, method: &Method, rest: &[&str], req: Request,
         (&Method::GET, [id, "models"]) => {
             let engine = find(id)?;
             let fallback: Vec<&str> = engine.models.iter().map(|(id, _)| *id).filter(|id| !id.is_empty()).collect();
-            // An agent program's own models, as it listed them the last time it ran.
-            if engine.kind == Kind::Agent
-                && let Some(known) = crate::acp::known_models(engine)
-            {
-                let labels: Vec<Value> = known.options.iter().map(|(id, label)| json!({ "id": id, "label": label })).collect();
-                return Ok((StatusCode::OK, json!({ "models": known.options.iter().map(|(id, _)| id).collect::<Vec<_>>(), "labels": labels, "live": true })));
+            // An agent program's own models, as it listed them the last time it ran; never run,
+            // and `?ask=1` (the model menu): asked for now, by starting it (stage 37.5).
+            if engine.kind == Kind::Agent {
+                let known = match crate::acp::known_models(engine) {
+                    Some(known) => Some(known),
+                    None if super::query_param(&req, "ask").is_some() => match ask_agent_models(engine).await {
+                        Ok(known) => Some(known),
+                        Err(problem) => return Ok((StatusCode::OK, json!({ "models": fallback, "live": false, "problem": problem }))),
+                    },
+                    None => None,
+                };
+                if let Some(known) = known {
+                    let labels: Vec<Value> = known.options.iter().map(|(id, label)| json!({ "id": id, "label": label })).collect();
+                    return Ok((StatusCode::OK, json!({ "models": known.options.iter().map(|(id, _)| id).collect::<Vec<_>>(), "labels": labels, "live": true })));
+                }
             }
             if engine.kind != Kind::Api {
                 return Ok((StatusCode::OK, json!({ "models": fallback, "live": false })));
@@ -442,6 +451,14 @@ async fn signed_in_after(app: &Arc<App>, engine: &'static Engine) {
         set_work(app, engine.id, json!({ "problem": problem }), None);
     }
     app.hub.send(json!({ "kind": "engines" }));
+}
+
+/// An agent program's models, asked of it (stage 37.5): installed first, and in a folder of its own.
+async fn ask_agent_models(engine: &'static Engine) -> Result<crate::acp::AgentModels, String> {
+    let program = engines::agent_program(engine).ok_or_else(|| format!("Install {} first.", engine.name))?;
+    let folder = engines::agents_dir().ok_or("Catbot has no folder for its AI programs")?.join(engine.id).join("asking");
+    let env = engines::agent_env(engine, &program);
+    crate::acp::ask_models(engine, program, env, folder).await
 }
 
 /// The program to run an engine's login with: Claude Code's command, or the agent's program.

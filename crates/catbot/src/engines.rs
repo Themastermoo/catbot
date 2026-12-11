@@ -502,6 +502,10 @@ pub const ALL: &[Engine] = &[
         sign_in: "Sign in with Google in this bot's settings",
         key_page: "https://antigravity.google/docs/ide/extensions",
         download: Some(&ANTIGRAVITY_DOWNLOAD),
+        // Shown before it has been signed in and asked (stage 37.5, Moo 2026-12-11: "let's
+        // populate the models prior"): what 1.5.0 offered Catbot on Moo's PC, 2026-12-09. Once
+        // it has run, its own list replaces this.
+        models: &[("gemini-4-hydrogen", "Gemini 4 Hydrogen")],
         ..BLANK
     },
     // Meta's Muse Code: Catbot downloads it and signs it in with a code at Meta's page. The

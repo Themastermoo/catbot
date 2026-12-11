@@ -160,13 +160,23 @@ fn ModelMenu(bot: Bot, engines: Vec<Value>, plan: Option<Value>, on_done: EventH
     let mut others = use_signal(|| false);
     let mut live = use_signal(|| None::<Vec<(String, String)>>);
     let mut problem = use_signal(|| None::<String>);
+    // Asking the AI for its models (an agent program starts to say, stage 37.5), and why it couldn't.
+    let mut asking = use_signal(|| true);
+    let mut unlisted = use_signal(|| None::<String>);
     let engine = engines.iter().find(|e| e["id"] == bot.engine.as_str()).cloned();
     let engine_id = bot.engine.clone();
     // An AI with a list of its own (Codex, Pi, local ones): asked for once the menu opens.
     use_hook(move || {
         let id = engine_id.clone();
         spawn(async move {
-            if let Ok(answer) = api::get(&format!("/api/engines/{id}/models")).await
+            let answer = api::get(&format!("/api/engines/{id}/models?ask=1")).await;
+            asking.set(false);
+            if let Ok(answer) = &answer
+                && let Some(why) = answer["problem"].as_str()
+            {
+                unlisted.set(Some(why.to_string()));
+            }
+            if let Ok(answer) = answer
                 && answer["live"] == true
             {
                 let labels = answer["labels"].as_array().cloned().unwrap_or_default();
@@ -258,6 +268,11 @@ fn ModelMenu(bot: Bot, engines: Vec<Value>, plan: Option<Value>, on_done: EventH
                             }
                         }
                     }
+                }
+                if models.is_empty() && asking() {
+                    p { class: "px-3 py-1.5 text-[12px] text-ink-tertiary", "data-models-asking": true, "Asking {engine_name} for its models…" }
+                } else if let Some(why) = unlisted().filter(|_| models.is_empty()) {
+                    p { class: "px-3 py-1.5 text-[12px] text-ink-secondary", "data-models-problem": true, "No models listed: {why}" }
                 }
                 if hidden > 0 && !all() {
                     button { r#type: "button", class: "{MENU_ROW} pl-8 text-ink-secondary", "data-all-models": true, onclick: move |_| all.set(true),

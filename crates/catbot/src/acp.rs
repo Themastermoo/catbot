@@ -577,6 +577,80 @@ fn remember_models(engine: &Engine, models: &AgentModels) {
     }
 }
 
+/// One agent program asked for its models at a time (stage 37.5).
+static ASKING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Asks an agent program for its models without a chat (stage 37.5, Moo 2026-12-11: "We don't
+/// have a model select for antigravity yet"): starts it in `folder`, opens a session, reads the
+/// models (and thinking levels) it offers, kept as a chat's are, and ends it. The trouble, in the
+/// words a chat would show, if it can't.
+pub async fn ask_models(engine: &'static Engine, program: PathBuf, env: Vec<(String, String)>, folder: PathBuf) -> Result<AgentModels, String> {
+    let _one = ASKING.lock().await;
+    if let Some(known) = known_models(engine) {
+        return Ok(known);
+    }
+    std::fs::create_dir_all(&folder).map_err(|e| format!("couldn't make {}: {e}", folder.display()))?;
+    if engine.id == "gemini" {
+        gemini::undo_key_switch(&env);
+    }
+    let mut command = Command::new(&program);
+    command
+        .args((engine.args)(PermissionMode::Default, ""))
+        .envs(env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
+        .current_dir(&folder)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    #[cfg(windows)]
+    command.creation_flags(0x0800_0000);
+    let mut child = command.spawn().map_err(|err| format!("couldn't start {}: {err}", engine.name))?;
+    let stdin = child.stdin.take().expect("stdin is piped");
+    let stdout = child.stdout.take().expect("stdout is piped");
+    let stderr = child.stderr.take().expect("stderr is piped");
+    let mut stderr_tail = AbortOnDrop(tokio::spawn(read_stderr_tail(stderr, 1500)));
+    let link = Link { stdin: Arc::new(tokio::sync::Mutex::new(stdin)), waiting: Arc::default(), next: Arc::default() };
+    // Nothing listens for what it says along the way: there's no chat.
+    let (tx, _) = mpsc::channel(1);
+    let workspace = Workspace { folder: folder.clone(), roots: vec![folder.clone()], mode: PermissionMode::Default, catbot: None };
+    let reader = AbortOnDrop(tokio::spawn(read(stdout, link.clone(), tx, Answerer::local(), Arc::default(), workspace)));
+    let asked = async {
+        let init = link
+            .call(
+                "initialize",
+                json!({
+                    "protocolVersion": 1,
+                    "clientInfo": { "name": "catbot", "version": env!("CARGO_PKG_VERSION") },
+                    "clientCapabilities": { "fs": { "readTextFile": false, "writeTextFile": false }, "terminal": false },
+                }),
+                Some(START_TIME),
+            )
+            .await?;
+        let offered: Vec<String> = init["authMethods"].as_array().map(|m| m.iter().filter_map(|m| m["id"].as_str().map(str::to_string)).collect()).unwrap_or_default();
+        let keeps_own = crate::engines::agent_sign_in(engine).is_some();
+        if let Some(method) = engine.auth.iter().filter(|_| !keeps_own).find(|wanted| offered.iter().any(|o| o == *wanted)) {
+            let _ = link.call("authenticate", json!({ "methodId": method }), Some(START_TIME)).await;
+        }
+        link.call("session/new", json!({ "cwd": folder.display().to_string(), "mcpServers": [] }), Some(START_TIME)).await
+    }
+    .await;
+    let _ = child.start_kill();
+    let opened = match asked {
+        Ok(opened) => opened,
+        Err(problem) => {
+            let tail = tokio::time::timeout(Duration::from_secs(2), &mut stderr_tail.0).await.ok().and_then(|r| r.ok()).unwrap_or_default();
+            return Err(explain(engine, &problem, &tail));
+        }
+    };
+    drop(reader);
+    if let Some(levels) = thought_levels(&opened["configOptions"]) {
+        remember_levels(engine, &levels);
+    }
+    let models = agent_models(&opened).ok_or_else(|| format!("{} doesn't say which models it has; it uses its own.", engine.name))?;
+    remember_models(engine, &models);
+    Ok(models)
+}
+
 /// The models this agent offered last time it ran. Unknown until a bot has used it once.
 pub fn known_models(engine: &Engine) -> Option<AgentModels> {
     if let Some(seen) = SEEN_MODELS.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|s| s.get(engine.id)) {
