@@ -105,7 +105,7 @@ pub fn Sidebar(bots: ReadSignal<Vec<Bot>>, selected: Signal<Option<String>>) -> 
     };
     // On a phone the list gives way to the open chat.
     let phone = if (ui.showing_chat)() { "max-md:hidden" } else { "" };
-    let pick = move |id: String| {
+    let mut pick = move |id: String| {
         let (mut map, mut board) = (ui.map, ui.board);
         map.set(false);
         board.set(false);
@@ -207,8 +207,46 @@ pub fn Sidebar(bots: ReadSignal<Vec<Bot>>, selected: Signal<Option<String>>) -> 
             }
             div { class: "min-h-0 flex-1 overflow-y-auto",
                 if let Some(chief) = chief {
-                    div { "data-sidebar-tiles": true, class: "flex flex-wrap justify-center gap-x-1 gap-y-3 px-3 pb-4 pt-2.5",
-                        ChiefTile { selected: selected.read().as_deref() == Some(chief.id.as_str()), bot: chief, on_select: pick }
+                    {
+                        // Clicking the tile opens the chat and its chats (stage 37.4): open while
+                        // it's shown; clicked again, folded.
+                        let is_selected = selected.read().as_deref() == Some(chief.id.as_str());
+                        let chats_open = unfolded.read().contains(&chief.id) || chat_found(&chief, &query.read());
+                        let (fold_id, new_id) = (chief.id.clone(), chief.id.clone());
+                        rsx! {
+                            div { "data-sidebar-tiles": true, class: "flex flex-wrap justify-center gap-x-1 gap-y-3 px-3 pb-2 pt-2.5",
+                                ChiefTile {
+                                    selected: is_selected,
+                                    unfolded: chats_open,
+                                    bot: chief.clone(),
+                                    on_select: move |id: String| {
+                                        let mut open = unfolded.write();
+                                        if is_selected && open.contains(&fold_id) {
+                                            open.remove(&fold_id);
+                                        } else {
+                                            open.insert(fold_id.clone());
+                                        }
+                                        drop(open);
+                                        pick(id);
+                                    },
+                                }
+                            }
+                            if chats_open {
+                                div { "data-chief-chats": true, class: "flex flex-col gap-px px-3 pb-3",
+                                    button {
+                                        r#type: "button",
+                                        "data-row-new-chat": "{chief.id}",
+                                        class: "flex min-h-8 w-full items-center gap-1.5 rounded-md py-1 pl-6 pr-3 text-left text-[13px] text-ink-secondary hover:bg-raised/30 hover:text-ink",
+                                        onclick: move |_| chats::start(state, ui, new_id.clone()),
+                                        Icon { name: "plus", size: 13 }
+                                        "New chat"
+                                    }
+                                    ChatList { bot: chief.clone(), current: is_selected, query: query.read().clone() }
+                                }
+                            } else {
+                                div { class: "pb-2" }
+                            }
+                        }
                     }
                 }
                 div { class: "flex flex-col gap-0.5 px-3",
@@ -385,9 +423,10 @@ fn status_label(bot: &Bot) -> &'static str {
 }
 
 /// The Chief of Staff, as a tile above the list (`SidebarBotTile`, primary): its picture large,
-/// with the crown, and its name under it.
+/// with the crown, and its name under it. Clicking it opens the chat and its chats under the
+/// tile; the paw at its lower left is the desktop pet switch (stage 37.4).
 #[component]
-fn ChiefTile(bot: Bot, selected: bool, on_select: EventHandler<String>) -> Element {
+fn ChiefTile(bot: Bot, selected: bool, unfolded: bool, on_select: EventHandler<String>) -> Element {
     let (id, key_id) = (bot.id.clone(), bot.id.clone());
     let waiting = bot.activity == Activity::WaitingOnYou;
     let working = bot.activity == Activity::Working;
@@ -399,6 +438,7 @@ fn ChiefTile(bot: Bot, selected: bool, on_select: EventHandler<String>) -> Eleme
             tabindex: 0,
             "aria-label": "{label}",
             "aria-current": if selected { "page" },
+            "aria-expanded": "{unfolded}",
             "data-sidebar-bot-row": "{bot.id}",
             "data-sidebar-tile": "primary",
             "data-cat-follow": true,
@@ -412,7 +452,7 @@ fn ChiefTile(bot: Bot, selected: bool, on_select: EventHandler<String>) -> Eleme
                 }
             },
             span { class: "relative flex",
-                crate::pets::PetPicture { bot: bot.clone(), ring: "var(--tile)", centered: true,
+                crate::pets::PetPicture { bot: bot.clone(), ring: "var(--tile)", centered: true, paw_only: true,
                     BotMark { picture: bot.picture.clone(), color: bot.color.clone(), initial: bot.initial(), size: 60, mark: bot.mark.clone(), state: bot.activity.mood().to_string() }
                 }
                 span { "data-chief-badge": true, "aria-hidden": "true", class: "absolute -bottom-px -right-px flex size-4 items-center justify-center rounded-full text-white ring-2 ring-[var(--tile)] {CROWN}",

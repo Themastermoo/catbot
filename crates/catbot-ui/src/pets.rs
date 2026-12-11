@@ -147,6 +147,11 @@ pub fn PetPicture(
     /// Under a centred picture (the Chief of Staff's tile) rather than one at the row's start.
     #[props(default)]
     centered: bool,
+    /// Only the paw opens the switch, and it always shows (the Chief of Staff's tile, stage 37.4:
+    /// Moo, "clicking the main COS icon should open up the chat and chat options, with the paw
+    /// always visible in the lower left corner and that being the desktop pet switch").
+    #[props(default)]
+    paw_only: bool,
     children: Element,
 ) -> Element {
     let mut open = use_signal(|| false);
@@ -158,6 +163,57 @@ pub fn PetPicture(
     }
     // The card is 248px; under the 60px tile picture it's centred, otherwise it starts at the picture.
     let place = if centered { "-left-[94px]" } else { "-left-1" };
+    let card = rsx! {
+        if open() {
+            div { class: "fixed inset-0 z-30", "data-pet-backdrop": true,
+                onclick: move |e| {
+                    e.stop_propagation();
+                    open.set(false);
+                },
+            }
+            div {
+                role: "dialog",
+                "aria-label": "{name} as a desktop pet",
+                "data-pet-card": "{bot.id}",
+                class: "absolute {place} top-full z-40 mt-1.5 w-[248px] cursor-default rounded-2xl border-[0.5px] border-edge bg-panel p-3 text-left shadow-xl",
+                onclick: move |e| e.stop_propagation(),
+                onkeydown: move |e| {
+                    e.stop_propagation();
+                    if e.key() == Key::Escape {
+                        open.set(false);
+                    }
+                },
+                PetSwitch { bot: bot.clone() }
+            }
+        }
+    };
+    if paw_only {
+        // The paw is the switch: lit while the bot is a pet, faint while it isn't.
+        let paw = if bot.pet { "text-accent" } else { "text-ink-tertiary hover:text-ink" };
+        return rsx! {
+            span { class: "relative flex",
+                {children}
+                button {
+                    r#type: "button",
+                    title: if bot.pet { "{name} is a desktop pet" } else { "Desktop pet" },
+                    "aria-label": "{name} as a desktop pet",
+                    "aria-haspopup": "dialog",
+                    "aria-expanded": "{open()}",
+                    "data-pet-picture": "{bot.id}",
+                    "data-pet-paw": true,
+                    class: "absolute -bottom-0.5 -left-0.5 flex size-[18px] items-center justify-center rounded-full focus-visible:outline-2 focus-visible:outline-accent {paw}",
+                    background: "{ring}",
+                    onclick: move |e| {
+                        e.stop_propagation();
+                        open.toggle();
+                    },
+                    onkeydown: move |e| e.stop_propagation(),
+                    crate::sidebar::Icon { name: "paw", size: 11, filled: bot.pet }
+                }
+                {card}
+            }
+        };
+    }
     rsx! {
         span { class: "relative flex",
             span {
@@ -187,28 +243,7 @@ pub fn PetPicture(
                     }
                 }
             }
-            if open() {
-                div { class: "fixed inset-0 z-30", "data-pet-backdrop": true,
-                    onclick: move |e| {
-                        e.stop_propagation();
-                        open.set(false);
-                    },
-                }
-                div {
-                    role: "dialog",
-                    "aria-label": "{name} as a desktop pet",
-                    "data-pet-card": "{bot.id}",
-                    class: "absolute {place} top-full z-40 mt-1.5 w-[248px] cursor-default rounded-2xl border-[0.5px] border-edge bg-panel p-3 text-left shadow-xl",
-                    onclick: move |e| e.stop_propagation(),
-                    onkeydown: move |e| {
-                        e.stop_propagation();
-                        if e.key() == Key::Escape {
-                            open.set(false);
-                        }
-                    },
-                    PetSwitch { bot: bot.clone() }
-                }
-            }
+            {card}
         }
     }
 }
