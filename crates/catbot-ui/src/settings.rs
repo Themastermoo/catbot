@@ -204,11 +204,11 @@ pub fn BotSettings(bot: Bot) -> Element {
                 div { class: "flex flex-col gap-4 pt-4",
                     // Moo's order (2026-11-27): AI, instructions, name and role, then the rest. A
                     // channel, which has no AI of its own, starts with its name.
-                    // Which AI, its model, backups and skills (the approval level is in its panel's
-                    // Approvals tab, Moo, 2026-11-27).
+                    // Which AI, its model and skills (the approval level is in its panel's
+                    // Approvals tab, Moo, 2026-11-27; its fallback AIs under its model in Details,
+                    // stage 37.6).
                     div { class: CARD, hidden: channel,
                         crate::engines::EnginePicker { bot: bot.clone(), saving: saving(), change }
-                        crate::engines::Backups { bot: bot.clone(), saving: saving(), change }
                         crate::skills::BotSkills { bot: bot.clone(), saving: saving(), change }
                     }
                     if channel {

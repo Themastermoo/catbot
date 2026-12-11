@@ -1647,9 +1647,9 @@ async fn a_bot_on_an_agent_program_streams_asks_and_resumes() {
     // Out of quota mid-turn: the turn goes to its backup (any AI, not just Claude and Codex).
     s.call("PATCH", &format!("/api/bots/{bot}"), Some(json!({ "approvalMode": "full", "backups": [{ "engine": "claude", "model": "" }] }))).await;
     s.call("POST", &format!("/api/bots/{bot}/messages"), Some(json!({ "text": "use the quota", "threadId": thread }))).await;
-    let note = until(&mut events, "backup note", |f| f["kind"] == "message" && f["message"]["kind"] == "activity" && f["message"]["tool"]["name"].as_str().is_some_and(|n| n.contains("backup"))).await;
+    let note = until(&mut events, "backup note", |f| f["kind"] == "message" && f["message"]["kind"] == "activity" && f["message"]["tool"]["name"].as_str().is_some_and(|n| n.contains("next in line"))).await;
     let said = note["message"]["tool"]["name"].as_str().unwrap();
-    assert!(said.contains("Grok CLI turned the last turn away at its usage limit") && said.contains("Claude (a backup) is answering"), "{said}");
+    assert!(said.contains("Grok CLI turned the last turn away at its usage limit") && said.contains("Claude (next in line) is answering"), "{said}");
     until(&mut events, "backup reply", |f| f["kind"] == "message" && f["message"]["role"] == "bot" && f["message"]["kind"] == "text").await;
 }
 
@@ -2182,20 +2182,21 @@ async fn a_backup_ai_answers_when_the_bots_own_is_at_a_limit() {
         .await;
     assert_eq!(changed["bot"]["backups"][1]["engine"], "xai");
     s.call("POST", &format!("/api/bots/{bot}/messages"), Some(json!({ "text": "limit me", "threadId": thread }))).await;
-    let note = until(&mut events, "note", |f| f["kind"] == "message" && f["message"]["kind"] == "activity" && f["message"]["tool"]["name"].as_str().is_some_and(|n| n.contains("backup"))).await;
+    let note = until(&mut events, "note", |f| f["kind"] == "message" && f["message"]["kind"] == "activity" && f["message"]["tool"]["name"].as_str().is_some_and(|n| n.contains("next in line"))).await;
     let said = note["message"]["tool"]["name"].as_str().unwrap();
-    assert!(said.contains("Claude turned the last turn away at its usage limit") && said.contains("OpenAI · gpt-test (a backup) is answering"), "{said}");
+    assert!(said.contains("Claude turned the last turn away at its usage limit") && said.contains("OpenAI · gpt-test (next in line) is answering"), "{said}");
     let ask = until(&mut events, "ask", |f| runtime(f, "request.opened")).await;
     let request = ask["event"]["requestId"].as_str().unwrap().to_string();
     s.call("POST", &format!("/api/threads/{thread}/respond"), Some(json!({ "requestId": request, "behavior": "allow" }))).await;
     until(&mut events, "done", |f| runtime(f, "turn.completed")).await;
 
-    // The next message goes straight to the backup; with OpenAI at Catbot's limit, to the next one.
+    // The next message tries Claude again, even at its limit (stage 37.6, Moo's choice); turned
+    // away again, with OpenAI at Catbot's own limit, the one after answers.
     s.call("PUT", "/api/limits", Some(json!({ "engines": { "openai": { "session": 100 } } }))).await;
-    let (status, _) = s.call("POST", &format!("/api/bots/{bot}/messages"), Some(json!({ "text": "Again", "threadId": thread }))).await;
+    let (status, _) = s.call("POST", &format!("/api/bots/{bot}/messages"), Some(json!({ "text": "limit me", "threadId": thread }))).await;
     assert_eq!(status, 202);
-    let note = until(&mut events, "note", |f| f["kind"] == "message" && f["message"]["kind"] == "activity" && f["message"]["tool"]["name"].as_str().is_some_and(|n| n.contains("Grok"))).await;
-    assert!(note["message"]["tool"]["name"].as_str().unwrap().contains("Grok (xAI) · gpt-test (a backup)"));
+    let note = until(&mut events, "grok note", |f| f["kind"] == "message" && f["message"]["kind"] == "activity" && f["message"]["tool"]["name"].as_str().is_some_and(|n| n.contains("Grok"))).await;
+    assert!(note["message"]["tool"]["name"].as_str().unwrap().contains("Grok (xAI) · gpt-test (next in line)"));
     let ask = until(&mut events, "ask", |f| runtime(f, "request.opened")).await;
     let request = ask["event"]["requestId"].as_str().unwrap().to_string();
     s.call("POST", &format!("/api/threads/{thread}/respond"), Some(json!({ "requestId": request, "behavior": "allow" }))).await;
@@ -2204,11 +2205,12 @@ async fn a_backup_ai_answers_when_the_bots_own_is_at_a_limit() {
     let labels: Vec<&str> = by_engine["rows"].as_array().unwrap().iter().filter_map(|r| r["label"].as_str()).collect();
     assert!(labels.contains(&"Grok (xAI)") && labels.contains(&"OpenAI"), "{labels:?}");
 
-    // None can go: the message is refused, saying why.
-    s.call("PUT", "/api/limits", Some(json!({ "engines": { "openai": { "session": 100 }, "xai": { "session": 100 } } }))).await;
-    let (status, refused) = s.call("POST", &format!("/api/bots/{bot}/messages"), Some(json!({ "text": "Once more", "threadId": thread }))).await;
-    assert_eq!(status, 429);
-    assert!(refused["error"].as_str().unwrap().contains("its backups can't go either"), "{refused}");
+    // A message Claude answers goes to Claude, though it was at its limit a moment ago.
+    let (status, _) = s.call("POST", &format!("/api/bots/{bot}/messages"), Some(json!({ "text": "Once more", "threadId": thread }))).await;
+    assert_eq!(status, 202);
+    let reply = until(&mut events, "reply", |f| f["kind"] == "message" && f["message"]["role"] == "bot" && f["message"]["kind"] == "text").await;
+    assert!(reply["message"]["text"].as_str().unwrap().contains("Once more"), "{reply}");
+    until(&mut events, "done", |f| runtime(f, "turn.completed")).await;
 }
 
 #[tokio::test]
@@ -2254,12 +2256,13 @@ async fn retry_asks_again_whether_a_usage_limit_is_still_there() {
     let bot = made["bot"]["id"].as_str().unwrap().to_string();
     let thread = made["bot"]["threadId"].as_str().unwrap().to_string();
 
-    // Claude turns a turn away until 2100: Catbot holds it back till then.
+    // Claude turns a turn away until 2100. The next message still goes to it (stage 37.6, Moo's
+    // choice: the bot's own AI is tried at every message).
     s.call("POST", &format!("/api/bots/{bot}/messages"), Some(json!({ "text": "limit me", "threadId": thread }))).await;
     until(&mut events, "done", |f| runtime(f, "turn.completed")).await;
-    let (status, refused) = s.call("POST", &format!("/api/bots/{bot}/messages"), Some(json!({ "text": "Again", "threadId": thread }))).await;
-    assert_eq!(status, 429, "{refused}");
-    assert!(refused["error"].as_str().unwrap().contains("turned the last turn away at its usage limit"), "{refused}");
+    let (status, sent) = s.call("POST", &format!("/api/bots/{bot}/messages"), Some(json!({ "text": "Again", "threadId": thread }))).await;
+    assert_eq!(status, 202, "{sent}");
+    until(&mut events, "done", |f| runtime(f, "turn.completed")).await;
 
     // Retry (stage 36.25): the plan isn't full (here it can't be read at all), so Claude can go.
     let (status, retried) = s.call("POST", "/api/limits/retry", None).await;
@@ -2286,10 +2289,10 @@ async fn a_limit_that_doesnt_say_when_lifts_is_said_to_be_guessed() {
     // Claude says it's at its limit but not until when, and its plan can't be read here: the
     // note says Catbot's time is a guess (stage 36.20), not when the limit lifts.
     s.call("POST", &format!("/api/bots/{bot}/messages"), Some(json!({ "text": "limit quietly", "threadId": thread }))).await;
-    let note = until(&mut events, "note", |f| f["kind"] == "message" && f["message"]["kind"] == "activity" && f["message"]["tool"]["name"].as_str().is_some_and(|n| n.contains("backup"))).await;
+    let note = until(&mut events, "note", |f| f["kind"] == "message" && f["message"]["kind"] == "activity" && f["message"]["tool"]["name"].as_str().is_some_and(|n| n.contains("next in line"))).await;
     let said = note["message"]["tool"]["name"].as_str().unwrap();
     assert!(said.contains("Claude turned the last turn away at its usage limit and didn't say for how long (Catbot tries it again at "), "{said}");
-    assert!(said.contains("OpenAI · gpt-test (a backup) is answering") && !said.contains(" until "), "{said}");
+    assert!(said.contains("OpenAI · gpt-test (next in line) is answering") && !said.contains(" until "), "{said}");
 }
 
 #[tokio::test]
@@ -5185,9 +5188,9 @@ async fn a_bot_on_codex_signs_in_streams_asks_and_resumes() {
     // At Codex's usage limit, a backup answers instead.
     s.call("PATCH", &format!("/api/bots/{bot}"), Some(json!({ "backups": [{ "engine": "claude", "model": "" }] }))).await;
     s.call("POST", &format!("/api/bots/{bot}/messages"), Some(json!({ "text": "over quota", "threadId": thread }))).await;
-    let note = until(&mut events, "backup note", |f| f["kind"] == "message" && f["message"]["kind"] == "activity" && f["message"]["tool"]["name"].as_str().is_some_and(|n| n.contains("backup"))).await;
+    let note = until(&mut events, "backup note", |f| f["kind"] == "message" && f["message"]["kind"] == "activity" && f["message"]["tool"]["name"].as_str().is_some_and(|n| n.contains("next in line"))).await;
     let said = note["message"]["tool"]["name"].as_str().unwrap();
-    assert!(said.contains("Codex (ChatGPT) turned the last turn away at its usage limit") && said.contains("Claude (a backup) is answering"), "{said}");
+    assert!(said.contains("Codex (ChatGPT) turned the last turn away at its usage limit") && said.contains("Claude (next in line) is answering"), "{said}");
     until(&mut events, "reply", |f| f["kind"] == "message" && f["message"]["role"] == "bot" && f["message"]["kind"] == "text").await;
 }
 
@@ -6774,7 +6777,7 @@ async fn an_ai_that_stops_working_is_told_retried_and_handed_to_a_backup() {
     s.call("PATCH", &format!("/api/bots/{bot}"), Some(json!({ "backups": [{ "engine": "xai", "model": "grok-test" }] }))).await;
     plan.lock().unwrap().push_back(401);
     say("again").await;
-    let note = until(&mut events, "backup note", |f| f["kind"] == "message" && f["message"]["tool"]["name"].as_str().is_some_and(|t| t.contains("(a backup) is answering"))).await;
+    let note = until(&mut events, "backup note", |f| f["kind"] == "message" && f["message"]["tool"]["name"].as_str().is_some_and(|t| t.contains("(next in line) is answering"))).await;
     assert!(note["message"]["tool"]["name"].as_str().unwrap().starts_with("notice: OpenAI turned its key away, so Grok"), "{note}");
     let reply = until(&mut events, "reply", |f| f["kind"] == "message" && f["message"]["role"] == "bot").await;
     assert_eq!(reply["message"]["text"], "Hello from Grok.");
@@ -6809,6 +6812,52 @@ async fn an_ai_that_stops_working_is_told_retried_and_handed_to_a_backup() {
     let reply = until(&mut events, "reply", |f| f["kind"] == "message" && f["message"]["role"] == "bot").await;
     assert_eq!(reply["message"]["text"], "Hello from OpenAI.");
     assert!(openai_row(&s.call("GET", "/api/engines", None).await.1)["trouble"].is_null());
+}
+
+#[tokio::test]
+async fn a_turn_goes_down_the_line_of_fallbacks_until_one_answers() {
+    let s = setup().await;
+    let mut events = s.events().await;
+    until(&mut events, "hello", |f| f["kind"] == "hello").await;
+    let queue = || std::sync::Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new()));
+    let (openai_plan, grok_plan, groq_plan) = (queue(), queue(), queue());
+    for (engine, name, plan) in [("openai", "OpenAI", &openai_plan), ("xai", "Grok", &grok_plan), ("groq", "Groq", &groq_plan)] {
+        let at = listen(flaky_api(name, plan.clone())).await;
+        s.call("PUT", &format!("/api/engines/{engine}/key"), Some(json!({ "key": "sk-test-1234", "url": format!("http://{at}/v1") }))).await;
+    }
+    let (_, made) = s.call("POST", "/api/bots", Some(json!({ "name": "Scout" }))).await;
+    let bot = made["bot"]["id"].as_str().unwrap().to_string();
+    let thread = made["bot"]["threadId"].as_str().unwrap().to_string();
+    s.call("PATCH", &format!("/api/bots/{bot}"), Some(json!({ "modelSelection": { "instanceId": "openai", "model": "gpt-test" } }))).await;
+    s.call("PATCH", &format!("/api/bots/{bot}"), Some(json!({ "backups": [{ "engine": "xai", "model": "grok-test" }, { "engine": "groq", "model": "groq-test" }] }))).await;
+    let say = |text: &'static str| {
+        let (s, bot, thread) = (&s, bot.clone(), thread.clone());
+        async move { s.call("POST", &format!("/api/bots/{bot}/messages"), Some(json!({ "text": text, "threadId": thread }))).await }
+    };
+    let switches = async || -> Vec<String> {
+        let (_, page) = s.call("GET", &format!("/api/threads/{thread}/messages?limit=50"), None).await;
+        page["messages"].as_array().unwrap().iter().filter_map(|m| m["tool"]["name"].as_str().filter(|n| n.contains("next in line")).map(str::to_string)).collect()
+    };
+
+    // OpenAI is rate limited and Grok's server fails twice (and once more on its retry): Groq,
+    // third in line, answers, and the chat says each switch (stage 37.6).
+    openai_plan.lock().unwrap().push_back(429);
+    grok_plan.lock().unwrap().extend([418, 418]);
+    say("hi").await;
+    let reply = until(&mut events, "reply", |f| f["kind"] == "message" && f["message"]["role"] == "bot" && f["message"]["kind"] == "text").await;
+    assert_eq!(reply["message"]["text"], "Hello from Groq.");
+    until(&mut events, "turn.completed", |f| runtime(f, "turn.completed")).await;
+    let said = switches().await;
+    assert_eq!(said.len(), 2, "{said:?}");
+    assert!(said[0].contains("OpenAI") && said[0].contains("so Grok (xAI) · grok-test (next in line) is answering"), "{said:?}");
+    assert!(said[1].contains("Grok (xAI) · grok-test couldn't answer either") && said[1].contains("so Groq · groq-test (next in line) is answering"), "{said:?}");
+
+    // The next message starts with OpenAI again, which answers.
+    say("again").await;
+    let reply = until(&mut events, "reply", |f| f["kind"] == "message" && f["message"]["role"] == "bot" && f["message"]["kind"] == "text").await;
+    assert_eq!(reply["message"]["text"], "Hello from OpenAI.");
+    until(&mut events, "turn.completed", |f| runtime(f, "turn.completed")).await;
+    assert_eq!(switches().await.len(), 2, "no fallback this time");
 }
 
 /// A stand-in for GitHub's releases: `/repos/moo/catbot/releases/latest` and its files.

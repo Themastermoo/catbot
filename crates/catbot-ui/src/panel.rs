@@ -206,11 +206,34 @@ fn Details(bot: Bot, on_page: EventHandler<Page>) -> Element {
     let chats: Vec<crate::bots::Chat> = bot.chats.iter().filter(|c| !c.archived).cloned().collect();
     let shown: Vec<crate::bots::Chat> = if all_chats() { chats.clone() } else { chats.iter().take(4).cloned().collect() };
     let (bot_id, start_id) = (bot.id.clone(), bot.id.clone());
+    // Its fallback AIs, under its model (stage 37.6, Moo 2026-12-11).
+    let mut saving = use_signal(|| false);
+    let mut problem = use_signal(|| None::<String>);
+    let save_id = bot.id.clone();
+    let change = use_callback(move |change: Value| {
+        let id = save_id.clone();
+        spawn(async move {
+            saving.set(true);
+            problem.set(None);
+            if let Err(err) = crate::settings::save(state, &id, change).await {
+                problem.set(Some(err));
+            }
+            saving.set(false);
+        });
+    });
     rsx! {
         div { "data-panel-tabpanel": "details",
             section { class: "pt-2", "data-panel-card": "model",
                 crate::model_menu::ModelRow { bot: bot.clone() }
                 crate::model_menu::Thinking { key: "{bot.engine}-{bot.model}", bot: bot.clone() }
+                if bot.channel.is_none() {
+                    div { class: "px-2 pb-2",
+                        crate::engines::Backups { bot: bot.clone(), saving: saving(), change }
+                        if let Some(err) = problem() {
+                            p { class: "mt-1 text-[12px] text-danger", "{err}" }
+                        }
+                    }
+                }
             }
             crate::voice::BotVoice { bot_id: bot.id.clone() }
             section { "data-panel-card": "chats",

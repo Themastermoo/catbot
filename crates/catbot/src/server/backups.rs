@@ -1,8 +1,9 @@
-//! Backup AIs: when a bot's AI is at a limit (its plan, credit or quota running out, which any
-//! AI can say mid-turn, or Catbot's own token or spend limits, `limits.rs`), its turn goes to
-//! the first of its backups that is ready and isn't at a limit too, as MausBot's fallback
-//! models do. Each bot keeps its own list, in order
-//! (`backups:<bot id>` in the settings).
+//! Fallback AIs (once "backup AIs"): when a bot's AI is at a limit (its plan, credit or quota
+//! running out, which any AI can say mid-turn, or Catbot's own token or spend limits,
+//! `limits.rs`), or an error stops its turn with nothing said, its turn goes down its list in
+//! order, to each that is ready and isn't at a limit too, until one answers (stage 37.6). The
+//! next message starts with its own AI again. Each bot keeps its own list, in order
+//! (`backups:<bot id>` in the settings), shown under its model in Details.
 //!
 //! A switch gets a note in the chat. The conversation's AI session is started afresh on each
 //! switch (the other AI is shown the chat so far), so each AI knows everything said.
@@ -64,19 +65,28 @@ pub fn ready(app: &App, engine: &str) -> bool {
     }
 }
 
-/// The bot to run this turn as: None for the bot itself; or, when its AI is at a limit, the bot
-/// on its first backup that can go, and why (with when the limit lifts). An error when none can.
+/// The bot to run this turn as: None for the bot itself; or, when Catbot's own limits hold its
+/// AI back, the bot on its first backup that can go, and why (with when the limit lifts). An
+/// error when none can. Its AI being at its own limit doesn't: it's tried at every message, and
+/// its backups take over when it turns the turn away (stage 37.6, Moo's choice).
 pub fn choose(app: &App, bot: &Bot) -> Result<Option<(Bot, String)>, String> {
-    let Some((why, until)) = super::limits::blocked(app, bot, &bot.engine) else { return Ok(None) };
-    stand_in(app, bot, format!("{why}{}", until_words(until))).map(Some)
+    let Some((why, until)) = super::limits::own(app, bot, &bot.engine) else { return Ok(None) };
+    stand_in(app, bot, format!("{why}{}", until_words(until)), &[]).map(|(stand_in, note, _)| Some((stand_in, note)))
 }
 
-/// The first of the bot's backups that's ready, not at a limit and not in trouble, to answer
-/// instead (`why` says why the bot's own AI isn't), with the note for the chat.
-pub fn stand_in(app: &App, bot: &Bot, why: String) -> Result<(Bot, String), String> {
+/// Why the bot's own AI turned a turn away at its limit, with when it lifts.
+pub fn limit_why(app: &App, bot: &Bot) -> String {
+    let name = engines::find(&bot.engine).map(|e| e.name).unwrap_or(bot.engine.as_str());
+    super::limits::blocked(app, bot, &bot.engine).map(|(why, until)| format!("{why}{}", until_words(until))).unwrap_or_else(|| format!("{name} is at its usage limit"))
+}
+
+/// The first of the bot's backups that's ready, not at a limit, not in trouble and not tried
+/// already this turn (`tried`), to answer instead (`why` says why the one before couldn't), with
+/// the note for the chat and which backup it is.
+pub fn stand_in(app: &App, bot: &Bot, why: String, done: &[Backup]) -> Result<(Bot, String, Backup), String> {
     let backups = app.with_store(|store| Ok(list(store, &bot.id))).unwrap_or_default();
     let mut tried = Vec::new();
-    for backup in &backups {
+    for backup in backups.iter().filter(|b| !done.contains(b)) {
         let name = label(backup);
         if !ready(app, &backup.engine) {
             tried.push(format!("{name} isn't set up"));
@@ -93,12 +103,14 @@ pub fn stand_in(app: &App, bot: &Bot, why: String) -> Result<(Bot, String), Stri
         let mut stand_in = bot.clone();
         stand_in.engine = backup.engine.clone();
         stand_in.model = backup.model.clone();
-        return Ok((stand_in, format!("{why}, so {name} (a backup) is answering.")));
+        return Ok((stand_in, format!("{why}, so {name} (next in line) is answering."), backup.clone()));
     }
     let tail = if backups.is_empty() {
-        format!(". Add a backup AI in {}'s settings, or change the limits in Usage.", bot.name)
+        format!(". Add a fallback AI under {}'s model, or change the limits in Usage.", bot.name)
+    } else if tried.is_empty() {
+        ", and no fallback AI is left to try.".to_string()
     } else {
-        format!(", and its backups can't go either ({}).", tried.join("; "))
+        format!(", and its fallback AIs can't go either ({}).", tried.join("; "))
     };
     Err(format!("{why}{tail}"))
 }

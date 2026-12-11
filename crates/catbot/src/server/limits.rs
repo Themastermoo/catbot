@@ -164,8 +164,16 @@ fn recent(app: &App, now: DateTime<Utc>) -> Vec<UsageRow> {
     app.with_store(|store| store.usage_since(&since.to_rfc3339_opts(chrono::SecondsFormat::Millis, true))).unwrap_or_default()
 }
 
-/// Why a bot can't use an AI now (with when that changes), or None if it can.
+/// Why a bot can't use an AI now (with when that changes), or None if it can: Catbot's own
+/// limits, or the AI being at its own.
 pub fn blocked(app: &App, bot: &Bot, engine: &str) -> Option<(String, Option<DateTime<Utc>>)> {
+    own(app, bot, engine).or_else(|| at_its_limit(app, engine))
+}
+
+/// Catbot's own limits only (spend, and its session and weekly limits, set in Usage): a bot's
+/// own AI is held back by these, but tried at every message even when it last said it was at its
+/// limit (stage 37.6, Moo's choice 2026-12-11).
+pub fn own(app: &App, bot: &Bot, engine: &str) -> Option<(String, Option<DateTime<Utc>>)> {
     let now = Utc::now();
     let limits = load(app);
     let rows = recent(app, now);
@@ -199,6 +207,13 @@ pub fn blocked(app: &App, bot: &Bot, engine: &str) -> Option<(String, Option<Dat
             return Some((format!("{name} is at Catbot's weekly limit"), w.resets));
         }
     }
+    None
+}
+
+/// The AI at its own limit: it turned a turn away saying so, or its plan says it's full.
+fn at_its_limit(app: &App, engine: &str) -> Option<(String, Option<DateTime<Utc>>)> {
+    let now = Utc::now();
+    let name = engines::find(engine).map(|e| e.name).unwrap_or(engine);
     if let Some((until, stated)) = app.limited_until.lock().expect("limited lock").get(engine).copied()
         && until > now
     {

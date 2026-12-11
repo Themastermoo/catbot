@@ -30,7 +30,7 @@ const KEPT: [(&str, &str); 15] = [
     ("title", "Role"),
     ("description", "Description"),
     ("skills", "Skills"),
-    ("backups", "Backup AIs"),
+    ("backups", "Fallback AIs"),
     ("avatarZoom", "Framing"),
     ("avatarFocusX", "Framing"),
     ("avatarFocusY", "Framing"),

@@ -285,6 +285,26 @@ fn fails_on_resume(result: &Result_) -> bool {
     failed && !elsewhere
 }
 
+/// A turn that couldn't answer: not stopped by the person, nothing said, and it failed or erred
+/// (stage 37.6: any such turn goes to the bot's fallback AIs).
+fn gave_up(result: &Result_) -> bool {
+    !result.stopped
+        && result.reply.trim().is_empty()
+        && (result.outcome.as_ref().is_some_and(|o| !o.ok) || !result.errors.is_empty() || (!result.steps.is_empty() && result.steps.iter().all(|s| matches!(s, Step::Error { .. }))))
+}
+
+/// " (what it said)", shortened, or nothing when it said nothing.
+fn because(said: &str) -> String {
+    let said = short(said, 120);
+    if said.is_empty() { String::new() } else { format!(" ({said})") }
+}
+
+/// At most `most` characters of what an AI said, on one line.
+fn short(said: &str, most: usize) -> String {
+    let said = said.split_whitespace().collect::<Vec<_>>().join(" ");
+    if said.chars().count() <= most { said } else { format!("{}…", said.chars().take(most).collect::<String>()) }
+}
+
 #[derive(Default)]
 struct Result_ {
     /// The model the AI said it's using.
@@ -418,11 +438,17 @@ async fn run(
         result = drive(app, bot, &session, &prompt_for(bot, &session), codex.clone(), thread, &item_id, &cancel, &emit, open.as_ref(), !guest).await;
     }
 
-    // The bot's AI ran out of usage, credit or quota (any AI, Moo's ask on 2026-11-27): a backup
-    // takes the turn, and the AI isn't tried again until the limit lifts.
+    // The bot's AI couldn't answer: a usage limit, or any error that stopped the turn with
+    // nothing said (stage 37.6, Moo 2026-12-11: "if one errors out or rate limits it
+    // automatically goes through the next in line"). Its fallback AIs are tried in order until one
+    // answers, each switch said in the chat. The next message starts with its own AI again, even
+    // one at its limit (Moo's choice). An outage is first tried once more after a few seconds, and
+    // a known trouble is told (Inbox, Settings, a notification); an AI that answers is fine again.
     let mut ran_on = bot.clone();
-    let said: String = result.errors.iter().cloned().chain(result.outcome.as_ref().and_then(|o| o.result.clone())).collect::<Vec<_>>().join(" ");
-    if !result.stopped && result.reply.trim().is_empty() && super::backups::says_limit(&said) {
+    let words = |r: &Result_| r.errors.iter().cloned().chain(r.outcome.as_ref().and_then(|o| o.result.clone())).collect::<Vec<_>>().join(" ");
+    let said = words(&result);
+    let at_limit = !result.stopped && result.reply.trim().is_empty() && super::backups::says_limit(&said);
+    if at_limit {
         let stated = super::backups::lifts_at(&said);
         let until = stated.unwrap_or_else(|| super::backups::lifts_guess(&said));
         app.limited_until.lock().unwrap_or_else(|e| e.into_inner()).insert(bot.engine.clone(), (until, stated.is_some()));
@@ -432,8 +458,41 @@ async fn run(
         if stated.is_none() && bot.engine == engines::CLAUDE && super::usage::billing(&bot.engine) == "plan" {
             let _ = tokio::time::timeout(std::time::Duration::from_secs(15), super::usage::plans(app)).await;
         }
-        if let Ok(Some((stand_in, why))) = super::backups::choose(app, bot) {
-            save_and_send(app, thread, Role::Note, &why, None);
+    }
+    let engine = engines::find(&bot.engine);
+    let mut trouble = if at_limit { None } else { engine.and_then(|e| super::health::classify(e, &said)) };
+    if !at_limit
+        && gave_up(&result)
+        && trouble == Some("down")
+        && let Some(engine) = engine
+    {
+        save_and_send(app, thread, Role::Note, &format!("{} didn't answer, so Catbot is trying again in a few seconds.", engine.name), None);
+        let waited = tokio::select! {
+            _ = tokio::time::sleep(std::time::Duration::from_secs(RETRY_SECONDS)) => true,
+            _ = cancel.notified() => false,
+        };
+        if waited {
+            result = drive(app, bot, &session, &prompt_for(bot, &session), codex.clone(), thread, &item_id, &cancel, &emit, open.as_ref(), !guest).await;
+            trouble = super::health::classify(engine, &words(&result)).or(trouble);
+        } else {
+            result.stopped = true;
+        }
+    }
+    if gave_up(&result) {
+        let name = engine.map(|e| e.name).unwrap_or(bot.engine.as_str());
+        if let (Some(engine), Some(what)) = (engine, trouble.filter(|_| !at_limit)) {
+            super::health::broke(app, engine, what, &words(&result), &bot.id, thread);
+        }
+        let mut why = if at_limit {
+            super::backups::limit_why(app, bot)
+        } else if let (Some(engine), Some(what)) = (engine, trouble) {
+            super::health::why(engine, what)
+        } else {
+            format!("{name} couldn't answer{}", because(&words(&result)))
+        };
+        let mut tried: Vec<super::backups::Backup> = Vec::new();
+        while let Ok((stand_in, note, backup)) = super::backups::stand_in(app, bot, why.clone(), &tried) {
+            save_and_send(app, thread, Role::Note, &note, None);
             if !guest {
                 app.with_store(|store| store.clear_session(thread));
             }
@@ -441,49 +500,30 @@ async fn run(
             let keep = !guest && stand_in.engine == bot.engine && stand_in.model == bot.model;
             result = drive(app, &stand_in, &fresh_session, &prompt_for(&stand_in, &fresh_session), codex.clone(), thread, &item_id, &cancel, &emit, open.as_ref(), keep).await;
             ran_on = stand_in;
+            if !gave_up(&result) {
+                break;
+            }
+            // This one couldn't either: on to the next in line.
+            let also = words(&result);
+            if super::backups::says_limit(&also) {
+                let until = super::backups::lifts_at(&also).unwrap_or_else(|| super::backups::lifts_guess(&also));
+                app.limited_until.lock().unwrap_or_else(|e| e.into_inner()).insert(backup.engine.clone(), (until, true));
+            }
+            why = format!("{} couldn't answer either{}", super::backups::label(&backup), because(&also));
+            tried.push(backup);
+        }
+        // No fallback answered: it goes again once the person has fixed the AI (stage 32.6).
+        if tried.is_empty()
+            && ran_on.engine == bot.engine
+            && !guest
+            && conversation.channel_id.is_none()
+            && let (Some(engine), Some(what)) = (engine, trouble.filter(|_| !at_limit))
+            && super::health::waits_for_fix(what)
+        {
+            super::health::stopped(app, engine, what, thread, request_id, text);
         }
     }
-    // The bot's own AI failed for another reason (stage 27): an outage is tried once more after
-    // a few seconds; then the trouble is told (Inbox, Settings, a notification) and a backup
-    // answers. An AI that answers is fine again.
-    let failed = |r: &Result_| !r.stopped && r.reply.trim().is_empty() && r.steps.iter().all(|s| matches!(s, Step::Error { .. })) && !r.steps.is_empty();
-    let words = |r: &Result_| r.errors.iter().cloned().chain(r.outcome.as_ref().and_then(|o| o.result.clone())).collect::<Vec<_>>().join(" ");
-    if ran_on.engine == bot.engine
-        && failed(&result)
-        && let Some(engine) = engines::find(&bot.engine)
-        && let Some(mut what) = super::health::classify(engine, &words(&result))
-    {
-        if what == "down" {
-            save_and_send(app, thread, Role::Note, &format!("{} didn't answer, so Catbot is trying again in a few seconds.", engine.name), None);
-            let waited = tokio::select! {
-                _ = tokio::time::sleep(std::time::Duration::from_secs(RETRY_SECONDS)) => true,
-                _ = cancel.notified() => false,
-            };
-            if waited {
-                result = drive(app, bot, &session, &prompt_for(bot, &session), codex.clone(), thread, &item_id, &cancel, &emit, open.as_ref(), !guest).await;
-                what = super::health::classify(engine, &words(&result)).unwrap_or(what);
-            } else {
-                result.stopped = true;
-            }
-        }
-        if failed(&result) {
-            super::health::broke(app, engine, what, &words(&result), &bot.id, thread);
-            if let Ok((stand_in, why)) = super::backups::stand_in(app, bot, super::health::why(engine, what)) {
-                save_and_send(app, thread, Role::Note, &why, None);
-                if !guest {
-                    app.with_store(|store| store.clear_session(thread));
-                }
-                let fresh_session = Session::New(uuid::Uuid::new_v4().to_string());
-                let keep = !guest && stand_in.engine == bot.engine && stand_in.model == bot.model;
-                result = drive(app, &stand_in, &fresh_session, &prompt_for(&stand_in, &fresh_session), codex.clone(), thread, &item_id, &cancel, &emit, open.as_ref(), keep).await;
-                ran_on = stand_in;
-            } else if !guest && conversation.channel_id.is_none() && super::health::waits_for_fix(what) {
-                // No backup: it goes again once the person has fixed the AI (stage 32.6).
-                super::health::stopped(app, engine, what, thread, request_id, text);
-            }
-        }
-    }
-    if !failed(&result) && !result.stopped {
+    if !gave_up(&result) && !result.stopped {
         super::health::works(app, &ran_on.engine);
     }
     // How the task was cut short, if it was, for the note with Continue (stage 36.21): the bot as

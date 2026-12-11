@@ -115,9 +115,10 @@ if prompt.startswith("fail quietly") or prompt.startswith("fail with errors"):
         out({"type": "result", "subtype": "error_during_execution", "is_error": True, "errors": ["No conversation found to resume"], "session_id": session})
     sys.exit(1)
 
-if prompt.startswith("limit"):
+# A new conversation's prompt carries the chat so far first: the person's message is its last line.
+if prompt.startswith("limit") or last_line.startswith("limit"):
     out({"type": "system", "subtype": "init", "session_id": session, "model": "claude-fake"})
-    said = "You've hit your limit" if prompt.startswith("limit quietly") else "Claude AI usage limit reached|4102444800"
+    said = "You've hit your limit" if prompt.startswith("limit quietly") or last_line.startswith("limit quietly") else "Claude AI usage limit reached|4102444800"
     out({"type": "result", "is_error": True, "result": said, "session_id": session})
     sys.exit(1)
 

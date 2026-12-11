@@ -938,7 +938,8 @@ fn str_of(value: &Value, key: &str) -> String {
     value[key].as_str().unwrap_or_default().to_string()
 }
 
-/// A bot's backup AIs: who takes over, in order, when its own AI is at a limit (Usage → limits).
+/// A bot's fallback AIs: who takes over, in order, when its own AI can't answer (a limit, or an
+/// error that stopped the turn), in Details under its model (stage 37.6).
 #[component]
 pub fn Backups(bot: Bot, saving: bool, change: Callback<Value>) -> Element {
     let rev = use_context::<crate::live::Revisions>();
@@ -961,8 +962,8 @@ pub fn Backups(bot: Bot, saving: bool, change: Callback<Value>) -> Element {
     };
     let count = list.len();
     rsx! {
-        div { class: "mt-4 {LABEL}", "Backup AIs" }
-        p { class: "mt-0.5 text-[12px] text-ink-tertiary", "When {bot.name}'s AI is at a limit, the first of these that can go answers instead, and the chat says so." }
+        div { class: "mt-3 {LABEL}", "Fallback AIs" }
+        p { class: "mt-0.5 text-[12px] text-ink-tertiary", "If {bot.name}'s AI hits a limit or an error, the next of these in line answers instead, and the chat says so. Each message starts with its own AI again." }
         div { class: "mt-1.5 flex flex-col gap-1", "data-backups": true,
             for (i, (engine, model)) in list.iter().cloned().enumerate() {
                 {
@@ -990,7 +991,7 @@ pub fn Backups(bot: Bot, saving: bool, change: Callback<Value>) -> Element {
             match adding() {
                 None => rsx! {
                     button { r#type: "button", "data-add-backup": true, disabled: saving, class: "self-start rounded-lg px-2 py-1 text-[13px] text-accent hover:bg-raised",
-                        onclick: move |_| adding.set(Some((String::new(), String::new()))), "+ Add a backup AI" }
+                        onclick: move |_| adding.set(Some((String::new(), String::new()))), "+ Add a fallback AI" }
                 },
                 Some((engine, model)) => {
                     let options: Vec<(String, String, bool)> = engines.read().iter()
@@ -1004,14 +1005,14 @@ pub fn Backups(bot: Bot, saving: bool, change: Callback<Value>) -> Element {
                     let (chosen_engine, chosen_model) = (engine.clone(), model.clone());
                     rsx! {
                         div { class: "flex flex-wrap items-center gap-1.5", "data-backup-form": true,
-                            select { class: SMALL_FIELD, "aria-label": "Backup AI", value: "{engine}",
+                            select { class: SMALL_FIELD, "aria-label": "Fallback AI", value: "{engine}",
                                 onchange: move |e| adding.set(Some((e.value(), String::new()))),
                                 option { value: "", "Pick an AI…" }
                                 for (id, name, ready) in options {
                                     option { key: "{id}", value: "{id}", if ready { "{name}" } else { "{name} (not set up)" } }
                                 }
                             }
-                            input { class: "{SMALL_FIELD} w-[150px]", "aria-label": "Backup model", list: "backup-models", placeholder: "its default model", value: "{model}",
+                            input { class: "{SMALL_FIELD} w-[150px]", "aria-label": "Fallback model", list: "backup-models", placeholder: "its default model", value: "{model}",
                                 oninput: move |e| { let engine = adding.peek().as_ref().map(|a| a.0.clone()).unwrap_or_default(); adding.set(Some((engine, e.value()))); } }
                             datalist { id: "backup-models", for m in presets { option { key: "{m}", value: "{m}" } } }
                             button { r#type: "button", "data-save-backup": true, disabled: saving || chosen_engine.is_empty(), class: "rounded-lg bg-accent px-2.5 py-1 text-[13px] font-semibold text-white disabled:opacity-40",

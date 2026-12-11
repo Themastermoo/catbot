@@ -51,7 +51,7 @@ pub fn offer(app: &Arc<App>, thread: &str, bot: &Bot, cut: Cut) {
         Cut::Limit(_) => format!("{}'s task stopped at its AI's usage limit.", bot.name),
         Cut::Failed(None) => format!("{}'s task stopped before it finished.", bot.name),
         Cut::Failed(Some(why)) => format!("{}'s task stopped before it finished: {}", bot.name, super::team_chat::short(why)),
-        Cut::Backup => format!("A backup AI answered for {}. If its task isn't finished, it can carry on.", bot.name),
+        Cut::Backup => format!("A fallback AI answered for {}. If its task isn't finished, it can carry on.", bot.name),
     };
     let carry = matches!(cut, Cut::Limit(_)) && by_itself(app, &bot.id);
     let lifts = if let Cut::Limit(lifts) = cut { lifts } else { None };
