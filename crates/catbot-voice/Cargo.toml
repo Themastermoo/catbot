@@ -24,3 +24,8 @@ bytes = "1"
 candle-core = "0.11"
 candle-nn = "0.11"
 candle-transformers = "0.11"
+# Kokoro in pure Rust, copied from any-tts (voice stage R2a): what its code needs.
+fancy-regex = "0.17"
+unicode-normalization = "0.1"
+flate2 = "1"
+zip = { version = "2", default-features = false, features = ["deflate"] }

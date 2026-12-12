@@ -1,0 +1,16 @@
+any-tts 0.2.0 (https://github.com/TM9657/any-tts, crates.io checksum
+a0db17af7a58bf8baf83d00e3d37cb862ba952bc623ca178b7706fee8df64fe3)
+Copyright the any-tts authors. Dual licensed MIT OR Apache-2.0; Catbot takes it
+under the Apache License, Version 2.0 (LICENSE in this folder).
+
+Copied into crates/catbot-voice/src/kokoro: its Kokoro-82M model (ALBERT, text
+and prosody encoders, the ISTFTNet decoder), its phonemizer and English G2P, and
+the error type, convolution, LSTM and attention helpers they use. Each copied
+file says what Catbot changed. Left out: every other model, the TtsModel traits,
+voice cloning, and Japanese and Chinese pronunciation.
+
+Its English pronunciation data and code keep their own licences; see g2p-NOTICE,
+g2p-LICENSE-MIT (voice-g2p, Kyle Kelley) and g2p-LICENSE-APACHE (Misaki, hexgrad).
+
+Kokoro-82M's weights and voices (https://huggingface.co/hexgrad/Kokoro-82M) are
+Apache-2.0 too. Catbot doesn't carry them; it downloads them when asked.

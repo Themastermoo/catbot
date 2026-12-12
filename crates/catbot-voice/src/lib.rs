@@ -12,6 +12,7 @@
 pub mod audio;
 pub mod codec;
 pub mod error;
+pub mod kokoro;
 pub mod observer;
 pub mod pipeline;
 pub mod processor;

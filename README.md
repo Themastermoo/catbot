@@ -430,3 +430,7 @@ folder, and none of its names or mascot.
 
 Flowcat's pipeline code in `crates/catbot-voice` is under Apache 2.0 as well: its licence and
 notice are in `third_party/flowcat/`, and each copied file says what Catbot changed.
+
+The Kokoro voice in `crates/catbot-voice/src/kokoro` is copied from any-tts (MIT or Apache 2.0,
+taken under Apache 2.0), with English pronunciation from voice-g2p (MIT) and Misaki (Apache 2.0):
+licences and notices are in `third_party/any-tts/`.
