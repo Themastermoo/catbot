@@ -6325,6 +6325,25 @@ async fn voice_listens_and_speaks_here_and_online_and_checks_what_it_downloads()
     assert!(problem.as_str().unwrap_or_default().contains("didn't match"), "{problem}");
     assert!(!home.join("voice/sherpa").exists(), "nothing half-downloaded is used");
     assert_eq!(s.call("POST", "/api/voice/get", Some(json!({ "part": "everything" }))).await.0, 400);
+
+    // The Kokoro in Rust (voice stage R2b) is a choice beside the others. It needs its own files
+    // (the original Kokoro's, not sherpa-onnx's), and they're checked like the programs.
+    let (status, voice) = s.call("PUT", "/api/voice", Some(json!({ "reply": { "where": "local", "local": "rust-kokoro" } }))).await;
+    assert_eq!((status, voice["local"]["rust-kokoro"]["ready"].as_bool()), (200, Some(false)), "{voice}");
+    let (status, _, said) = post_raw(&s.base, "/api/voice/speak", "application/json", json!({ "text": "Hi", "botId": bot }).to_string().into_bytes()).await;
+    assert_eq!(status, 409, "{}", String::from_utf8_lossy(&said));
+    assert_eq!(s.call("POST", "/api/voice/get", Some(json!({ "part": "rust-kokoro" }))).await.0, 202);
+    let mut problem = Value::Null;
+    for _ in 0..100 {
+        let (_, voice) = s.call("GET", "/api/voice", None).await;
+        if !voice["local"]["rust-kokoro"]["problem"].is_null() {
+            problem = voice["local"]["rust-kokoro"]["problem"].clone();
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(problem.as_str().unwrap_or_default().contains("didn't match"), "{problem}");
+    assert!(!home.join("voice/models/rust-kokoro").exists(), "nothing half-downloaded is used");
 }
 
 #[tokio::test]

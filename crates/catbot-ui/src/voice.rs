@@ -70,12 +70,19 @@ impl VoiceInfo {
         self.0.read()["settings"]["listen"]["talkOver"].as_str().unwrap_or("keep").to_string()
     }
 
-    /// The engine replies are spoken with now: "kokoro", "piper", "openai" or "elevenlabs".
+    /// The engine replies are spoken with now: "kokoro", "piper", "rust-kokoro", "openai" or
+    /// "elevenlabs".
     pub fn reply_engine(&self) -> String {
         let reply = &self.0.read()["settings"]["reply"];
         let key = if reply["where"] == "online" { "online" } else { "local" };
         reply[key].as_str().unwrap_or("kokoro").to_string()
     }
+}
+
+/// Which engine's voice choices an engine uses: the Kokoro in Rust shares the sherpa-onnx
+/// Kokoro's (voice stage R2b), as the server does.
+pub fn voice_key(engine: &str) -> String {
+    if engine == "rust-kokoro" { "kokoro".into() } else { engine.to_string() }
 }
 
 /// Changes part of the voice settings.
@@ -288,9 +295,9 @@ pub fn VoiceSettings() -> Element {
     let voices: Vec<(String, String)> = if engine == "elevenlabs" {
         eleven_voices.read().iter().filter_map(|x| Some((x["id"].as_str()?.to_string(), x["name"].as_str().unwrap_or("Voice").to_string()))).collect()
     } else {
-        v["voices"][&engine].as_array().into_iter().flatten().filter_map(|x| Some((x["id"].as_str()?.to_string(), x["name"].as_str().unwrap_or("").to_string()))).collect()
+        v["voices"][voice_key(&engine)].as_array().into_iter().flatten().filter_map(|x| Some((x["id"].as_str()?.to_string(), x["name"].as_str().unwrap_or("").to_string()))).collect()
     };
-    let chosen = s["reply"]["voices"][&engine].as_str().map(str::to_string).or_else(|| v["defaults"][&engine].as_str().map(str::to_string)).unwrap_or_default();
+    let chosen = s["reply"]["voices"][voice_key(&engine)].as_str().map(str::to_string).or_else(|| v["defaults"][voice_key(&engine)].as_str().map(str::to_string)).unwrap_or_default();
     let openai_key = v["keys"]["openai"]["hint"].as_str().map(str::to_string);
     let eleven_key = v["keys"]["elevenlabs"]["hint"].as_str().map(str::to_string);
     // ElevenLabs' voices are the account's own: asked for once a key is there.
@@ -304,8 +311,9 @@ pub fn VoiceSettings() -> Element {
             });
         }
     }));
-    let engine_for_voice = engine.clone();
+    let engine_for_voice = voice_key(&engine);
     let mut trying = use_signal(|| false);
+    let mut made_in = use_signal(|| None::<f64>);
     rsx! {
         div { class: "flex flex-col", "data-voice-settings": true,
             if let Some(err) = problem() {
@@ -412,10 +420,12 @@ pub fn VoiceSettings() -> Element {
                     div { class: ROW,
                         span { class: "flex min-w-0 flex-1 flex-col",
                             span { class: "text-[14px] text-ink", "Voice" }
-                            span { class: "text-[12px] text-ink-secondary", "Kokoro sounds more natural; Piper is quicker on a slow computer." }
+                            span { class: "text-[12px] text-ink-secondary",
+                                if local_engine == "rust-kokoro" { "Kokoro run by Catbot itself, from the original Kokoro files: being compared with Kokoro by ear. It shares Kokoro's voices." } else { "Kokoro sounds more natural; Piper is quicker on a slow computer." }
+                            }
                         }
-                        Choice { value: local_engine.clone(), label: "Voice on this computer", options: vec![("kokoro".into(), "Kokoro".into()), ("piper".into(), "Piper".into())], on_pick: move |p: String| change(info, json!({ "reply": { "local": p } }), problem) }
-                        PartState { state: v["local"][&local_engine].clone(), size: if local_engine == "kokoro" { "360 MB".to_string() } else { "75 MB".to_string() }, label: "{local_engine}", on_get: { let e = local_engine.clone(); move |_| get(info, &e, problem) } }
+                        Choice { value: local_engine.clone(), label: "Voice on this computer", options: vec![("kokoro".into(), "Kokoro".into()), ("piper".into(), "Piper".into()), ("rust-kokoro".into(), "Kokoro, in Rust (testing)".into())], on_pick: move |p: String| change(info, json!({ "reply": { "local": p } }), problem) }
+                        PartState { state: v["local"][&local_engine].clone(), size: match local_engine.as_str() { "kokoro" => "360 MB", "rust-kokoro" => "340 MB", _ => "75 MB" }.to_string(), label: "{local_engine}", on_get: { let e = local_engine.clone(); move |_| get(info, &e, problem) } }
                     }
                 } else {
                     div { class: ROW,
@@ -442,14 +452,25 @@ pub fn VoiceSettings() -> Element {
                         onclick: move |_| {
                             trying.set(true);
                             spawn(async move {
-                                if let Err(err) = say("Hello! This is how replies will sound.", None).await {
-                                    let mut problem = problem;
-                                    problem.set(Some(err));
+                                // How long the voice took to make it, to compare engines (voice stage R2b).
+                                let started = crate::chat::js_now();
+                                match api::post_for_bytes("/api/voice/speak", &json!({ "text": "Hello! This is how replies will sound." })).await {
+                                    Ok((audio, kind)) => {
+                                        made_in.set(Some((crate::chat::js_now() - started) / 1000.0));
+                                        play(&audio, &kind).await;
+                                    }
+                                    Err(err) => {
+                                        let mut problem = problem;
+                                        problem.set(Some(err));
+                                    }
                                 }
                                 trying.set(false);
                             });
                         },
                         if trying() { "Playing…" } else { "Try it" }
+                    }
+                    if let Some(secs) = made_in() {
+                        span { class: "text-[12px] text-ink-secondary", "data-voice-made-in": true, "Made in {secs:.1} s" }
                     }
                 }
             }
@@ -545,6 +566,8 @@ pub fn BotVoice(bot_id: String) -> Element {
             });
         }
     }));
+    // The Kokoro in Rust keeps its voices under "kokoro" (voice stage R2b).
+    let engine = voice_key(&engine);
     let list: Vec<Value> = if wants_eleven { eleven_voices.read().clone() } else { v["voices"][&engine].as_array().cloned().unwrap_or_default() };
     let mine = v["settings"]["bots"][&bot_id][&engine].as_str().unwrap_or("").to_string();
     rsx! {
@@ -666,13 +689,6 @@ pub fn let_the_window_listen() {
 /// Makes sure the page's voice helper is there.
 pub fn ready_js() {
     document::eval(VOICE_JS);
-}
-
-/// Says the words (in this bot's voice, if given) and waits until they've been played.
-pub async fn say(text: &str, bot: Option<&str>) -> Result<(), String> {
-    let (audio, kind) = api::post_for_bytes("/api/voice/speak", &json!({ "text": text, "botId": bot })).await?;
-    play(&audio, &kind).await;
-    Ok(())
 }
 
 /// Plays audio bytes and waits for them to end (or be stopped).

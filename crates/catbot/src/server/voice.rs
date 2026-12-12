@@ -13,7 +13,8 @@
 //! - `PUT  /api/voice`: change the settings (any part of them).
 //! - `PUT  /api/voice/keys/:service {key, url?}`, `DELETE …`: OpenAI's or ElevenLabs' key (at home).
 //! - `POST /api/voice/get {part}`: download what this computer needs ("program", "listen",
-//!   "kokoro", "piper"), in the background, with `voice` frames saying how far it's got.
+//!   "kokoro", "piper", "rust-kokoro"), in the background, with `voice` frames saying how far it's
+//!   got.
 //! - `POST /api/voice/listen` (a WAV, or another recording an online service takes): `{text}`.
 //! - `POST /api/voice/speak {text, botId?}`: the words as audio (WAV or MP3).
 //!
@@ -90,7 +91,7 @@ pub struct Reply {
     pub on: bool,
     #[serde(rename = "where")]
     pub place: String,
-    /// On this computer: "kokoro" or "piper".
+    /// On this computer: "kokoro", "piper", or "rust-kokoro" (Kokoro run by Catbot itself, R2b).
     pub local: String,
     /// Online: "openai" or "elevenlabs".
     pub online: String,
@@ -137,7 +138,7 @@ fn changed(mut now: Settings, change: &Value) -> Result<Settings, String> {
     ok(&now.listen.place, &["local", "online"], "where listening runs")?;
     ok(&now.reply.place, &["local", "online"], "where speaking runs")?;
     ok(&now.listen.model, &LISTEN_MODELS.iter().map(|m| m.id).collect::<Vec<_>>(), "the listening model")?;
-    ok(&now.reply.local, &["kokoro", "piper"], "the voice on this computer")?;
+    ok(&now.reply.local, &["kokoro", "piper", RUST_KOKORO], "the voice on this computer")?;
     ok(&now.reply.online, &["openai", "elevenlabs"], "the online voice")?;
     ok(&now.listen.talk_over, &["keep", "stop", "off"], "talking over a bot")?;
     ok(&now.listen.busy_cue, &["line", "sound", "none"], "the cue while a bot works")?;
@@ -261,6 +262,49 @@ const KOKORO: [Remote; 4] = [
     Remote { url: hf!("kokoro-multi-lang-v1_0", "lexicon-us-en.txt"), name: "lexicon-us-en.txt", sha256: None },
 ];
 
+/// Kokoro run by Catbot itself (voice stage R2b): hexgrad's original release, pinned to one
+/// revision, each file checked against its SHA-256, and the English voices.
+pub const RUST_KOKORO: &str = "rust-kokoro";
+
+macro_rules! kokoro_file {
+    ($path:literal, $sha:expr) => {
+        Remote { url: concat!("https://huggingface.co/hexgrad/Kokoro-82M/resolve/f3ff3571791e39611d31c381e3a41a3af07b4987/", $path), name: $path, sha256: $sha }
+    };
+}
+
+const KOKORO_ORIGINAL: [Remote; 30] = [
+    kokoro_file!("config.json", Some("5abb01e2403b072bf03d04fde160443e209d7a0dad49a423be15196b9b43c17f")),
+    kokoro_file!("kokoro-v1_0.pth", Some("496dba118d1a58f5f3db2efc88dbdc216e0483fc89fe6e47ee1f2c53f18ad1e4")),
+    kokoro_file!("voices/af_alloy.pt", Some("6d877149dd8b348fbad12e5845b7e43d975390e9f3b68a811d1d86168bef5aa3")),
+    kokoro_file!("voices/af_aoede.pt", Some("c03bd1a4c3716c2d8eaa3d50022f62d5c31cfbd6e15933a00b17fefe13841cc4")),
+    kokoro_file!("voices/af_bella.pt", Some("8cb64e02fcc8de0327a8e13817e49c76c945ecf0052ceac97d3081480e8e48d6")),
+    kokoro_file!("voices/af_heart.pt", Some("0ab5709b8ffab19bfd849cd11d98f75b60af7733253ad0d67b12382a102cb4ff")),
+    kokoro_file!("voices/af_jessica.pt", Some("cdfdccb8cc975aa34ee6b89642963b0064237675de0e41a30ae64cc958dd4e87")),
+    kokoro_file!("voices/af_kore.pt", Some("8bfbc512321c3db49dff984ac675fa5ac7eaed5a96cc31104d3a9080e179d69d")),
+    kokoro_file!("voices/af_nicole.pt", Some("c5561808bcf5250fe8c5f5de32caf2d94f27e57e95befdb098c5c85991d4c5da")),
+    kokoro_file!("voices/af_nova.pt", Some("e0233676ddc21908c37a1f102f6b88a59e4e5c1bd764983616eb9eda629dbcd2")),
+    kokoro_file!("voices/af_river.pt", Some("e149459bd9c084416b74756b9bd3418256a8b839088abb07d463730c369dab8f")),
+    kokoro_file!("voices/af_sarah.pt", Some("49bd364ea3be9eb3e9685e8f9a15448c4883112a7c0ff7ab139fa4088b08cef9")),
+    kokoro_file!("voices/af_sky.pt", Some("c799548aed06e0cb0d655a85a01b48e7f10484d71663f9a3045a5b9362e8512c")),
+    kokoro_file!("voices/am_adam.pt", Some("ced7e284aba12472891be1da3ab34db84cc05cc02b5889535796dbf2d8b0cb34")),
+    kokoro_file!("voices/am_echo.pt", Some("8bcfdc852bc985fb45c396c561e571ffb9183930071f962f1b50df5c97b161e8")),
+    kokoro_file!("voices/am_eric.pt", Some("ada66f0eefff34ec921b1d7474d7ac8bec00cd863c170f1c534916e9b8212aae")),
+    kokoro_file!("voices/am_fenrir.pt", Some("98e507eca1db08230ae3b6232d59c10aec9630022d19accac4f5d12fcec3c37a")),
+    kokoro_file!("voices/am_liam.pt", Some("c82550757ddb31308b97f30040dda8c2d609a9e2de6135848d0a948368138518")),
+    kokoro_file!("voices/am_michael.pt", Some("9a443b79a4b22489a5b0ab7c651a0bcd1a30bef675c28333f06971abbd47bd37")),
+    kokoro_file!("voices/am_onyx.pt", Some("e8452be16cd0f6da7b4579eaf7b1e4506e92524882053d86d72b96b9a7fed584")),
+    kokoro_file!("voices/am_puck.pt", Some("dd1d8973f4ce4b7d8ae407c77a435f485dabc052081b80ea75c4f30b84f36223")),
+    kokoro_file!("voices/am_santa.pt", Some("7f2f7582fa2b1f160e90aafe6d0b442a685e773608b6667e545d743b073e97a7")),
+    kokoro_file!("voices/bf_alice.pt", Some("d292651b6af6c0d81705c2580dcb4463fccc0ff7b8d618a471dbb4e45655b3f3")),
+    kokoro_file!("voices/bf_emma.pt", Some("d0a423deabf4a52b4f49318c51742c54e21bb89bbbe9a12141e7758ddb5da701")),
+    kokoro_file!("voices/bf_isabella.pt", Some("cdd4c37003805104d1d08fb1e05855c8fb2c68de24ca6e71f264a30aaa59eefd")),
+    kokoro_file!("voices/bf_lily.pt", Some("6e09c2e481e2d53004d7e5ae7d3a325369e130a6f45c35a6002de75084be9285")),
+    kokoro_file!("voices/bm_daniel.pt", Some("fc3fce4e9c12ed4dbc8fa9680cfe51ee190a96444ce7c3ad647549a30823fc5d")),
+    kokoro_file!("voices/bm_fable.pt", Some("d44935f3135257a9064df99f007fc1342ff1aa767552b4a4fa4c3b2e6e59079c")),
+    kokoro_file!("voices/bm_george.pt", Some("f1bc812213dc59774769e5c80004b13eeb79bd78130b11b2d7f934542dab811b")),
+    kokoro_file!("voices/bm_lewis.pt", Some("b5204750dcba01029d2ac9cec17aec3b20a6d64073c579d694a23cb40effbd0e")),
+];
+
 const PIPER: [Remote; 3] = [
     Remote { url: hf!("vits-piper-en_US-amy-low", "en_US-amy-low.onnx"), name: "model.onnx", sha256: None },
     Remote { url: hf!("vits-piper-en_US-amy-low", "tokens.txt"), name: "tokens.txt", sha256: None },
@@ -309,36 +353,37 @@ const UNPACKED: [(&str, &str); 3] = [
     ("sherpa_onnx/lib/libonnxruntime.so", "libonnxruntime.so"),
 ];
 
-/// Kokoro's English voices (its speaker numbers in the v1.0 voice table).
-pub const KOKORO_VOICES: [(&str, &str); 28] = [
-    ("0", "Alloy (US, woman)"),
-    ("1", "Aoede (US, woman)"),
-    ("2", "Bella (US, woman)"),
-    ("3", "Heart (US, woman)"),
-    ("4", "Jessica (US, woman)"),
-    ("5", "Kore (US, woman)"),
-    ("6", "Nicole (US, woman)"),
-    ("7", "Nova (US, woman)"),
-    ("8", "River (US, woman)"),
-    ("9", "Sarah (US, woman)"),
-    ("10", "Sky (US, woman)"),
-    ("11", "Adam (US, man)"),
-    ("12", "Echo (US, man)"),
-    ("13", "Eric (US, man)"),
-    ("14", "Fenrir (US, man)"),
-    ("15", "Liam (US, man)"),
-    ("16", "Michael (US, man)"),
-    ("17", "Onyx (US, man)"),
-    ("18", "Puck (US, man)"),
-    ("19", "Santa (US, man)"),
-    ("20", "Alice (UK, woman)"),
-    ("21", "Emma (UK, woman)"),
-    ("22", "Isabella (UK, woman)"),
-    ("23", "Lily (UK, woman)"),
-    ("24", "Daniel (UK, man)"),
-    ("25", "Fable (UK, man)"),
-    ("26", "George (UK, man)"),
-    ("27", "Lewis (UK, man)"),
+/// Kokoro's English voices: its speaker number in the v1.0 voice table (sherpa-onnx's Kokoro),
+/// the name shown, and the voice's own name (the Kokoro in Rust's file).
+pub const KOKORO_VOICES: [(&str, &str, &str); 28] = [
+    ("0", "Alloy (US, woman)", "af_alloy"),
+    ("1", "Aoede (US, woman)", "af_aoede"),
+    ("2", "Bella (US, woman)", "af_bella"),
+    ("3", "Heart (US, woman)", "af_heart"),
+    ("4", "Jessica (US, woman)", "af_jessica"),
+    ("5", "Kore (US, woman)", "af_kore"),
+    ("6", "Nicole (US, woman)", "af_nicole"),
+    ("7", "Nova (US, woman)", "af_nova"),
+    ("8", "River (US, woman)", "af_river"),
+    ("9", "Sarah (US, woman)", "af_sarah"),
+    ("10", "Sky (US, woman)", "af_sky"),
+    ("11", "Adam (US, man)", "am_adam"),
+    ("12", "Echo (US, man)", "am_echo"),
+    ("13", "Eric (US, man)", "am_eric"),
+    ("14", "Fenrir (US, man)", "am_fenrir"),
+    ("15", "Liam (US, man)", "am_liam"),
+    ("16", "Michael (US, man)", "am_michael"),
+    ("17", "Onyx (US, man)", "am_onyx"),
+    ("18", "Puck (US, man)", "am_puck"),
+    ("19", "Santa (US, man)", "am_santa"),
+    ("20", "Alice (UK, woman)", "bf_alice"),
+    ("21", "Emma (UK, woman)", "bf_emma"),
+    ("22", "Isabella (UK, woman)", "bf_isabella"),
+    ("23", "Lily (UK, woman)", "bf_lily"),
+    ("24", "Daniel (UK, man)", "bm_daniel"),
+    ("25", "Fable (UK, man)", "bm_fable"),
+    ("26", "George (UK, man)", "bm_george"),
+    ("27", "Lewis (UK, man)", "bm_lewis"),
 ];
 const KOKORO_DEFAULT: &str = "3";
 
@@ -363,6 +408,7 @@ fn have(app: &App, part: &str) -> bool {
         "program" => UNPACKED.iter().all(|(_, name)| dir(app).join("sherpa").join(name).is_file()),
         "kokoro" => KOKORO.iter().all(|f| part_dir(app, "kokoro").join(f.name).is_file()),
         "piper" => PIPER.iter().all(|f| part_dir(app, "piper").join(f.name).is_file()),
+        RUST_KOKORO => KOKORO_ORIGINAL.iter().all(|f| part_dir(app, RUST_KOKORO).join(f.name).is_file()),
         model => LISTEN_MODELS
             .iter()
             .find(|m| m.id == model)
@@ -408,6 +454,7 @@ fn files_for(part: &str) -> Option<(Vec<&'static Remote>, String)> {
         "program" => Some((PROGRAM.iter().collect(), "sherpa".into())),
         "kokoro" => Some((KOKORO.iter().collect(), "models/kokoro".into())),
         "piper" => Some((PIPER.iter().collect(), "models/piper".into())),
+        RUST_KOKORO => Some((KOKORO_ORIGINAL.iter().collect(), format!("models/{RUST_KOKORO}"))),
         model => LISTEN_MODELS.iter().find(|m| m.id == model).map(|m| (m.files.iter().collect(), format!("models/whisper-{}", m.id))),
     }
 }
@@ -459,6 +506,9 @@ async fn fetch_all(app: &Arc<App>, part: &str, files: &[&Remote], into: &Path) -
             return Err(format!("{} answered {} for {}", host(file.url), answer.status(), file.name));
         }
         let path = work.join(file.name);
+        if let Some(folder) = path.parent() {
+            tokio::fs::create_dir_all(folder).await.map_err(|e| e.to_string())?;
+        }
         let mut out = tokio::fs::File::create(&path).await.map_err(|e| e.to_string())?;
         let mut hash = sha2::Sha256::new();
         let mut body = answer.bytes_stream();
@@ -744,17 +794,81 @@ pub async fn speak(app: &Arc<App>, text: &str, bot: Option<&str>) -> Result<(Vec
     }
     let settings = settings(app);
     let engine = if settings.reply.place == "online" { settings.reply.online.clone() } else { settings.reply.local.clone() };
+    let key = voice_key(&engine);
     let voice = bot
         .and_then(|b| settings.bots.get(b))
-        .and_then(|v| v.get(&engine))
-        .or_else(|| settings.reply.voices.get(&engine))
+        .and_then(|v| v.get(key))
+        .or_else(|| settings.reply.voices.get(key))
         .cloned()
         .unwrap_or_default();
     match engine.as_str() {
         "openai" => speak_openai(app, &settings, &words, &voice).await,
         "elevenlabs" => speak_elevenlabs(app, &settings, &words, &voice).await,
+        RUST_KOKORO => speak_in_rust(app, &words, &voice).await,
         local => speak_here(app, local, &words, &voice).await,
     }
+}
+
+/// Which engine's voice choices an engine uses: the Kokoro in Rust has the same voices as the
+/// sherpa-onnx Kokoro, so it shares their choices (the default and each bot's), and a switch
+/// between the two compares the same voice.
+pub fn voice_key(engine: &str) -> &str {
+    if engine == RUST_KOKORO { "kokoro" } else { engine }
+}
+
+/// The Kokoro in Rust, once loaded: kept for the next reply, and let go after ten minutes unused,
+/// as the Whisper in Rust is.
+struct LoadedKokoro {
+    kokoro: catbot_voice::kokoro::KokoroModel,
+    used: std::time::Instant,
+}
+
+static KOKORO_LOADED: std::sync::Mutex<Option<LoadedKokoro>> = std::sync::Mutex::new(None);
+
+/// Speaks with the Kokoro in Rust (voice stage R2b): no program, the original Kokoro files.
+async fn speak_in_rust(app: &Arc<App>, words: &str, voice: &str) -> Result<(Vec<u8>, &'static str), (StatusCode, String)> {
+    if !have(app, RUST_KOKORO) {
+        return Err((StatusCode::CONFLICT, "Speaking on this computer isn't set up yet: get its files in Settings › Voice.".into()));
+    }
+    let folder = part_dir(app, RUST_KOKORO);
+    let name = KOKORO_VOICES.iter().find(|(id, ..)| *id == voice).or_else(|| KOKORO_VOICES.iter().find(|(id, ..)| *id == KOKORO_DEFAULT)).map(|v| v.2).unwrap_or("af_heart");
+    let words = words.to_string();
+    let made = tokio::task::spawn_blocking(move || {
+        let mut loaded = KOKORO_LOADED.lock().unwrap_or_else(|e| e.into_inner());
+        if loaded.is_none() {
+            let kokoro = catbot_voice::kokoro::load(&folder).map_err(|e| e.to_string())?;
+            *loaded = Some(LoadedKokoro { kokoro, used: std::time::Instant::now() });
+            let_kokoro_go_when_idle();
+        }
+        let Some(now) = loaded.as_mut() else { return Err("Kokoro didn't load".to_string()) };
+        now.used = std::time::Instant::now();
+        let samples = now.kokoro.speak(&words, name, None, None).map_err(|e| e.to_string())?;
+        Ok(catbot_voice::kokoro::wav(&samples, now.kokoro.sample_rate()))
+    })
+    .await
+    .map_err(fail)?;
+    match made {
+        Ok(audio) => Ok((audio, "audio/wav")),
+        Err(why) => Err((StatusCode::BAD_GATEWAY, format!("Kokoro in Rust: {why}"))),
+    }
+}
+
+/// Lets the loaded Kokoro go once it's been unused for ten minutes.
+fn let_kokoro_go_when_idle() {
+    tokio::spawn(async {
+        loop {
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            let mut loaded = KOKORO_LOADED.lock().unwrap_or_else(|e| e.into_inner());
+            match loaded.as_ref() {
+                Some(l) if l.used.elapsed() >= LET_GO_AFTER => {
+                    *loaded = None;
+                    return;
+                }
+                Some(_) => {}
+                None => return,
+            }
+        }
+    });
 }
 
 async fn speak_here(app: &Arc<App>, engine: &str, words: &str, voice: &str) -> Result<(Vec<u8>, &'static str), (StatusCode, String)> {
@@ -773,7 +887,7 @@ async fn speak_here(app: &Arc<App>, engine: &str, words: &str, voice: &str) -> R
             "--sid=0".to_string(),
         ],
         _ => {
-            let sid = KOKORO_VOICES.iter().find(|(id, _)| *id == voice).map(|(id, _)| *id).unwrap_or(KOKORO_DEFAULT);
+            let sid = KOKORO_VOICES.iter().find(|(id, ..)| *id == voice).map(|(id, ..)| *id).unwrap_or(KOKORO_DEFAULT);
             vec![
                 format!("--kokoro-model={}", models.join("model.onnx").display()),
                 format!("--kokoro-voices={}", models.join("voices.bin").display()),
@@ -1050,9 +1164,10 @@ fn shown(app: &App) -> Value {
             "listen": LISTEN_MODELS.iter().map(|m| json!({ "id": m.id, "label": m.label, "size": m.size, "state": part(m.id) })).collect::<Vec<_>>(),
             "kokoro": part("kokoro"),
             "piper": part("piper"),
+            "rust-kokoro": part(RUST_KOKORO),
         },
         "voices": {
-            "kokoro": KOKORO_VOICES.iter().map(|(id, name)| json!({ "id": id, "name": name })).collect::<Vec<_>>(),
+            "kokoro": KOKORO_VOICES.iter().map(|(id, name, _)| json!({ "id": id, "name": name })).collect::<Vec<_>>(),
             "piper": [{ "id": "0", "name": "Amy (US, woman)" }],
             "openai": OPENAI_VOICES.iter().map(|v| json!({ "id": v, "name": format!("{}{}", v[..1].to_uppercase(), &v[1..]) })).collect::<Vec<_>>(),
         },
@@ -1144,6 +1259,17 @@ mod tests {
         assert_eq!(names, ["config.json", "tokenizer.json", "model.safetensors"]);
         assert!(rust.files[2].sha256.is_some(), "the model's checksum is pinned");
         assert!(rust.files.iter().all(|f| f.url.starts_with("https://huggingface.co/openai/whisper-base.en/")));
+    }
+
+    #[test]
+    fn the_kokoro_in_rust_has_every_voice_and_shares_kokoros_choices() {
+        for (id, _, file) in KOKORO_VOICES {
+            let path = format!("voices/{file}.pt");
+            assert!(KOKORO_ORIGINAL.iter().any(|f| f.name == path), "voice {id} ({file}) is downloaded");
+        }
+        assert!(KOKORO_ORIGINAL.iter().all(|f| f.sha256.is_some()), "every file is checked");
+        assert_eq!((voice_key(RUST_KOKORO), voice_key("kokoro"), voice_key("piper")), ("kokoro", "kokoro", "piper"));
+        assert!(changed(Settings::default(), &json!({ "reply": { "local": RUST_KOKORO } })).is_ok());
     }
 
     #[test]
