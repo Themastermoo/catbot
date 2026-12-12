@@ -66,12 +66,12 @@ impl Whisper {
         let bins = self.config.num_mel_bins;
         let frames = mel.len() / bins;
         let mel = Tensor::from_vec(mel, (1, bins, frames), &self.device).map_err(said("mel"))?;
-        // pcm_to_mel pads 30 seconds of silence on the end; that isn't to be heard.
-        let content = frames.saturating_sub(m::N_FRAMES);
+        // The frames that hold the recording (one every 160 samples). pcm_to_mel pads silence on
+        // the end (Candle 0.11 pads at least 15 seconds, not 30: taking 30 off heard nothing in a
+        // recording under 15 seconds, the stage R2b fix). Each piece is a full 30 seconds where
+        // there's room, padding and all, as Whisper was trained on; the padding alone isn't heard.
         let mut text = String::new();
-        let mut seek = 0;
-        while seek < content {
-            let size = (content - seek).min(m::N_FRAMES);
+        for (seek, size) in pieces(pcm.len(), frames) {
             let segment = mel.narrow(2, seek, size).map_err(said("segment"))?;
             let piece = self.segment(&segment)?;
             if !piece.trim().is_empty() {
@@ -80,7 +80,6 @@ impl Whisper {
                 }
                 text.push_str(piece.trim());
             }
-            seek += size;
         }
         Ok(text)
     }
@@ -113,6 +112,20 @@ impl Whisper {
         }
         Ok(self.words.decode(&tokens[start..], self.eot))
     }
+}
+
+/// Where each piece of a recording of `samples` starts in its padded mel spectrogram of `frames`,
+/// and how long it is: 30 seconds where there's room, until the recording's own frames are all in.
+fn pieces(samples: usize, frames: usize) -> Vec<(usize, usize)> {
+    let content = samples.div_ceil(m::HOP_LENGTH).min(frames);
+    let mut out = Vec::new();
+    let mut seek = 0;
+    while seek < content {
+        let size = (frames - seek).min(m::N_FRAMES);
+        out.push((seek, size));
+        seek += size;
+    }
+    out
 }
 
 /// Reads a WAV recording into 16 kHz mono samples from −1 to 1.
@@ -231,6 +244,18 @@ fn byte_letters() -> HashMap<char, u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_short_recording_is_heard_in_one_full_piece() {
+        // Candle pads at least 15 seconds (1,500 frames) up to a multiple of it: a 5-second
+        // recording (500 frames) has 3,000, and once heard nothing at all (R2b's fix).
+        assert_eq!(pieces(5 * 16_000, 3_000), vec![(0, 3_000)]);
+        // 40 seconds (4,000 frames) has 6,000: two full pieces, and none of padding alone.
+        assert_eq!(pieces(40 * 16_000, 6_000), vec![(0, 3_000), (3_000, 3_000)]);
+        // 20 seconds: one piece; silence: none.
+        assert_eq!(pieces(20 * 16_000, 4_500), vec![(0, 3_000)]);
+        assert_eq!(pieces(0, 1_500), vec![]);
+    }
 
     #[test]
     fn the_mel_filters_match_whispers_table() {
