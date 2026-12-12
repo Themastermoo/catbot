@@ -25,6 +25,12 @@ pub mod support;
 pub use model::KokoroModel;
 pub use support::error::{TtsError, TtsResult};
 
+/// American English pronunciation in Misaki's symbols, numbers said as words, for Piper's words
+/// that aren't in its own word list (Catbot's own code, R3a).
+pub(crate) fn english(text: &str) -> String {
+    g2p::engine(false).convert(&text_normalization::normalize_numbers(text, "en-us"))
+}
+
 /// Loads Kokoro from its folder to run on the processor (Catbot's own code, R2b).
 pub fn load(dir: &std::path::Path) -> TtsResult<KokoroModel> {
     KokoroModel::load(dir, candle_core::Device::Cpu)

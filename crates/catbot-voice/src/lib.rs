@@ -14,6 +14,7 @@ pub mod codec;
 pub mod error;
 pub mod kokoro;
 pub mod observer;
+pub mod piper;
 pub mod pipeline;
 pub mod processor;
 pub mod service;

@@ -29,6 +29,8 @@ pub struct Whisper {
     words: Words,
     /// Added to the logits before choosing a token: −∞ for the tokens Whisper must never say.
     suppress: Tensor,
+    /// Also kept from the first word: the end, and a blank.
+    not_first: Tensor,
     sot: u32,
     transcribe: u32,
     no_timestamps: u32,
@@ -56,8 +58,11 @@ impl Whisper {
             .map(|i| if config.suppress_tokens.contains(&i) || i == no_timestamps { f32::NEG_INFINITY } else { 0.0 })
             .collect();
         let suppress = Tensor::new(suppress.as_slice(), &device).map_err(said("suppress"))?;
+        let blank = words.id("Ġ");
+        let not_first: Vec<f32> = (0..config.vocab_size as u32).map(|i| if i == eot || Some(i) == blank { f32::NEG_INFINITY } else { 0.0 }).collect();
+        let not_first = Tensor::new(not_first.as_slice(), &device).map_err(said("suppress"))?;
         let filters = mel_filters(16_000, m::N_FFT, config.num_mel_bins);
-        Ok(Whisper { model, config, filters, words, suppress, sot, transcribe, no_timestamps, eot, english, device })
+        Ok(Whisper { model, config, filters, words, suppress, not_first, sot, transcribe, no_timestamps, eot, english, device })
     }
 
     /// Writes out what was said in 16 kHz mono audio (samples from −1 to 1).
@@ -104,6 +109,9 @@ impl Whisper {
                 .and_then(|l| l.i(0))
                 .and_then(|l| l.broadcast_add(&self.suppress))
                 .map_err(said("logits"))?;
+            // As OpenAI's Whisper does ("suppress blank"): the first word can't be the end or a
+            // blank, which otherwise now and then heard nothing in clear speech (stage R3a).
+            let logits = if i == 0 { logits.broadcast_add(&self.not_first).map_err(said("logits"))? } else { logits };
             let next = logits.argmax(D::Minus1).and_then(|t| t.to_scalar::<u32>()).map_err(said("choosing"))?;
             if next == self.eot || tokens.len() > self.config.max_target_positions {
                 break;

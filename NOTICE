@@ -79,6 +79,14 @@ g2p-LICENSE-MIT), and Misaki's word lists, Copyright 2025 hexgrad, Apache 2.0
 Kokoro speaking English and the European languages, loading from a folder;
 each copied file says what changed.
 
+Catbot's Piper voice (crates/catbot-voice/src/piper) is Catbot's own Rust code,
+written after VITS (Kim, Kong and Son, 2021; https://github.com/jaywalnut310/vits,
+Copyright (c) 2021 Jaehyeon Kim, MIT licence), which Piper trains
+(https://github.com/rhasspy/piper, Copyright (c) 2022 Michael Hansen, MIT
+licence), and the rational-quadratic spline as nflows writes it (Durkan,
+Bekasov, Murray and Papamakarios, 2019). It reads the weights from Piper's own
+voice files, which Catbot downloads when asked and doesn't carry.
+
 Catbot's voice detector (crates/catbot-voice/src/silero.rs) runs Silero VAD
 v5's 16 kHz model (https://github.com/snakers4/silero-vad, commit 446da2a),
 Copyright (c) 2020-present Silero Team, MIT licence (third_party/silero-vad/
