@@ -77,6 +77,10 @@ pub struct Listen {
     /// Voice chat: after cutting in with no words (a cough, a door), the bot picks up again by
     /// itself (Settings › Voice › Pick up after a noise, stage V4c; on by default, Moo's choice).
     pub pick_up_after_noise: bool,
+    /// Voice chat: what it does while a bot works with nothing to say (Settings › Voice › While a
+    /// bot works, stage V5): "line" says "Working on it" in its voice (the default, Moo's
+    /// choice), "sound" plays a soft sound, "none" stays quiet.
+    pub busy_cue: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -98,7 +102,7 @@ pub struct Reply {
 
 impl Default for Listen {
     fn default() -> Self {
-        Listen { on: false, place: "local".into(), model: "base.en".into(), online_model: "gpt-4o-mini-transcribe".into(), send_at_once: false, wait_ms: super::hearing::WAIT_LEAST, talk_over: "keep".into(), pick_up_after_noise: true }
+        Listen { on: false, place: "local".into(), model: "base.en".into(), online_model: "gpt-4o-mini-transcribe".into(), send_at_once: false, wait_ms: super::hearing::WAIT_LEAST, talk_over: "keep".into(), pick_up_after_noise: true, busy_cue: "line".into() }
     }
 }
 
@@ -136,6 +140,7 @@ fn changed(mut now: Settings, change: &Value) -> Result<Settings, String> {
     ok(&now.reply.local, &["kokoro", "piper"], "the voice on this computer")?;
     ok(&now.reply.online, &["openai", "elevenlabs"], "the online voice")?;
     ok(&now.listen.talk_over, &["keep", "stop", "off"], "talking over a bot")?;
+    ok(&now.listen.busy_cue, &["line", "sound", "none"], "the cue while a bot works")?;
     if !(super::hearing::WAIT_LEAST..=super::hearing::WAIT_MOST).contains(&now.listen.wait_ms) {
         return Err("the wait before answering is 0.8 seconds to 5 minutes".into());
     }
@@ -1160,6 +1165,9 @@ mod tests {
         assert_eq!(changed(now.clone(), &json!({ "listen": { "talkOver": "off" } })).unwrap().listen.talk_over, "off");
         assert!(changed(now.clone(), &json!({ "listen": { "talkOver": "shout" } })).is_err());
         assert!(now.listen.pick_up_after_noise, "picks up after a noise, by default");
+        assert_eq!(now.listen.busy_cue, "line", "says it's working, by default");
+        assert_eq!(changed(now.clone(), &json!({ "listen": { "busyCue": "sound" } })).unwrap().listen.busy_cue, "sound");
+        assert!(changed(now.clone(), &json!({ "listen": { "busyCue": "music" } })).is_err());
         assert!(!changed(now.clone(), &json!({ "listen": { "pickUpAfterNoise": false } })).unwrap().listen.pick_up_after_noise);
         let voiced = changed(now, &json!({ "bots": { "b1": { "kokoro": "11" } } })).unwrap();
         assert_eq!(voiced.bots["b1"]["kokoro"], "11");

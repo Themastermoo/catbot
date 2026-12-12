@@ -55,6 +55,11 @@ impl VoiceInfo {
         self.0.read()["settings"]["listen"]["sendAtOnce"] == true
     }
 
+    /// What voice chat does while a bot works with nothing to say: "line", "sound" or "none" (V5).
+    pub fn busy_cue(&self) -> String {
+        self.0.read()["settings"]["listen"]["busyCue"].as_str().unwrap_or("line").to_string()
+    }
+
     /// Whether voice chat picks up again by itself after a cut-in with no words (stage V4c).
     pub fn pick_up_after_noise(&self) -> bool {
         self.0.read()["settings"]["listen"]["pickUpAfterNoise"] != false
@@ -357,6 +362,18 @@ pub fn VoiceSettings() -> Element {
                             label: "When I talk over a bot",
                             options: vec![("keep".into(), "It goes quiet, keeps working".into()), ("stop".into(), "It stops".into()), ("off".into(), "Off".into())],
                             on_pick: move |p: String| change(info, json!({ "listen": { "talkOver": p } }), problem),
+                        }
+                    }
+                    div { class: ROW, "data-voice-busy-cue": true,
+                        span { class: "flex min-w-0 flex-1 flex-col",
+                            span { class: "text-[14px] text-ink", "While a bot works" }
+                            span { class: "text-[12px] text-ink-tertiary", "In voice chat, when it's busy with tools and has nothing to say yet." }
+                        }
+                        Choice {
+                            value: s["listen"]["busyCue"].as_str().unwrap_or("line").to_string(),
+                            label: "While a bot works",
+                            options: vec![("line".into(), "Says \u{201c}Working on it\u{201d}".into()), ("sound".into(), "A soft sound".into()), ("none".into(), "Nothing".into())],
+                            on_pick: move |p: String| change(info, json!({ "listen": { "busyCue": p } }), problem),
                         }
                     }
                     {
@@ -829,9 +846,9 @@ impl Speaker {
     /// piece cut off and the ones after it are set aside. More of the reply being written now is
     /// set aside too, not spoken.
     pub fn cut_in(mut self) {
-        let cut = self.now.peek().clone();
+        let cut = self.now.peek().clone().filter(|(id, _)| id != CUE);
         let mut aside: Vec<String> = cut.iter().map(|(_, text)| text.clone()).collect();
-        aside.extend(self.queue.write().drain(..).map(|p| p.text));
+        aside.extend(self.queue.write().drain(..).filter(|p| p.id != CUE).map(|p| p.text));
         // A finished reply: marked where it was cut off now. One being written: once it's done.
         self.resuming.set(None);
         self.aside_of.set(None);
@@ -854,6 +871,17 @@ impl Speaker {
         self.stop();
         self.reading.set(Some((id.clone(), text.clone())));
         self.add(&id, &text);
+    }
+
+    /// Says a short line in the bot's voice, not part of any reply: "Working on it", "I need your
+    /// OK…" (stage V5). Talking over it sets nothing aside.
+    pub fn say(self, line: &str) {
+        self.add(CUE, line);
+    }
+
+    /// Nothing playing and nothing waiting to be played.
+    pub fn idle(&self) -> bool {
+        self.playing.peek().is_none() && self.queue.peek().is_empty()
     }
 
     /// Whether there's a reply cut off to pick up again (stage V4c).
@@ -1269,6 +1297,32 @@ pub fn MicButton(disabled: bool, on_words: EventHandler<String>, on_problem: Eve
     }
 }
 
+/// The id of a spoken line that's no reply's (stage V5).
+const CUE: &str = "cue";
+
+/// What voice chat says while a bot works with nothing to say (stage V5): the first time, and
+/// again after a long while.
+fn busy_line(times: u32) -> &'static str {
+    if times == 0 { "Working on it." } else { "Still working on it." }
+}
+
+/// How long a bot works in silence before the cue, and between cues after that, in half-seconds.
+const FIRST_CUE: u32 = 8;
+const NEXT_CUE: u32 = 90;
+
+/// What voice chat says when a bot is waiting on the person (stage V5): its approval card, or its
+/// questions.
+pub fn waiting_line(tool: Option<&str>, questions: bool) -> String {
+    if questions {
+        "I have a question for you. It's on the screen.".to_string()
+    } else {
+        format!("I need your OK to {}. It's on the screen.", crate::chat::tool_phrase(tool))
+    }
+}
+
+/// A soft two-note sound, made in the page (no file), for "A soft sound" while a bot works.
+const SOFT_SOUND: &str = r#"(function(){try{var C=window.AudioContext||window.webkitAudioContext;var c=window.__catbotCue||(window.__catbotCue=new C());var t=c.currentTime;[[659.25,0],[880,0.16]].forEach(function(n){var o=c.createOscillator(),g=c.createGain();o.type="sine";o.frequency.value=n[0];g.gain.setValueAtTime(0,t+n[1]);g.gain.linearRampToValueAtTime(0.06,t+n[1]+0.03);g.gain.exponentialRampToValueAtTime(0.0001,t+n[1]+0.45);o.connect(g);g.connect(c.destination);o.start(t+n[1]);o.stop(t+n[1]+0.5);});}catch(e){}})();"#;
+
 /// Whether what was said asks the bot to go on where it was cut off (stage V4c): a short line
 /// such as "keep going", "go on", "where were you" or "pick up where I interrupted you".
 fn asks_to_pick_up(said: &str) -> bool {
@@ -1322,10 +1376,28 @@ enum Phase {
 /// Voice chat, in place of the message box: Catbot listens, sends what was said when the person
 /// stops, reads the reply, and listens again. Mute stops it hearing the room; End closes it.
 #[component]
-pub fn VoiceChat(bot_id: String, thread: String, name: String, working: bool) -> Element {
+pub fn VoiceChat(bot_id: String, thread: String, name: String, working: bool, #[props(default)] waiting_on: Option<(String, String)>) -> Element {
     let mut state = use_context::<Signal<State>>();
     let speaker = use_context::<Speaker>();
     let info = use_context::<VoiceInfo>();
+    // While the bot works with nothing to say, a cue (stage V5); and when it waits on the person,
+    // it says so, once per card.
+    let busy_cue = info.busy_cue();
+    let mut now_working = use_signal(|| false);
+    let mut cue_kind = use_signal(String::new);
+    let mut asking_on = use_signal(|| None::<String>);
+    let mut said_for = use_signal(|| None::<String>);
+    use_effect(use_reactive!(|working, busy_cue, waiting_on| {
+        now_working.set(working);
+        cue_kind.set(busy_cue.clone());
+        asking_on.set(waiting_on.as_ref().map(|(id, _)| id.clone()));
+        if let Some((id, line)) = waiting_on
+            && said_for.peek().as_deref() != Some(id.as_str())
+        {
+            said_for.set(Some(id.clone()));
+            speaker.say(&line);
+        }
+    }));
     let talk_over = info.talk_over();
     let over = use_signal(String::new);
     let after_noise = info.pick_up_after_noise();
@@ -1335,6 +1407,37 @@ pub fn VoiceChat(bot_id: String, thread: String, name: String, working: bool) ->
     let mut muted = use_signal(|| false);
     let mut heard_words = use_signal(String::new);
     let target = use_signal(|| (bot_id.clone(), thread.clone()));
+    // The cue while it works with nothing to say (stage V5): after four seconds of quiet, then
+    // after every 45 more. Not while it waits on the person: that it says itself.
+    use_hook(move || {
+        spawn(async move {
+            let (mut quiet, mut times) = (0u32, 0u32);
+            loop {
+                crate::events::pause(500).await;
+                let busy = *now_working.peek() && *phase.peek() == Phase::Waiting && asking_on.peek().is_none();
+                if !busy {
+                    (quiet, times) = (0, 0);
+                    continue;
+                }
+                if !speaker.idle() {
+                    quiet = 0;
+                    continue;
+                }
+                quiet += 1;
+                if quiet >= if times == 0 { FIRST_CUE } else { NEXT_CUE } {
+                    quiet = 0;
+                    match cue_kind.peek().as_str() {
+                        "line" => speaker.say(busy_line(times)),
+                        "sound" => {
+                            document::eval(SOFT_SOUND);
+                        }
+                        _ => {}
+                    }
+                    times += 1;
+                }
+            }
+        });
+    });
     // The microphone, streamed to Catbot's voice detector (stage V3b): the page hands over each
     // piece, they're sent in order, as many at once as built up while the last was on its way,
     // and Catbot says when you've started and when you've finished (and what you said).
@@ -1611,6 +1714,14 @@ mod tests {
         assert_eq!(wait_words(300_000), "5 minutes");
         assert_eq!((WAITS.first(), WAITS.last()), (Some(&800), Some(&300_000)), "the server's bounds");
         assert!(WAITS.windows(2).all(|w| w[0] < w[1]));
+    }
+
+    #[test]
+    fn a_working_bot_says_so_and_a_waiting_one_says_what_for() {
+        assert_eq!((busy_line(0), busy_line(1), busy_line(4)), ("Working on it.", "Still working on it.", "Still working on it."));
+        assert_eq!(waiting_line(Some("Bash"), false), "I need your OK to run a command. It's on the screen.");
+        assert_eq!(waiting_line(None, true), "I have a question for you. It's on the screen.");
+        const { assert!(FIRST_CUE * 500 == 4000 && NEXT_CUE * 500 == 45000) };
     }
 
     #[test]

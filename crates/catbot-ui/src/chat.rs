@@ -542,7 +542,7 @@ pub fn Chat(bot: Bot) -> Element {
             crate::voice::Reader { replies, loaded, thread: bot.thread_id.clone() }
             crate::voice::LiveReader { live: thread_live }
             if (speaker.chat_open)() {
-                crate::voice::VoiceChat { bot_id: bot.id.clone(), thread: bot.thread_id.clone(), name: bot.name.clone(), working }
+                crate::voice::VoiceChat { bot_id: bot.id.clone(), thread: bot.thread_id.clone(), name: bot.name.clone(), working, waiting_on: pending.first().map(|p| (p.request_id.clone(), crate::voice::waiting_line(p.tool.as_deref(), !p.questions.is_empty()))) }
             } else {
                 Composer { bot: bot.clone(), working, pending, after: last_reply, on_send: move |_| following.set(true) }
             }
