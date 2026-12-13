@@ -13,7 +13,7 @@
 //! - `PUT  /api/voice`: change the settings (any part of them).
 //! - `PUT  /api/voice/keys/:service {key, url?}`, `DELETE …`: OpenAI's or ElevenLabs' key (at home).
 //! - `POST /api/voice/get {part}`: download what this computer needs ("program", "listen",
-//!   "kokoro", "piper", "rust-kokoro"), in the background, with `voice` frames saying how far it's
+//!   "kokoro", "piper", "rust-kokoro", "rust-piper"), in the background, with `voice` frames saying how far it's
 //!   got.
 //! - `POST /api/voice/listen` (a WAV, or another recording an online service takes): `{text}`.
 //! - `POST /api/voice/speak {text, botId?}`: the words as audio (WAV or MP3).
@@ -91,7 +91,8 @@ pub struct Reply {
     pub on: bool,
     #[serde(rename = "where")]
     pub place: String,
-    /// On this computer: "kokoro", "piper", or "rust-kokoro" (Kokoro run by Catbot itself, R2b).
+    /// On this computer: "kokoro", "piper", or "rust-kokoro" or "rust-piper" (run by Catbot itself,
+    /// voice stages R2b and R3b).
     pub local: String,
     /// Online: "openai" or "elevenlabs".
     pub online: String,
@@ -138,7 +139,7 @@ fn changed(mut now: Settings, change: &Value) -> Result<Settings, String> {
     ok(&now.listen.place, &["local", "online"], "where listening runs")?;
     ok(&now.reply.place, &["local", "online"], "where speaking runs")?;
     ok(&now.listen.model, &LISTEN_MODELS.iter().map(|m| m.id).collect::<Vec<_>>(), "the listening model")?;
-    ok(&now.reply.local, &["kokoro", "piper", RUST_KOKORO], "the voice on this computer")?;
+    ok(&now.reply.local, &["kokoro", "piper", RUST_KOKORO, RUST_PIPER], "the voice on this computer")?;
     ok(&now.reply.online, &["openai", "elevenlabs"], "the online voice")?;
     ok(&now.listen.talk_over, &["keep", "stop", "off"], "talking over a bot")?;
     ok(&now.listen.busy_cue, &["line", "sound", "none"], "the cue while a bot works")?;
@@ -305,6 +306,9 @@ const KOKORO_ORIGINAL: [Remote; 30] = [
     kokoro_file!("voices/bm_lewis.pt", Some("b5204750dcba01029d2ac9cec17aec3b20a6d64073c579d694a23cb40effbd0e")),
 ];
 
+/// Piper run by Catbot itself (voice stage R3b), from the same files as sherpa-onnx's Piper.
+pub const RUST_PIPER: &str = "rust-piper";
+
 const PIPER: [Remote; 3] = [
     Remote { url: hf!("vits-piper-en_US-amy-low", "en_US-amy-low.onnx"), name: "model.onnx", sha256: None },
     Remote { url: hf!("vits-piper-en_US-amy-low", "tokens.txt"), name: "tokens.txt", sha256: None },
@@ -409,6 +413,7 @@ fn have(app: &App, part: &str) -> bool {
         "kokoro" => KOKORO.iter().all(|f| part_dir(app, "kokoro").join(f.name).is_file()),
         "piper" => PIPER.iter().all(|f| part_dir(app, "piper").join(f.name).is_file()),
         RUST_KOKORO => KOKORO_ORIGINAL.iter().all(|f| part_dir(app, RUST_KOKORO).join(f.name).is_file()),
+        RUST_PIPER => have(app, "piper"),
         model => LISTEN_MODELS
             .iter()
             .find(|m| m.id == model)
@@ -455,6 +460,7 @@ fn files_for(part: &str) -> Option<(Vec<&'static Remote>, String)> {
         "kokoro" => Some((KOKORO.iter().collect(), "models/kokoro".into())),
         "piper" => Some((PIPER.iter().collect(), "models/piper".into())),
         RUST_KOKORO => Some((KOKORO_ORIGINAL.iter().collect(), format!("models/{RUST_KOKORO}"))),
+        RUST_PIPER => Some((PIPER.iter().collect(), "models/piper".into())),
         model => LISTEN_MODELS.iter().find(|m| m.id == model).map(|m| (m.files.iter().collect(), format!("models/whisper-{}", m.id))),
     }
 }
@@ -805,25 +811,31 @@ pub async fn speak(app: &Arc<App>, text: &str, bot: Option<&str>) -> Result<(Vec
         "openai" => speak_openai(app, &settings, &words, &voice).await,
         "elevenlabs" => speak_elevenlabs(app, &settings, &words, &voice).await,
         RUST_KOKORO => speak_in_rust(app, &words, &voice).await,
+        RUST_PIPER => speak_piper_in_rust(app, &words).await,
         local => speak_here(app, local, &words, &voice).await,
     }
 }
 
-/// Which engine's voice choices an engine uses: the Kokoro in Rust has the same voices as the
-/// sherpa-onnx Kokoro, so it shares their choices (the default and each bot's), and a switch
-/// between the two compares the same voice.
+/// Which engine's voice choices an engine uses: the Kokoro and Piper in Rust have the same
+/// voices as sherpa-onnx's, so they share their choices (the default and each bot's), and a
+/// switch between the two compares the same voice.
 pub fn voice_key(engine: &str) -> &str {
-    if engine == RUST_KOKORO { "kokoro" } else { engine }
+    match engine {
+        RUST_KOKORO => "kokoro",
+        RUST_PIPER => "piper",
+        other => other,
+    }
 }
 
-/// The Kokoro in Rust, once loaded: kept for the next reply, and let go after ten minutes unused,
+/// A voice in Rust, once loaded: kept for the next reply, and let go after ten minutes unused,
 /// as the Whisper in Rust is.
-struct LoadedKokoro {
-    kokoro: catbot_voice::kokoro::KokoroModel,
+struct Kept<T> {
+    it: T,
     used: std::time::Instant,
 }
 
-static KOKORO_LOADED: std::sync::Mutex<Option<LoadedKokoro>> = std::sync::Mutex::new(None);
+static KOKORO_LOADED: std::sync::Mutex<Option<Kept<catbot_voice::kokoro::KokoroModel>>> = std::sync::Mutex::new(None);
+static PIPER_LOADED: std::sync::Mutex<Option<Kept<catbot_voice::piper::Piper>>> = std::sync::Mutex::new(None);
 
 /// Speaks with the Kokoro in Rust (voice stage R2b): no program, the original Kokoro files.
 async fn speak_in_rust(app: &Arc<App>, words: &str, voice: &str) -> Result<(Vec<u8>, &'static str), (StatusCode, String)> {
@@ -836,14 +848,14 @@ async fn speak_in_rust(app: &Arc<App>, words: &str, voice: &str) -> Result<(Vec<
     let made = tokio::task::spawn_blocking(move || {
         let mut loaded = KOKORO_LOADED.lock().unwrap_or_else(|e| e.into_inner());
         if loaded.is_none() {
-            let kokoro = catbot_voice::kokoro::load(&folder).map_err(|e| e.to_string())?;
-            *loaded = Some(LoadedKokoro { kokoro, used: std::time::Instant::now() });
-            let_kokoro_go_when_idle();
+            let it = catbot_voice::kokoro::load(&folder).map_err(|e| e.to_string())?;
+            *loaded = Some(Kept { it, used: std::time::Instant::now() });
+            let_go_when_unused(&KOKORO_LOADED);
         }
         let Some(now) = loaded.as_mut() else { return Err("Kokoro didn't load".to_string()) };
         now.used = std::time::Instant::now();
-        let samples = now.kokoro.speak(&words, name, None, None).map_err(|e| e.to_string())?;
-        Ok(catbot_voice::kokoro::wav(&samples, now.kokoro.sample_rate()))
+        let samples = now.it.speak(&words, name, None, None).map_err(|e| e.to_string())?;
+        Ok(catbot_voice::kokoro::wav(&samples, now.it.sample_rate()))
     })
     .await
     .map_err(fail)?;
@@ -853,12 +865,39 @@ async fn speak_in_rust(app: &Arc<App>, words: &str, voice: &str) -> Result<(Vec<
     }
 }
 
-/// Lets the loaded Kokoro go once it's been unused for ten minutes.
-fn let_kokoro_go_when_idle() {
-    tokio::spawn(async {
+/// Speaks with the Piper in Rust (voice stage R3b): no program, sherpa-onnx Piper's own files.
+async fn speak_piper_in_rust(app: &Arc<App>, words: &str) -> Result<(Vec<u8>, &'static str), (StatusCode, String)> {
+    if !have(app, RUST_PIPER) {
+        return Err((StatusCode::CONFLICT, "Speaking on this computer isn't set up yet: get its files in Settings › Voice.".into()));
+    }
+    let folder = part_dir(app, "piper");
+    let words = words.to_string();
+    let made = tokio::task::spawn_blocking(move || {
+        let mut loaded = PIPER_LOADED.lock().unwrap_or_else(|e| e.into_inner());
+        if loaded.is_none() {
+            let it = catbot_voice::piper::Piper::load(&folder.join("model.onnx"), &folder.join("tokens.txt"), &folder.join("lexicon-en-us.txt"))?;
+            *loaded = Some(Kept { it, used: std::time::Instant::now() });
+            let_go_when_unused(&PIPER_LOADED);
+        }
+        let Some(now) = loaded.as_mut() else { return Err("Piper didn't load".to_string()) };
+        now.used = std::time::Instant::now();
+        let samples = now.it.speak(&words, None)?;
+        Ok(catbot_voice::kokoro::wav(&samples, now.it.sample_rate()))
+    })
+    .await
+    .map_err(fail)?;
+    match made {
+        Ok(audio) => Ok((audio, "audio/wav")),
+        Err(why) => Err((StatusCode::BAD_GATEWAY, format!("Piper in Rust: {why}"))),
+    }
+}
+
+/// Lets a loaded voice go once it's been unused for ten minutes.
+fn let_go_when_unused<T: Send + 'static>(slot: &'static std::sync::Mutex<Option<Kept<T>>>) {
+    tokio::spawn(async move {
         loop {
             tokio::time::sleep(Duration::from_secs(60)).await;
-            let mut loaded = KOKORO_LOADED.lock().unwrap_or_else(|e| e.into_inner());
+            let mut loaded = slot.lock().unwrap_or_else(|e| e.into_inner());
             match loaded.as_ref() {
                 Some(l) if l.used.elapsed() >= LET_GO_AFTER => {
                     *loaded = None;
@@ -1165,6 +1204,7 @@ fn shown(app: &App) -> Value {
             "kokoro": part("kokoro"),
             "piper": part("piper"),
             "rust-kokoro": part(RUST_KOKORO),
+            "rust-piper": part(RUST_PIPER),
         },
         "voices": {
             "kokoro": KOKORO_VOICES.iter().map(|(id, name, _)| json!({ "id": id, "name": name })).collect::<Vec<_>>(),
@@ -1268,7 +1308,8 @@ mod tests {
             assert!(KOKORO_ORIGINAL.iter().any(|f| f.name == path), "voice {id} ({file}) is downloaded");
         }
         assert!(KOKORO_ORIGINAL.iter().all(|f| f.sha256.is_some()), "every file is checked");
-        assert_eq!((voice_key(RUST_KOKORO), voice_key("kokoro"), voice_key("piper")), ("kokoro", "kokoro", "piper"));
+        assert_eq!((voice_key(RUST_KOKORO), voice_key("kokoro"), voice_key("piper"), voice_key(RUST_PIPER)), ("kokoro", "kokoro", "piper", "piper"));
+        assert!(changed(Settings::default(), &json!({ "reply": { "local": RUST_PIPER } })).is_ok());
         assert!(changed(Settings::default(), &json!({ "reply": { "local": RUST_KOKORO } })).is_ok());
     }
 

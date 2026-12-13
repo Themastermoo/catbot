@@ -6344,6 +6344,22 @@ async fn voice_listens_and_speaks_here_and_online_and_checks_what_it_downloads()
     }
     assert!(problem.as_str().unwrap_or_default().contains("didn't match"), "{problem}");
     assert!(!home.join("voice/models/rust-kokoro").exists(), "nothing half-downloaded is used");
+
+    // The Piper in Rust (voice stage R3b) uses sherpa-onnx Piper's own files: ready when they
+    // are, and run by Catbot itself (these stand-ins aren't a voice, so it says so).
+    let (status, voice) = s.call("PUT", "/api/voice", Some(json!({ "reply": { "local": "rust-piper" } }))).await;
+    assert_eq!((status, voice["local"]["rust-piper"]["ready"].as_bool()), (200, Some(false)), "{voice}");
+    let piper = home.join("voice/models/piper");
+    std::fs::create_dir_all(&piper).unwrap();
+    for file in ["model.onnx", "tokens.txt", "lexicon-en-us.txt"] {
+        std::fs::write(piper.join(file), b"").unwrap();
+    }
+    let (_, voice) = s.call("GET", "/api/voice", None).await;
+    assert_eq!((voice["local"]["rust-piper"]["ready"].as_bool(), voice["local"]["piper"]["ready"].as_bool()), (Some(true), Some(true)));
+    let (status, _, said) = post_raw(&s.base, "/api/voice/speak", "application/json", json!({ "text": "Hi" }).to_string().into_bytes()).await;
+    let said = String::from_utf8_lossy(&said);
+    assert_eq!(status, 502, "{said}");
+    assert!(said.contains("Piper in Rust"), "{said}");
 }
 
 #[tokio::test]

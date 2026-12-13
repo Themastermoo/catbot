@@ -79,10 +79,14 @@ impl VoiceInfo {
     }
 }
 
-/// Which engine's voice choices an engine uses: the Kokoro in Rust shares the sherpa-onnx
-/// Kokoro's (voice stage R2b), as the server does.
+/// Which engine's voice choices an engine uses: the Kokoro and Piper in Rust share sherpa-onnx's
+/// (voice stages R2b and R3b), as the server does.
 pub fn voice_key(engine: &str) -> String {
-    if engine == "rust-kokoro" { "kokoro".into() } else { engine.to_string() }
+    match engine {
+        "rust-kokoro" => "kokoro".into(),
+        "rust-piper" => "piper".into(),
+        other => other.to_string(),
+    }
 }
 
 /// Changes part of the voice settings.
@@ -421,10 +425,14 @@ pub fn VoiceSettings() -> Element {
                         span { class: "flex min-w-0 flex-1 flex-col",
                             span { class: "text-[14px] text-ink", "Voice" }
                             span { class: "text-[12px] text-ink-secondary",
-                                if local_engine == "rust-kokoro" { "Kokoro run by Catbot itself, from the original Kokoro files: being compared with Kokoro by ear. It shares Kokoro's voices." } else { "Kokoro sounds more natural; Piper is quicker on a slow computer." }
+                                match local_engine.as_str() {
+                                    "rust-kokoro" => "Kokoro run by Catbot itself, from the original Kokoro files: being compared with Kokoro by ear. It shares Kokoro's voices.",
+                                    "rust-piper" => "Piper run by Catbot itself, from the same files as Piper: being compared with Piper by ear.",
+                                    _ => "Kokoro sounds more natural; Piper is quicker on a slow computer.",
+                                }
                             }
                         }
-                        Choice { value: local_engine.clone(), label: "Voice on this computer", options: vec![("kokoro".into(), "Kokoro".into()), ("piper".into(), "Piper".into()), ("rust-kokoro".into(), "Kokoro, in Rust (testing)".into())], on_pick: move |p: String| change(info, json!({ "reply": { "local": p } }), problem) }
+                        Choice { value: local_engine.clone(), label: "Voice on this computer", options: vec![("kokoro".into(), "Kokoro".into()), ("piper".into(), "Piper".into()), ("rust-kokoro".into(), "Kokoro, in Rust (testing)".into()), ("rust-piper".into(), "Piper, in Rust (testing)".into())], on_pick: move |p: String| change(info, json!({ "reply": { "local": p } }), problem) }
                         PartState { state: v["local"][&local_engine].clone(), size: match local_engine.as_str() { "kokoro" => "360 MB", "rust-kokoro" => "340 MB", _ => "75 MB" }.to_string(), label: "{local_engine}", on_get: { let e = local_engine.clone(); move |_| get(info, &e, problem) } }
                     }
                 } else {
