@@ -178,11 +178,18 @@ pub async fn route(app: &Arc<App>, method: &Method, rest: &[&str], req: Request,
             let engine = find(id)?;
             let body: Value = json_body(req).await?;
             let link = work(app, engine.id)["url"].as_str().map(str::to_string).ok_or_else(|| bad("No sign-in is under way."))?;
-            crate::acp::deliver_callback(&link, body["url"].as_str().unwrap_or_default()).await.map_err(bad)?;
+            let pasted = body["url"].as_str().or(body["code"].as_str()).unwrap_or_default().trim();
+            if pasted.starts_with("http://") || pasted.starts_with("https://") {
+                crate::acp::deliver_callback(&link, pasted).await.map_err(bad)?;
+            } else {
+                // The code the page shows, typed back to the login program (stage 37.7).
+                type_code(engine.id, pasted).await.map_err(bad)?;
+            }
             Ok((StatusCode::OK, json!({ "engine": describe(app, engine) })))
         }
         (&Method::DELETE, [id, "sign-in"]) if at_home => {
             let engine = find(id)?;
+            sign_in_input(engine.id, None);
             set_work(app, engine.id, Value::Null, None);
             app.hub.send(json!({ "kind": "engines" }));
             Ok((StatusCode::OK, json!({ "engine": describe(app, engine) })))
@@ -483,7 +490,8 @@ async fn start_cli_sign_in(app: &Arc<App>, engine: &'static Engine) -> Result<()
     // Set, under the work lock, once it has ended: "under way" is never shown after that.
     let ended = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let ending = ended.clone();
-    let (shown, task) = crate::login::sign_in(&program, &args, env, !engines::opens_its_own_page(engine), move |outcome| {
+    let (shown, input, task) = crate::login::sign_in(&program, &args, env, !engines::opens_its_own_page(engine), move |outcome| {
+        sign_in_input(engine.id, None);
         let state = match outcome {
             Ok(()) => {
                 engines::note_signed_in(engine);
@@ -502,7 +510,8 @@ async fn start_cli_sign_in(app: &Arc<App>, engine: &'static Engine) -> Result<()
     .await?;
     let mut all = app.agent_work.lock().expect("agent work lock");
     if !ended.load(std::sync::atomic::Ordering::SeqCst) {
-        let state = json!({ "signingIn": true, "url": shown.url, "code": shown.code });
+        sign_in_input(engine.id, input);
+        let state = json!({ "signingIn": true, "url": shown.url, "code": shown.code, "asksCode": shown.asks_code });
         if let Some((_, Some(old))) = all.insert(engine.id.to_string(), (state, Some(task))) {
             old.abort();
         }
@@ -609,6 +618,44 @@ pub async fn openrouter_back(app: &Arc<App>, query: &std::collections::HashMap<S
             page(StatusCode::BAD_GATEWAY, "The log-in didn't finish. Go back to Catbot and try again.")
         }
     }
+}
+
+/// The input of each login program under way, for a code typed back to it (stage 37.7).
+static SIGN_IN_INPUT: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<String, tokio::process::ChildStdin>>> = std::sync::LazyLock::new(Default::default);
+
+fn sign_in_input(id: &str, input: Option<tokio::process::ChildStdin>) {
+    let mut all = SIGN_IN_INPUT.lock().unwrap_or_else(|e| e.into_inner());
+    match input {
+        Some(input) => {
+            all.insert(id.to_string(), input);
+        }
+        None => {
+            all.remove(id);
+        }
+    }
+}
+
+/// A sign-in page's code, as Claude Code's manual sign-in shows it: one word, no spaces.
+fn looks_like_a_code(text: &str) -> bool {
+    (8..=1024).contains(&text.len()) && text.chars().all(|c| c.is_ascii_graphic())
+}
+
+/// Types the code from the sign-in page back to the login program waiting for it.
+async fn type_code(id: &str, code: &str) -> Result<(), String> {
+    use tokio::io::AsyncWriteExt;
+    if !looks_like_a_code(code) {
+        return Err("That doesn't look like the code from the page. Copy it with the page's Copy code button.".into());
+    }
+    let taken = SIGN_IN_INPUT.lock().unwrap_or_else(|e| e.into_inner()).remove(id);
+    let Some(mut input) = taken else { return Err("This sign-in doesn't take a code. Paste the page's address instead.".into()) };
+    let typed = async {
+        input.write_all(format!("{code}\n").as_bytes()).await?;
+        input.flush().await
+    };
+    typed.await.map_err(|_| "The sign-in had already finished or stopped. Start it again.".to_string())?;
+    // Kept, in case the program asks again (a code mistyped).
+    SIGN_IN_INPUT.lock().unwrap_or_else(|e| e.into_inner()).entry(id.to_string()).or_insert(input);
+    Ok(())
 }
 
 fn work(app: &App, id: &str) -> Value {

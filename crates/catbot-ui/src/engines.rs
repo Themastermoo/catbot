@@ -520,11 +520,16 @@ fn ManagedAgentBox(engine: Value) -> Element {
             } else if work["signingIn"] == true {
                 p { "Sign in on the page this opens, then come back:" }
                 a { href: "{work[\"url\"].as_str().unwrap_or_default()}", target: "_blank", rel: "noreferrer", class: "mt-1 block text-accent underline", "data-agent-sign-in-link": true, "Open the sign-in page" }
-                p { class: "mt-2 text-[12px] text-ink-tertiary", "Finished on another device (a phone)? Its browser ends on a page that won't open. Paste that page's address here:" }
+                if work["asksCode"] == true {
+                    // Claude Code's manual sign-in (stage 37.7): the page ends on a code to paste.
+                    p { class: "mt-2 text-[12px] text-ink-secondary", "data-agent-asks-code": true, "When you've signed in, the page shows a code. Copy it and paste it here:" }
+                } else {
+                    p { class: "mt-2 text-[12px] text-ink-tertiary", "Finished on another device (a phone)? Its browser ends on a page that won't open, or one that shows a code. Paste that page's address, or the code, here:" }
+                }
                 div { class: "mt-1 flex gap-2",
                     input {
                         class: "w-full rounded-lg bg-inset px-2 py-1 text-[12px] text-ink focus:outline-none focus:ring-1 focus:ring-accent",
-                        placeholder: "http://127.0.0.1:…/?code=…",
+                        placeholder: if work["asksCode"] == true { "The code from the page" } else { "The code, or http://127.0.0.1:…/?code=…" },
                         "data-agent-callback": true,
                         value: "{pasted}",
                         oninput: move |e| pasted.set(e.value()),

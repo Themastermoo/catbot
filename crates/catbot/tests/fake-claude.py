@@ -20,6 +20,24 @@ The prompt picks the behaviour:
 """
 import json, subprocess, sys
 
+# `claude auth login`, the manual way (stage 37.7): the page ends on a code, which the person
+# types back here. "good-code#state" signs in; anything else is turned away.
+if sys.argv[1:3] == ["auth", "login"]:
+    print("Opening your browser to sign in…", flush=True)
+    print("The browser can't return the sign-in to Claude Code automatically. After you sign in, paste the code shown.", flush=True)
+    print("https://claude.com/cai/oauth/authorize?code=true&client_id=x&redirect_uri=https%3A%2F%2Fplatform.claude.com%2Foauth%2Fcode%2Fcallback&state=s1", flush=True)
+    sys.stdout.write("Paste code here > ")
+    sys.stdout.flush()
+    while True:
+        line = sys.stdin.readline()
+        if not line:
+            print("No code was entered.", file=sys.stderr, flush=True)
+            sys.exit(1)
+        if line.strip() == "good-code#state":
+            print("Login successful.", flush=True)
+            sys.exit(0)
+        print("Invalid code. Paste code here > ", flush=True)
+
 def arg_after(flag):
     return sys.argv[sys.argv.index(flag) + 1] if flag in sys.argv else None
 

@@ -86,6 +86,16 @@ pub fn open_in_browser(url: &str) {
 pub struct Shown {
     pub url: Option<String>,
     pub code: Option<String>,
+    /// The program waits for a code from the page, typed back to it (stage 37.7): Claude Code's
+    /// manual sign-in, when it thinks the browser can't hand the sign-in back by itself.
+    pub asks_code: bool,
+}
+
+/// Whether a program asks for the code its sign-in page shows ("After you sign in, paste the
+/// code shown.", "Paste code here >").
+pub fn asks_for_code(text: &str) -> bool {
+    let text = text.to_lowercase();
+    text.contains("paste the code") || text.contains("paste code here")
 }
 
 /// The first https address in some text, without the punctuation around it.
@@ -131,28 +141,31 @@ fn last_words(lines: &[String]) -> String {
 }
 
 /// Runs a program's own login command. Gives back what to show once its page is known (or once
-/// it has waited a while: some programs open the browser themselves and print nothing), and the
-/// task that waits for it to finish; `finished` hears how it ended. With `open`, Catbot opens the
-/// page itself.
+/// it has waited a while: some programs open the browser themselves and print nothing), the
+/// program's input (for a code typed back to it, stage 37.7), and the task that waits for it to
+/// finish; `finished` hears how it ended. With `open`, Catbot opens the page itself.
 pub async fn sign_in(
     program: &Path,
     args: &[&str],
     env: Vec<(String, String)>,
     open: bool,
     finished: impl FnOnce(Result<(), String>) + Send + 'static,
-) -> Result<(Shown, tokio::task::JoinHandle<()>), String> {
+) -> Result<(Shown, Option<tokio::process::ChildStdin>, tokio::task::JoinHandle<()>), String> {
     let mut command = Command::new(program);
     command
         .args(args)
         .envs(env)
         .env("PATH", tool_path())
-        .stdin(Stdio::null())
+        // Open, so a code from the page can be typed back to it (stage 37.7): with nothing there,
+        // Claude Code's manual sign-in could never finish.
+        .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
     #[cfg(windows)]
     command.creation_flags(0x0800_0000);
     let mut child = command.spawn().map_err(|e| format!("couldn't start {}: {e}", program.display()))?;
+    let input = child.stdin.take();
     let (tx, mut rx) = mpsc::unbounded_channel();
     pump(child.stdout.take().expect("stdout is piped"), tx.clone());
     pump(child.stderr.take().expect("stderr is piped"), tx);
@@ -177,6 +190,7 @@ pub async fn sign_in(
                         }
                     }
                     shown.code = code_in(&text, shown.url.as_deref());
+                    shown.asks_code = asks_for_code(&text);
                     if shown.url.is_some() && shown.code.is_some() {
                         break;
                     }
@@ -219,7 +233,7 @@ pub async fn sign_in(
             Err(e) => Err(e.to_string()),
         });
     });
-    Ok((shown, task))
+    Ok((shown, input, task))
 }
 
 /// Runs an install line from the program's maker in a shell; `progress` hears each line it prints
@@ -277,6 +291,10 @@ mod tests {
         assert_eq!(code_in(text, None).as_deref(), Some("ABCD-1234"));
         assert_eq!(code_in("Your one-time code WXYZ-9876", None).as_deref(), Some("WXYZ-9876"));
         assert_eq!(code_in("", Some("https://x.ai/device?user_code=QQ-77")).as_deref(), Some("QQ-77"));
+        // Claude Code's manual sign-in asks for the page's code, and has none of its own to show.
+        let manual = "The browser can't return the sign-in to Claude Code automatically. After you sign in, paste the code shown.";
+        assert!(asks_for_code(manual) && asks_for_code("Paste code here > ") && !asks_for_code("Opening your browser…"));
+        assert_eq!(code_in(manual, None), None);
         assert_eq!(code_in("Open the page to sign in with your code", None), None, "a plain word isn't a code");
         assert_eq!(link_in("Opening (https://claude.ai/oauth/authorize?a=b)"), Some("https://claude.ai/oauth/authorize?a=b".into()));
         assert_eq!(link_in("http://localhost:1/x only"), None);

@@ -1288,6 +1288,41 @@ async fn a_bot_on_a_chat_api_uses_its_tools_with_approval() {
 }
 
 #[tokio::test]
+async fn claude_signs_in_with_the_code_its_page_shows() {
+    // Claude Code's manual sign-in (stage 37.7): its page ends on a code, which the program waits
+    // to have typed back to it. The sign-in box takes the code and types it in.
+    let s = setup().await;
+    let claude = |list: &Value| list["engines"].as_array().unwrap().iter().find(|e| e["id"] == "claude").unwrap()["work"].clone();
+    let (status, said) = s.call("POST", "/api/engines/claude/sign-in", None).await;
+    assert_eq!(status, 200, "{said}");
+    let (_, list) = s.call("GET", "/api/engines", None).await;
+    let work = claude(&list);
+    assert_eq!((work["signingIn"].as_bool(), work["asksCode"].as_bool()), (Some(true), Some(true)), "{work}");
+    assert!(work["url"].as_str().unwrap().contains("oauth%2Fcode%2Fcallback"), "{work}");
+    assert!(work["code"].is_null(), "no code of its own to show: {work}");
+
+    // Words that aren't a code are turned away; a wrong code lets it ask again; the right one signs in.
+    let (status, _) = s.call("POST", "/api/engines/claude/sign-in/callback", Some(json!({ "url": "not a code" }))).await;
+    assert_eq!(status, 400);
+    let (status, _) = s.call("POST", "/api/engines/claude/sign-in/callback", Some(json!({ "url": "wrong-code#state" }))).await;
+    assert_eq!(status, 200);
+    let (status, said) = s.call("POST", "/api/engines/claude/sign-in/callback", Some(json!({ "url": " good-code#state " }))).await;
+    assert_eq!(status, 200, "{said}");
+    let mut done = Value::Null;
+    for _ in 0..100 {
+        let (_, list) = s.call("GET", "/api/engines", None).await;
+        done = claude(&list);
+        if done.is_null() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(done.is_null(), "the sign-in finished: {done}");
+    let (status, _) = s.call("POST", "/api/engines/claude/sign-in/callback", Some(json!({ "url": "good-code#state" }))).await;
+    assert_eq!(status, 400, "no sign-in is under way any more");
+}
+
+#[tokio::test]
 async fn an_ai_program_is_installed_and_signed_in_with_one_button() {
     // Where Catbot notes a sign-in is process-wide: this test takes its turn and pins its own
     // (another test starting meanwhile used to move it between the note and the check).
