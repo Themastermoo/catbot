@@ -416,7 +416,11 @@ async fn ask(client: &reqwest::Client, turn: &ApiTurn, messages: &[Value], with_
         body["stream_options"] = json!({ "include_usage": true });
     }
     if with_tools {
-        body["tools"] = tools::definitions(&turn.workspace);
+        // A model on this computer has short memory: Catbot's tools come on demand (stage 37.9).
+        body["tools"] = match crate::engines::on_this_computer(turn.engine) {
+            true => tools::definitions_on_demand(&turn.workspace),
+            false => tools::definitions(&turn.workspace),
+        };
     }
     let mut request = client.post(format!("{}/chat/completions", turn.access.url)).json(&body);
     if let Some(key) = &turn.access.key {

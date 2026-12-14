@@ -331,6 +331,11 @@ fn deepseek_args(_: PermissionMode, _: &str) -> Vec<String> {
     plain(&["--profile", "acp"])
 }
 
+/// Whether the engine runs its models on this computer (Ollama, LM Studio).
+pub fn on_this_computer(engine: &Engine) -> bool {
+    matches!(engine.id, "ollama" | "lmstudio")
+}
+
 const fn local(id: &'static str, name: &'static str, url: &'static str, key_page: &'static str) -> Engine {
     Engine { id, name, kind: Kind::Api, url, needs_key: false, key_page, ..BLANK }
 }

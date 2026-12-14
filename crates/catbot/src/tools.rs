@@ -51,6 +51,58 @@ pub fn definitions(ws: &Workspace) -> Value {
     all
 }
 
+/// The tools for a model on this computer, whose memory is short (stage 37.9): the workspace's
+/// own in full, and Catbot's on demand — named a line each in `catbot_tool`, looked up with
+/// `catbot_tool_details`, run through `catbot_tool` — so their details take room only when used.
+pub fn definitions_on_demand(ws: &Workspace) -> Value {
+    let mut all = base_definitions();
+    let Some((_, tools)) = &ws.catbot else { return all };
+    if tools.is_empty() {
+        return all;
+    }
+    let listed: String = tools
+        .iter()
+        .filter_map(|t| Some(format!("\n- {}: {}", t["name"].as_str()?, first_sentence(t["description"].as_str().unwrap_or("")))))
+        .collect();
+    if let Some(list) = all.as_array_mut() {
+        list.push(tool(
+            CATBOT_TOOL,
+            &format!(
+                "Use one of Catbot's tools. Look it up with {CATBOT_TOOL_DETAILS} first to see what it takes, then give its name and \
+                 arguments here. Catbot's tools:{listed}"
+            ),
+            json!({ "name": { "type": "string" }, "arguments": { "type": "object", "description": "What the tool takes, as its details say." } }),
+            &["name"],
+        ));
+        list.push(tool(
+            CATBOT_TOOL_DETAILS,
+            &format!("What one of Catbot's tools does and the arguments it takes, before using it with {CATBOT_TOOL}."),
+            json!({ "name": { "type": "string" } }),
+            &["name"],
+        ));
+    }
+    all
+}
+
+/// The tool that runs one of Catbot's tools by name, for models given them on demand.
+pub const CATBOT_TOOL: &str = "catbot_tool";
+/// The tool that looks one up.
+pub const CATBOT_TOOL_DETAILS: &str = "catbot_tool_details";
+
+/// A description's first sentence, at most 100 characters.
+fn first_sentence(text: &str) -> String {
+    let line = text.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("");
+    let sentence = match line.find(". ") {
+        Some(at) => &line[..=at],
+        None => line,
+    };
+    if sentence.chars().count() <= 100 {
+        sentence.to_string()
+    } else {
+        format!("{}…", sentence.chars().take(99).collect::<String>().trim_end())
+    }
+}
+
 fn base_definitions() -> Value {
     let path = json!({ "type": "string", "description": "A file path, relative to your working folder or absolute inside one of your folders." });
     json!([
@@ -106,6 +158,8 @@ enum Work {
     Run { command: String },
     /// One of Catbot's own tools, answered by `catbot serve`.
     Catbot { name: String, args: Value },
+    /// Words Catbot already has (a tool's details).
+    Say(String),
 }
 
 /// Checks a call: its arguments, its paths, and whether it needs a yes. An error is told to the bot.
@@ -166,6 +220,32 @@ pub fn plan(ws: &Workspace, name: &str, args: &Value) -> Result<Planned, String>
             let command = text("command")?;
             let ask = ws.mode != PermissionMode::BypassPermissions;
             Planned { shown: "Bash", input: json!({ "command": command }), ask, work: Work::Run { command } }
+        }
+        CATBOT_TOOL | CATBOT_TOOL_DETAILS => {
+            let wanted = text("name")?;
+            let found = ws.catbot.as_ref().and_then(|(_, tools)| tools.iter().find(|t| t["name"] == wanted.as_str()));
+            let Some(found) = found else {
+                let names: Vec<&str> = ws.catbot.iter().flat_map(|(_, tools)| tools.iter().filter_map(|t| t["name"].as_str())).collect();
+                return Err(match names.is_empty() {
+                    true => "Catbot's tools aren't open to this turn.".to_string(),
+                    false => format!("Catbot has no tool called {wanted}. Its tools: {}.", names.join(", ")),
+                });
+            };
+            if name == CATBOT_TOOL_DETAILS {
+                let details = format!(
+                    "{}\n\nArguments (JSON Schema): {}",
+                    found["description"].as_str().unwrap_or(""),
+                    found["inputSchema"]
+                );
+                Planned { shown: "Catbot", input: json!({ "tool": CATBOT_TOOL_DETAILS, "input": { "name": wanted } }), ask: false, work: Work::Say(details) }
+            } else {
+                let args = match &args["arguments"] {
+                    Value::Null => json!({}),
+                    Value::String(text) => serde_json::from_str(text).map_err(|_| format!("{CATBOT_TOOL}'s arguments must be a JSON object"))?,
+                    other => other.clone(),
+                };
+                Planned { shown: "Catbot", input: json!({ "tool": wanted, "input": args }), ask: false, work: Work::Catbot { name: wanted, args } }
+            }
         }
         other => match &ws.catbot {
             Some((_, tools)) if tools.iter().any(|t| t["name"] == other) => {
@@ -268,6 +348,7 @@ fn real_path(path: &Path) -> Result<PathBuf, String> {
 /// Does the work. `Ok` is what the bot reads back; `Err` is a failure it's told about.
 pub async fn run(planned: &Planned, ws: &Workspace) -> Result<String, String> {
     match &planned.work {
+        Work::Say(text) => Ok(text.clone()),
         Work::Catbot { name, args } => match &ws.catbot {
             Some((access, _)) => crate::catbot_tools::call(access, name, args).await,
             None => Err("Catbot's tools aren't open to this turn".into()),
@@ -727,6 +808,31 @@ mod tests {
         let planned = plan(&ws, "mail_search", &json!({ "query": "seeds" })).unwrap();
         assert_eq!((planned.shown, planned.ask), ("Catbot", false));
         assert!(plan(&ws, "mail_send", &json!({})).is_err(), "only the tools it was given");
+    }
+
+    #[test]
+    fn a_local_model_gets_catbots_tools_on_demand() {
+        let (_dir, mut ws) = workspace(PermissionMode::Default);
+        let mail = json!({ "name": "mail_search", "description": "Search the person's mail. Finds messages by words.", "inputSchema": { "type": "object", "properties": { "query": { "type": "string" } } } });
+        let pages = json!({ "name": "pages_make", "description": "Make a page.", "inputSchema": { "type": "object", "properties": {} } });
+        ws.catbot = Some((crate::catbot_tools::Access { url: "http://127.0.0.1:1".into(), key: "k".into() }, vec![mail, pages]));
+        let tools = definitions_on_demand(&ws);
+        let names: Vec<&str> = tools.as_array().unwrap().iter().map(|t| t["function"]["name"].as_str().unwrap()).collect();
+        assert_eq!(names, ["read_file", "list_files", "search_files", "write_file", "edit_file", "run_command", CATBOT_TOOL, CATBOT_TOOL_DETAILS]);
+        let listed = tools[6]["function"]["description"].as_str().unwrap();
+        assert!(listed.ends_with("Catbot's tools:\n- mail_search: Search the person's mail.\n- pages_make: Make a page."), "{listed}");
+        assert!(!tools.to_string().contains("\"query\""), "no tool's arguments until it's looked up");
+
+        let details = plan(&ws, CATBOT_TOOL_DETAILS, &json!({ "name": "mail_search" })).unwrap();
+        assert_eq!(details.work, Work::Say("Search the person's mail. Finds messages by words.\n\nArguments (JSON Schema): {\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\"}}}".into()));
+        let used = plan(&ws, CATBOT_TOOL, &json!({ "name": "mail_search", "arguments": { "query": "seeds" } })).unwrap();
+        assert_eq!(used.work, Work::Catbot { name: "mail_search".into(), args: json!({ "query": "seeds" }) });
+        assert_eq!(used.input, json!({ "tool": "mail_search", "input": { "query": "seeds" } }));
+        let as_text = plan(&ws, CATBOT_TOOL, &json!({ "name": "mail_search", "arguments": "{\"query\":\"x\"}" })).unwrap();
+        assert_eq!(as_text.work, Work::Catbot { name: "mail_search".into(), args: json!({ "query": "x" }) });
+        assert!(plan(&ws, CATBOT_TOOL, &json!({ "name": "mail_send" })).unwrap_err().contains("Its tools: mail_search, pages_make."));
+        ws.catbot = None;
+        assert_eq!(definitions_on_demand(&ws).as_array().unwrap().len(), 6);
     }
 
     fn workspace(mode: PermissionMode) -> (tempfile::TempDir, Workspace) {
