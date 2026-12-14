@@ -133,8 +133,14 @@ fn main() {
     }
     // The phone app runs its own Catbot inside it (stage 26).
     #[cfg(target_os = "android")]
-    local::start_on_phone();
-    #[cfg(not(feature = "desktop"))]
+    {
+        local::start_on_phone();
+        // Long-press brings up Android's Copy and Paste bar (stage 37.8). Dioxus turns the page's
+        // context menu off in release builds, and on a phone that same long-press is the one
+        // that selects text and offers Copy and Paste, so none of it worked (Moo, 2026-12-14).
+        dioxus::LaunchBuilder::mobile().with_cfg(dioxus::mobile::Config::new().with_disable_context_menu(false)).launch(Root);
+    }
+    #[cfg(all(not(feature = "desktop"), not(target_os = "android")))]
     dioxus::launch(Root);
 }
 

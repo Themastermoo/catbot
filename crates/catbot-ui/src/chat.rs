@@ -1089,8 +1089,19 @@ fn Composer(bot: Bot, working: bool, pending: Vec<Pending>, after: Option<String
     }
     use_future(move || async move {
         use base64::Engine;
-        let mut pasted = document::eval(PASTE_PICTURES);
+        #[cfg(target_os = "android")]
+        let script = format!("{PASTE_PICTURES}{PHONE_PICK}{KEEP_LISTENING}");
+        #[cfg(not(target_os = "android"))]
+        let script = format!("{PASTE_PICTURES}{KEEP_LISTENING}");
+        let mut pasted = document::eval(&script);
         while let Ok(file) = pasted.recv::<Value>().await {
+            if file["tooBig"] == true {
+                // Picked on the phone, but past what a chat takes (stage 37.8).
+                let name = file["name"].as_str().unwrap_or("A file").to_string();
+                let problem = format!("{name} is bigger than 25 MB, the most a chat takes.");
+                tray.write().push(Tray { key: live::send_id(), name, state: TrayState::Failed(problem) });
+                continue;
+            }
             let (name, mime, bytes) = if file["system"] == true {
                 // The page got no picture, though one may be on the clipboard: the Linux app's
                 // web view doesn't pass a copied screenshot on (Moo, 2026-11-28). Read it there.
@@ -1118,7 +1129,8 @@ fn Composer(bot: Bot, working: bool, pending: Vec<Pending>, after: Option<String
     use_drop(|| {
         document::eval(
             r#"if (window.__catbotPaste) { document.removeEventListener("paste", window.__catbotPaste, true); delete window.__catbotPaste; }
-            if (window.__catbotPasteKey) { document.removeEventListener("keydown", window.__catbotPasteKey, true); delete window.__catbotPasteKey; }"#,
+            if (window.__catbotPasteKey) { document.removeEventListener("keydown", window.__catbotPasteKey, true); delete window.__catbotPasteKey; }
+            if (window.__catbotPick) { document.removeEventListener("click", window.__catbotPick, true); delete window.__catbotPick; }"#,
         );
     });
 
@@ -1615,8 +1627,45 @@ window.__catbotPasteKey = (e) => {
 };
 document.addEventListener("paste", window.__catbotPaste, true);
 document.addEventListener("keydown", window.__catbotPasteKey, true);
-await new Promise(() => {});
 "#;
+
+/// The phone's + (stage 37.8): Android's own picker, from a file field of the page's own. Dioxus
+/// answers a click on its file fields with a desktop file dialog, which on Android is an empty
+/// stub, so the + did nothing (Moo, 2026-12-14). A field Dioxus didn't make goes to the web
+/// view's picker. What's chosen is read here and handed over as a pasted picture is; one past
+/// the server's 25 MB is named, not read.
+#[cfg(target_os = "android")]
+const PHONE_PICK: &str = r#"
+if (window.__catbotPick) document.removeEventListener("click", window.__catbotPick, true);
+window.__catbotPick = (e) => {
+    const button = e.target && e.target.closest && e.target.closest("[data-attach]");
+    if (!button || button.disabled) return;
+    e.preventDefault();
+    e.stopPropagation();
+    const input = document.createElement("input");
+    input.type = "file";
+    input.multiple = true;
+    input.style.display = "none";
+    input.addEventListener("change", async () => {
+        const files = [...(input.files || [])];
+        input.remove();
+        for (const file of files) {
+            const name = file.name || "File";
+            if (file.size > 25 * 1024 * 1024) { dioxus.send({ name, tooBig: true }); continue; }
+            const bytes = new Uint8Array(await file.arrayBuffer());
+            let bin = "";
+            for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+            dioxus.send({ name, mime: file.type || "application/octet-stream", data: btoa(bin) });
+        }
+    });
+    document.body.appendChild(input);
+    input.click();
+};
+document.addEventListener("click", window.__catbotPick, true);
+"#;
+
+/// Keeps a script's channel open, for what it sends later.
+const KEEP_LISTENING: &str = "await new Promise(() => {});";
 
 const RESIZE_BOX: &str = r#"requestAnimationFrame(() => { const box = document.getElementById("composer-box"); if (box) { box.style.height = "auto"; box.style.height = box.scrollHeight + "px"; } });"#;
 
