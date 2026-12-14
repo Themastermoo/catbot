@@ -109,7 +109,7 @@ fn notes(root: &Path, summaries: bool) -> Vec<Note> {
 }
 
 /// The `summary:` (or `description:`) line of a note's frontmatter, cut to `MOST_SUMMARY`.
-fn summary(path: &Path) -> Option<String> {
+pub(crate) fn summary(path: &Path) -> Option<String> {
     let mut head = Vec::new();
     std::fs::File::open(path).ok()?.take(HEAD_BYTES).read_to_end(&mut head).ok()?;
     let head = String::from_utf8_lossy(&head);

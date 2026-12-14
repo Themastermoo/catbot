@@ -946,6 +946,7 @@ fn start_api(app: &Arc<App>, bot: &Bot, thread: &str, codex: Option<std::path::P
         .find(|m| m.role == Role::Person)
         .map(|m| super::attachments::pictures(m, &bot.folder))
         .unwrap_or_default();
+    let messages = with_steps(messages, &owner_of(app, thread, bot), &bot.id);
     let history = with_cue(lines(app, thread, messages, bot), app, thread, bot);
     // Its instructions go with every step, so it gets the folders, not every note (stage 37.9).
     let mut system = chat::system_prompt(bot, codex.as_deref(), app.memory.as_deref(), crate::map::Depth::Folders);
@@ -1206,6 +1207,48 @@ fn lines(app: &App, thread: &str, messages: Vec<crate::store::Message>, bot: &Bo
         .collect()
 }
 
+/// The most steps a reply's note names.
+const MOST_STEPS_NAMED: usize = 12;
+
+/// For a chat API, which keeps nothing between messages: each of this bot's replies carries a
+/// note of the tools it used on the way (what it read, searched, wrote), so a later message
+/// knows where it looked without being given everything again (stage 37.9).
+fn with_steps(messages: Vec<crate::store::Message>, owner: &str, bot_id: &str) -> Vec<crate::store::Message> {
+    let mut used: Vec<String> = Vec::new();
+    let mut out = Vec::with_capacity(messages.len());
+    for mut m in messages {
+        match m.role {
+            Role::Step => {
+                let tool = m.detail.as_ref().filter(|d| d["kind"] == "tool").map(|_| m.body.trim().to_string()).filter(|b| !b.is_empty());
+                if let Some(tool) = tool
+                    && !used.contains(&tool)
+                {
+                    used.push(tool);
+                }
+            }
+            Role::Person => used.clear(),
+            Role::Bot => {
+                let speaker = m.detail.as_ref().and_then(|d| d["botId"].as_str()).unwrap_or(owner);
+                if speaker == bot_id && !used.is_empty() && !m.body.trim().is_empty() {
+                    let named: Vec<&str> = used.iter().take(MOST_STEPS_NAMED).map(String::as_str).collect();
+                    let more = used.len().saturating_sub(MOST_STEPS_NAMED);
+                    let more = if more > 0 { format!(" and {more} more") } else { String::new() };
+                    m.body = format!(
+                        "{}\n\n(Catbot's note, not part of the reply: on the way to it you used {}{more}. What they gave \
+                         isn't kept here, so read again whatever you need.)",
+                        m.body.trim_end(),
+                        named.join("; ")
+                    );
+                }
+                used.clear();
+            }
+            _ => {}
+        }
+        out.push(m);
+    }
+    out
+}
+
 /// Where the last word may be another bot's (a channel, or a hand-off): a cue that it's this
 /// bot's turn.
 fn with_cue(mut history: Vec<(bool, String)>, app: &App, thread: &str, bot: &Bot) -> Vec<(bool, String)> {
@@ -1288,7 +1331,36 @@ pub fn save_and_send(app: &App, thread: &str, role: Role, body: &str, detail: Op
 
 #[cfg(test)]
 mod tests {
-    use super::{Outcome, Result_, Step, doing_of, fails_on_resume, silent_failure};
+    use super::{Outcome, Result_, Step, doing_of, fails_on_resume, silent_failure, with_steps};
+    use crate::store::{Message, Role};
+    use serde_json::json;
+
+    #[test]
+    fn a_chat_apis_replies_name_the_tools_used_on_the_way() {
+        let m = |role, body: &str, detail| Message { id: 0, role, body: body.into(), detail, at: String::new() };
+        let tool = |body: &str| m(Role::Step, body, Some(json!({ "kind": "tool", "name": body.split(' ').next(), "detail": "" })));
+        let messages = vec![
+            m(Role::Person, "where are the beans?", None),
+            tool("Read /v/Projects/Garden.md"),
+            tool("Search beans"),
+            tool("Read /v/Projects/Garden.md"),
+            m(Role::Step, "refused Bash rm", Some(json!({ "kind": "approval" }))),
+            m(Role::Bot, "North bed.", Some(json!({ "botId": "b1" }))),
+            m(Role::Person, "thanks", None),
+            tool("Read /v/x.md"),
+            m(Role::Bot, "Another bot's word.", Some(json!({ "botId": "b2" }))),
+            m(Role::Bot, "You're welcome.", Some(json!({ "botId": "b1" }))),
+        ];
+        let out = with_steps(messages, "b1", "b1");
+        assert_eq!(
+            out[5].body,
+            "North bed.\n\n(Catbot's note, not part of the reply: on the way to it you used Read /v/Projects/Garden.md; Search beans. \
+             What they gave isn't kept here, so read again whatever you need.)"
+        );
+        assert_eq!(out[8].body, "Another bot's word.", "another bot's steps aren't this bot's");
+        assert_eq!(out[9].body, "You're welcome.", "steps go with the reply they came before");
+        assert_eq!(out.len(), 10);
+    }
 
     fn ended(ok: bool, said: Option<&str>) -> Result_ {
         Result_ { outcome: Some(Outcome { ok, result: said.map(str::to_string), ..Outcome::default() }), ..Result_::default() }

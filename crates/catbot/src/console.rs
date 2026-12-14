@@ -218,7 +218,8 @@ pub fn decide(reply: &str) -> Decision {
 
 /// The one detail of a tool call worth a glance: the command, the file, the search, the address.
 pub fn summarize(input: &Value) -> String {
-    let detail = ["command", "file_path", "path", "pattern", "url", "query", "description"]
+    // The words searched for say more than the folder searched in (stage 37.9).
+    let detail = ["command", "file_path", "pattern", "path", "url", "query", "description"]
         .iter()
         .find_map(|key| input[*key].as_str())
         .unwrap_or("");
@@ -272,6 +273,7 @@ mod tests {
         assert_eq!(summarize(&json!({"command": "ls -la\necho hi"})), "ls -la");
         assert_eq!(summarize(&json!({"file_path": "/tmp/a.txt", "content": "x"})), "/tmp/a.txt");
         assert_eq!(summarize(&json!({})), "");
+        assert_eq!(summarize(&json!({"pattern": "beans", "path": "/home/moo"})), "beans");
         assert!(summarize(&json!({"command": "x".repeat(200)})).ends_with('…'));
     }
 }

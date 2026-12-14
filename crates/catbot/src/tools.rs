@@ -19,8 +19,15 @@ const MOST_TEXT: usize = 100_000;
 /// Cap on reading a single file into memory for `read_file` or `edit_file`.
 const MAX_FILE_BYTES: u64 = 10 * 1024 * 1024;
 const MOST_LINES: usize = 2_000;
+/// How much of a long file a read shows when it asks for no part (stage 37.9): the start, then
+/// the file's headings so the bot can ask for the part it needs.
+const FIRST_LINES: usize = 300;
+/// The most headings listed for a long file.
+const MOST_HEADINGS: usize = 60;
 const MOST_ENTRIES: usize = 500;
-const MOST_MATCHES: usize = 200;
+/// The most files a search lists, and lines shown for each.
+const MOST_FILES: usize = 30;
+const LINES_PER_FILE: usize = 3;
 const COMMAND_TIME: Duration = Duration::from_secs(120);
 
 /// Where a bot may work, and how freely.
@@ -47,11 +54,11 @@ pub fn definitions(ws: &Workspace) -> Value {
 fn base_definitions() -> Value {
     let path = json!({ "type": "string", "description": "A file path, relative to your working folder or absolute inside one of your folders." });
     json!([
-        tool("read_file", "Read a text file. Long files come in parts: give offset (the first line, from 1) and limit (how many lines).",
-            json!({ "path": path, "offset": { "type": "integer" }, "limit": { "type": "integer" } }), &["path"]),
+        tool("read_file", "Read a text file. A long file shows its start and its headings: then ask for one part, by section (a heading's text) or by offset (the first line, from 1) and limit (how many lines).",
+            json!({ "path": path, "section": { "type": "string", "description": "A heading's text: just that part of the file." }, "offset": { "type": "integer" }, "limit": { "type": "integer" } }), &["path"]),
         tool("list_files", "List a folder's files and folders (folders end with /).",
             json!({ "path": { "type": "string", "description": "A folder; your working folder if left out." } }), &[]),
-        tool("search_files", "Find lines containing some text (any case) in the files under a folder.",
+        tool("search_files", "Find files under a folder whose name or lines contain some text (any case): each file with a note's summary and its first matching lines, to choose what to read.",
             json!({ "text": { "type": "string" }, "path": { "type": "string", "description": "A folder; your working folder if left out." } }), &["text"]),
         tool("write_file", "Write a whole text file, making its folders if needed. Replaces the file if it exists.",
             json!({ "path": path, "content": { "type": "string" } }), &["path", "content"]),
@@ -79,9 +86,19 @@ pub struct Planned {
     work: Work,
 }
 
+/// The part of a file a read asks for.
+#[derive(Debug, Clone, PartialEq)]
+enum Part {
+    /// Nothing in particular.
+    Start,
+    Lines { offset: usize, limit: usize },
+    Section(String),
+}
+
 #[derive(Debug, Clone, PartialEq)]
 enum Work {
-    Read { file: PathBuf, offset: usize, limit: usize },
+    /// `part`: what was asked for; none, and a long file shows its start and headings.
+    Read { file: PathBuf, part: Part },
     List { dir: PathBuf },
     Search { dir: PathBuf, text: String },
     Write { file: PathBuf, content: String },
@@ -100,9 +117,16 @@ pub fn plan(ws: &Workspace, name: &str, args: &Value) -> Result<Planned, String>
     Ok(match name {
         "read_file" => {
             let file = ws.resolve(&text("path")?)?;
-            let offset = args["offset"].as_u64().unwrap_or(1).max(1) as usize;
-            let limit = args["limit"].as_u64().map(|l| l as usize).unwrap_or(MOST_LINES).clamp(1, MOST_LINES);
-            Planned { shown: "Read", input: json!({ "file_path": show(&file) }), ask: false, work: Work::Read { file, offset, limit } }
+            let section = args["section"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(|s| s.trim_start_matches('#').trim().to_string());
+            let part = match (section, args["offset"].as_u64(), args["limit"].as_u64()) {
+                (Some(section), _, _) => Part::Section(section),
+                (None, None, None) => Part::Start,
+                (None, offset, limit) => Part::Lines {
+                    offset: offset.unwrap_or(1).max(1) as usize,
+                    limit: limit.map(|l| l as usize).unwrap_or(MOST_LINES).clamp(1, MOST_LINES),
+                },
+            };
+            Planned { shown: "Read", input: json!({ "file_path": show(&file) }), ask: false, work: Work::Read { file, part } }
         }
         "list_files" => {
             let dir = ws.resolve(args["path"].as_str().unwrap_or("."))?;
@@ -248,7 +272,7 @@ pub async fn run(planned: &Planned, ws: &Workspace) -> Result<String, String> {
             Some((access, _)) => crate::catbot_tools::call(access, name, args).await,
             None => Err("Catbot's tools aren't open to this turn".into()),
         },
-        Work::Read { file, offset, limit } => {
+        Work::Read { file, part } => {
             let file = ws.resolve(&file.to_string_lossy())?;
             let meta = tokio::fs::metadata(&file).await.map_err(|e| format!("couldn't read {}: {e}", file.display()))?;
             if meta.len() > MAX_FILE_BYTES {
@@ -260,20 +284,7 @@ pub async fn run(planned: &Planned, ws: &Workspace) -> Result<String, String> {
             }
             let text = String::from_utf8_lossy(&bytes);
             let lines: Vec<&str> = text.lines().collect();
-            let start = (offset - 1).min(lines.len());
-            let end = start.saturating_add(*limit).min(lines.len());
-            let mut out = String::new();
-            for (i, line) in lines[start..end].iter().enumerate() {
-                out.push_str(&format!("{:>6}\t{line}\n", start + i + 1));
-                if out.len() > MOST_TEXT {
-                    out.push_str("… (cut short; read on with offset)\n");
-                    break;
-                }
-            }
-            if end < lines.len() {
-                out.push_str(&format!("({} lines in all; read on with offset {})\n", lines.len(), end + 1));
-            }
-            Ok(if out.is_empty() { "(empty file)".into() } else { out })
+            read_part(&lines, part)
         }
         Work::List { dir } => {
             let dir = ws.resolve(&dir.to_string_lossy())?;
@@ -331,13 +342,114 @@ pub async fn run(planned: &Planned, ws: &Workspace) -> Result<String, String> {
     }
 }
 
-fn search(dir: &Path, text: &str) -> String {
+/// The lines of a file a read asked for, numbered.
+fn read_part(lines: &[&str], part: &Part) -> Result<String, String> {
+    let headings = headings(lines);
+    let (start, end, outline) = match part {
+        Part::Lines { offset, limit } => {
+            let start = (offset - 1).min(lines.len());
+            (start, start.saturating_add(*limit).min(lines.len()), false)
+        }
+        Part::Start if lines.len() > FIRST_LINES && !headings.is_empty() => (0, FIRST_LINES, true),
+        Part::Start => (0, lines.len().min(MOST_LINES), false),
+        Part::Section(wanted) => {
+            let wanted = wanted.to_lowercase();
+            let found = headings
+                .iter()
+                .position(|(_, _, title)| title.to_lowercase() == wanted)
+                .or_else(|| headings.iter().position(|(_, _, title)| title.to_lowercase().contains(&wanted)));
+            let Some(at) = found else {
+                return Err(match headings.is_empty() {
+                    true => format!("This file has no headings, so no section \"{wanted}\"; read it by offset and limit."),
+                    false => format!("No heading like \"{wanted}\". Its headings:\n{}", outline_of(&headings)),
+                });
+            };
+            let (line, level, _) = headings[at];
+            let end = headings[at + 1..].iter().find(|(_, l, _)| *l <= level).map_or(lines.len(), |(next, _, _)| *next);
+            (line, end.min(line + MOST_LINES), false)
+        }
+    };
+    let mut out = String::new();
+    let mut shown = start;
+    for (i, line) in lines[start..end].iter().enumerate() {
+        out.push_str(&format!("{:>6}\t{line}\n", start + i + 1));
+        shown = start + i + 1;
+        if out.len() > MOST_TEXT {
+            out.push_str("… (cut short; read on with offset)\n");
+            break;
+        }
+    }
+    if outline {
+        out.push_str(&format!(
+            "({} lines in all. Read the part you need: by section, one of its headings, or read on with offset {}.)\nIts headings:\n{}",
+            lines.len(),
+            shown + 1,
+            outline_of(&headings)
+        ));
+    } else if shown < lines.len() && !matches!(part, Part::Section(_)) {
+        out.push_str(&format!("({} lines in all; read on with offset {})\n", lines.len(), shown + 1));
+    }
+    Ok(if out.is_empty() { "(empty file)".into() } else { out })
+}
+
+/// A file's Markdown headings, outside code blocks: where (from 0), how deep, and their words.
+fn headings<'a>(lines: &[&'a str]) -> Vec<(usize, usize, &'a str)> {
     let mut found = Vec::new();
+    let mut fenced = false;
+    for (n, line) in lines.iter().enumerate() {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            fenced = !fenced;
+            continue;
+        }
+        if fenced || line.starts_with("    ") {
+            continue;
+        }
+        let level = trimmed.chars().take_while(|c| *c == '#').count();
+        if (1..=6).contains(&level) && trimmed[level..].starts_with(' ') {
+            let title = trimmed[level..].trim().trim_end_matches('#').trim();
+            if !title.is_empty() {
+                found.push((n, level, title));
+            }
+        }
+    }
+    found
+}
+
+/// Headings as a list a bot can pick a section from.
+fn outline_of(headings: &[(usize, usize, &str)]) -> String {
+    let mut out: String = headings
+        .iter()
+        .take(MOST_HEADINGS)
+        .map(|(line, level, title)| format!("  line {}: {} {title}\n", line + 1, "#".repeat(*level)))
+        .collect();
+    if headings.len() > MOST_HEADINGS {
+        out.push_str(&format!("  … and {} more headings\n", headings.len() - MOST_HEADINGS));
+    }
+    out
+}
+
+/// What a search found in one file.
+struct Found {
+    path: PathBuf,
+    named: bool,
+    lines: Vec<(usize, String)>,
+    count: usize,
+}
+
+/// Files whose name or lines hold `text` (lower case): each with a note's summary and its first
+/// few matching lines, files named for it first (stage 37.9). A pointer to what to read, not the
+/// reading itself.
+fn search(dir: &Path, text: &str) -> String {
+    let mut found: Vec<Found> = Vec::new();
+    let mut more = false;
     let mut stack = vec![dir.to_path_buf()];
     let mut files = 0usize;
     'walk: while let Some(here) = stack.pop() {
         let Ok(entries) = std::fs::read_dir(&here) else { continue };
-        for entry in entries.flatten() {
+        let mut entries: Vec<_> = entries.flatten().collect();
+        entries.sort_by_key(|e| std::cmp::Reverse(e.file_name()));
+        for entry in entries {
             let name = entry.file_name();
             if name.to_string_lossy().starts_with('.') || name == "node_modules" || name == "target" {
                 continue;
@@ -359,23 +471,59 @@ fn search(dir: &Path, text: &str) -> String {
             if files > 20_000 {
                 break 'walk;
             }
-            if entry.metadata().is_ok_and(|m| m.len() > 2_000_000) {
-                continue;
-            }
-            let Ok(content) = std::fs::read_to_string(&path) else { continue };
-            for (n, line) in content.lines().enumerate() {
-                if line.to_lowercase().contains(text) {
-                    let line: String = line.trim().chars().take(200).collect();
-                    found.push(format!("{}:{}: {line}", path.display(), n + 1));
-                    if found.len() >= MOST_MATCHES {
-                        found.push("… (more; narrow the search)".into());
-                        return found.join("\n");
+            let named = name.to_string_lossy().to_lowercase().contains(text);
+            let mut here = Found { path: path.clone(), named, lines: Vec::new(), count: 0 };
+            if entry.metadata().is_ok_and(|m| m.len() <= 2_000_000)
+                && let Ok(content) = std::fs::read_to_string(&path)
+            {
+                for (n, line) in content.lines().enumerate() {
+                    if line.to_lowercase().contains(text) {
+                        here.count += 1;
+                        if here.lines.len() < LINES_PER_FILE {
+                            let short: String = line.trim().chars().take(160).collect();
+                            here.lines.push((n + 1, short));
+                        }
                     }
                 }
             }
+            if here.named || here.count > 0 {
+                if found.len() >= MOST_FILES {
+                    more = true;
+                    break 'walk;
+                }
+                found.push(here);
+            }
         }
     }
-    if found.is_empty() { "No matches.".into() } else { found.join("\n") }
+    if found.is_empty() {
+        return "No matches.".into();
+    }
+    found.sort_by_key(|f| !f.named);
+    let mut out = String::new();
+    for f in &found {
+        let what = match (f.named, f.count) {
+            (true, 0) => "name matches".to_string(),
+            (true, n) => format!("name matches, {n} line{}", if n == 1 { "" } else { "s" }),
+            (false, n) => format!("{n} line{}", if n == 1 { "" } else { "s" }),
+        };
+        out.push_str(&format!("{} ({what})", f.path.display()));
+        if f.path.extension().is_some_and(|e| e.eq_ignore_ascii_case("md"))
+            && let Some(summary) = crate::map::summary(&f.path)
+        {
+            out.push_str(&format!(" — {summary}"));
+        }
+        out.push('\n');
+        for (n, line) in &f.lines {
+            out.push_str(&format!("  {n}: {line}\n"));
+        }
+        if f.count > f.lines.len() {
+            out.push_str(&format!("  … {} more\n", f.count - f.lines.len()));
+        }
+    }
+    if more {
+        out.push_str(&format!("… more files match than these {MOST_FILES}; narrow the search (more words, or a folder).\n"));
+    }
+    out
 }
 
 /// Kills a child's entire process group on Unix so backgrounded/grandchild processes do not survive
@@ -645,13 +793,79 @@ mod tests {
         assert!(go("read_file", json!({ "path": "garden/plan.md" })).await.unwrap().contains("2\tbeans"));
         assert_eq!(go("list_files", json!({})).await.unwrap(), "garden/");
         go("edit_file", json!({ "path": "garden/plan.md", "old_text": "beans", "new_text": "peas" })).await.unwrap();
-        assert!(go("search_files", json!({ "text": "PEAS" })).await.unwrap().contains("plan.md:2: peas"));
+        assert!(go("search_files", json!({ "text": "PEAS" })).await.unwrap().contains("plan.md (1 line)\n  2: peas\n"));
         assert!(go("edit_file", json!({ "path": "garden/plan.md", "old_text": "kale", "new_text": "x" })).await.is_err());
         #[cfg(unix)]
         {
             assert_eq!(go("run_command", json!({ "command": "cat garden/plan.md | wc -l" })).await.unwrap().trim(), "2");
             assert!(go("run_command", json!({ "command": "exit 3" })).await.unwrap_err().contains("stopped with 3"));
         }
+    }
+
+    #[test]
+    fn a_long_file_shows_its_start_and_headings_and_reads_by_section() {
+        let mut text = String::from("# Garden\n\nAbout the garden.\n");
+        for bed in 1..=4 {
+            text.push_str(&format!("\n## Bed {bed}\n\n"));
+            text.push_str(&"Plants and soil.\n".repeat(100));
+            if bed == 2 {
+                text.push_str("```\n# not a heading\n```\n### Watering\n\nEvery other day.\n");
+            }
+        }
+        let lines: Vec<&str> = text.lines().collect();
+        let start = read_part(&lines, &Part::Start).unwrap();
+        assert!(start.contains("     1\t# Garden\n") && start.contains("   300\t") && !start.contains("   301\t"), "the start only");
+        assert!(start.contains(&format!("({} lines in all. Read the part you need", lines.len())));
+        let outline = start.split("Its headings:\n").nth(1).unwrap();
+        assert_eq!(outline, "  line 1: # Garden\n  line 5: ## Bed 1\n  line 108: ## Bed 2\n  line 213: ### Watering\n  line 217: ## Bed 3\n  line 320: ## Bed 4\n");
+
+        let bed2 = read_part(&lines, &Part::Section("bed 2".into())).unwrap();
+        assert!(bed2.starts_with(&format!("{:>6}\t## Bed 2\n", 108)), "{}", &bed2[..60]);
+        assert!(bed2.contains("Every other day.") && !bed2.contains("## Bed 3"), "a section runs to the next heading as deep or deeper");
+        let watering = read_part(&lines, &Part::Section("Watering".into())).unwrap();
+        assert!(watering.contains("Every other day.") && !watering.contains("## Bed 3"));
+        let missing = read_part(&lines, &Part::Section("roses".into())).unwrap_err();
+        assert!(missing.starts_with("No heading like \"roses\". Its headings:\n  line 1: # Garden"), "{missing}");
+
+        // A short file, or one without headings, comes whole; a part asked for by lines too.
+        let short = ["a", "b"];
+        assert_eq!(read_part(&short, &Part::Start).unwrap(), "     1\ta\n     2\tb\n");
+        let plain: Vec<String> = (1..=500).map(|n| n.to_string()).collect();
+        let plain: Vec<&str> = plain.iter().map(String::as_str).collect();
+        assert!(read_part(&plain, &Part::Start).unwrap().contains("   500\t500\n"));
+        let middle = read_part(&plain, &Part::Lines { offset: 10, limit: 2 }).unwrap();
+        assert_eq!(middle, "    10\t10\n    11\t11\n(500 lines in all; read on with offset 12)\n");
+    }
+
+    #[test]
+    fn a_search_points_at_files_with_their_first_lines() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("Projects")).unwrap();
+        std::fs::write(dir.path().join("Projects/Beans.md"), "---\nsummary: Growing beans in the north bed.\n---\n# Beans\n").unwrap();
+        std::fs::write(dir.path().join("Projects/Garden.md"), "beans one\nbeans two\nbeans three\nbeans four\nbeans five\n").unwrap();
+        let found = search(dir.path(), "beans");
+        let beans = format!("{} (name matches, 2 lines) — Growing beans in the north bed.\n", dir.path().join("Projects/Beans.md").display());
+        assert!(found.starts_with(&beans), "a file named for it comes first:\n{found}");
+        assert!(found.contains("Garden.md (5 lines)\n  1: beans one\n  2: beans two\n  3: beans three\n  … 2 more\n"), "{found}");
+        for n in 0..40 {
+            std::fs::write(dir.path().join(format!("Projects/Row {n}.txt")), "beans").unwrap();
+        }
+        let many = search(dir.path(), "beans");
+        assert_eq!(many.lines().filter(|l| !l.starts_with(' ')).count(), MOST_FILES + 1);
+        assert!(many.ends_with("narrow the search (more words, or a folder).\n"));
+    }
+
+    #[test]
+    fn a_read_asks_for_a_section_or_lines() {
+        let (_dir, ws) = workspace(PermissionMode::Default);
+        let part = |args: Value| match plan(&ws, "read_file", &args).unwrap().work {
+            Work::Read { part, .. } => part,
+            _ => unreachable!(),
+        };
+        assert_eq!(part(json!({ "path": "a.md" })), Part::Start);
+        assert_eq!(part(json!({ "path": "a.md", "section": "## Bed 2" })), Part::Section("Bed 2".into()));
+        assert_eq!(part(json!({ "path": "a.md", "offset": 5 })), Part::Lines { offset: 5, limit: MOST_LINES });
+        assert_eq!(part(json!({ "path": "a.md", "section": " ", "limit": 3 })), Part::Lines { offset: 1, limit: 3 });
     }
 
     #[cfg(unix)]
