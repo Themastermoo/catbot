@@ -152,7 +152,11 @@ async fn converse(turn: &ApiTurn, tx: &mpsc::Sender<Event>, answers: &Answerer, 
     if turn.model.trim().is_empty() {
         return Err(format!("Pick a model for this bot: {} has no default one.", turn.engine.name));
     }
-    let client = crate::http::stream_client();
+    // An AI on this computer may be slow to say anything: it gets longer (stage 37.11).
+    let client = match crate::engines::on_this_computer(turn.engine) {
+        true => crate::http::local_stream_client(),
+        false => crate::http::stream_client(),
+    };
     let mut messages = vec![json!({ "role": "system", "content": turn.system })];
     for (person, text) in &turn.history {
         messages.push(json!({ "role": if *person { "user" } else { "assistant" }, "content": text }));
@@ -618,6 +622,7 @@ async fn ask(client: &reqwest::Client, turn: &ApiTurn, messages: &[Value], with_
     while let Some(chunk) = stream.next().await {
         let chunk = match chunk {
             Ok(chunk) => chunk,
+            Err(e) if e.is_timeout() => return Err(stopped(round, calls, went_quiet(turn.engine, true))),
             Err(e) => return Err(stopped(round, calls, format!("{} stopped answering partway: {e}", turn.engine.name))),
         };
         for line in lines.push(&chunk) {
@@ -719,10 +724,32 @@ async fn apply_line(line: &str, round: &mut Round, calls: &mut BTreeMap<u64, Cal
 }
 
 fn reach_error(engine: &Engine, url: &str, err: &reqwest::Error) -> String {
+    if err.is_timeout() && !err.is_connect() {
+        return went_quiet(engine, false);
+    }
     if engine.needs_key {
         format!("Couldn't reach {} at {url}: {err}", engine.name)
     } else {
         format!("Couldn't reach {} at {url}. Is it running on this computer? ({err})", engine.name)
+    }
+}
+
+/// Why a turn stopped when the AI sent nothing for too long: reached, but quiet (stage 37.11).
+fn went_quiet(engine: &Engine, partway: bool) -> String {
+    let local = crate::engines::on_this_computer(engine);
+    let quiet = if local { crate::http::LOCAL_QUIET } else { crate::http::QUIET };
+    let how_long = match quiet.as_secs() {
+        s if s >= 120 => format!("{} minutes", s / 60),
+        s => format!("{s} seconds"),
+    };
+    let when = if partway { "partway through its answer" } else { "before it started answering" };
+    match local {
+        true => format!(
+            "{} went quiet for {how_long} {when}, so Catbot stopped waiting. It's running, but the model is slow: one that fits on \
+             the graphics card answers much faster, and a task done in smaller pieces (a scene or a file at a time) keeps each step short.",
+            engine.name
+        ),
+        false => format!("{} went quiet for {how_long} {when}, so Catbot stopped waiting. Try again in a moment.", engine.name),
     }
 }
 
@@ -751,6 +778,16 @@ pub async fn models(access: &Access) -> Result<Vec<String>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn going_quiet_is_told_apart_from_not_running() {
+        let ollama = crate::engines::find("ollama").unwrap();
+        let said = went_quiet(ollama, true);
+        assert!(said.starts_with("Ollama (this computer) went quiet for 10 minutes partway through its answer"), "{said}");
+        assert!(said.contains("smaller pieces") && !said.contains("Is it running"));
+        let openai = crate::engines::find("openai").unwrap();
+        assert!(went_quiet(openai, false).contains("went quiet for 90 seconds before it started answering"));
+    }
 
     #[test]
     fn a_model_that_stops_mid_task_is_told_apart_from_one_that_finished() {
