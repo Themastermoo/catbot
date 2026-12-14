@@ -901,6 +901,13 @@ async fn drive(
                 result.context.0 = tokens.or(result.context.0);
                 result.context.1 = window.or(result.context.1);
             }
+            // A local model's chat summarised to fit its memory (stage 37.10): the summary
+            // stands in for what it covers from now on, as after /compact.
+            Event::Compacted { summary, through } => {
+                let record = super::context::Compaction { how: "catbot".into(), at: chrono::Utc::now().timestamp_millis(), through, summary: Some(summary) };
+                app.with_store(|store| store.set_setting(&format!("compacted:{thread}"), &json!(record)));
+                app.hub.send(json!({ "kind": "context", "threadId": thread }));
+            }
             Event::Error { message } => {
                 emit(json!({ "type": "runtime.error", "message": message }));
                 result.steps.push(Step::Error { message: message.clone() });
@@ -947,7 +954,9 @@ fn start_api(app: &Arc<App>, bot: &Bot, thread: &str, codex: Option<std::path::P
         .map(|m| super::attachments::pictures(m, &bot.folder))
         .unwrap_or_default();
     let messages = with_steps(messages, &owner_of(app, thread, bot), &bot.id);
-    let history = with_cue(lines(app, thread, messages, bot), app, thread, bot);
+    let (mut history_ids, history): (Vec<Option<i64>>, Vec<(bool, String)>) = numbered_lines(app, thread, messages, bot).into_iter().unzip();
+    let history = with_cue(history, app, thread, bot);
+    history_ids.resize(history.len(), None);
     // Its instructions go with every step, so it gets the folders, not every note (stage 37.9).
     let mut system = chat::system_prompt(bot, codex.as_deref(), app.memory.as_deref(), crate::map::Depth::Folders);
     system.push_str(&api::tool_guide(&bot.folder));
@@ -956,7 +965,7 @@ fn start_api(app: &Arc<App>, bot: &Bot, thread: &str, codex: Option<std::path::P
     let effort = bot.effort.clone().filter(|e| engines::effort_levels(engine, &model).is_some_and(|l| l.contains(&e.as_str())));
     // An Ollama model goes as Catbot's copy with room for a longer chat (stage 37.1).
     let room = (engine.id == "ollama").then(|| Box::pin(super::local_ai::room(app.clone(), model.clone())) as api::Room);
-    Ok(api::start(api::ApiTurn { engine, access, model, system, history, pictures, workspace, effort }, room))
+    Ok(api::start(api::ApiTurn { engine, access, model, system, history, history_ids, pictures, workspace, effort }, room))
 }
 
 /// Starts a turn on an agent program: the program found on this computer, the session to carry
@@ -1187,22 +1196,28 @@ fn names(app: &App) -> std::collections::HashMap<String, String> {
 /// A conversation as an AI's history: the person's words (and other bots', named, in a
 /// channel) on one side, this bot's own replies on the other.
 fn lines(app: &App, thread: &str, messages: Vec<crate::store::Message>, bot: &Bot) -> Vec<(bool, String)> {
+    numbered_lines(app, thread, messages, bot).into_iter().map(|(_, line)| line).collect()
+}
+
+/// `lines`, each with the stored message it came from (none for a summary).
+fn numbered_lines(app: &App, thread: &str, messages: Vec<crate::store::Message>, bot: &Bot) -> Vec<(Option<i64>, (bool, String))> {
     let names = names(app);
     let owner = owner_of(app, thread, bot);
     // After Catbot compacted the chat (stage 34.5), its summary stands in for what came before.
     let (summary, messages) = super::context::since_summary(app, thread, messages);
-    let summary = summary.map(|s| (true, super::context::summary_line(&s)));
+    let summary = summary.map(|s| (None, (true, super::context::summary_line(&s))));
     summary
         .into_iter()
         .chain(messages.into_iter().filter_map(|m| {
             let speaker = m.detail.as_ref().and_then(|d| d["botId"].as_str()).map(str::to_string).unwrap_or_else(|| owner.clone());
-            match m.role {
+            let line = match m.role {
                 Role::Person => Some((true, super::attachments::person_text(&m))),
                 Role::Bot if m.body.trim().is_empty() => None,
                 Role::Bot if speaker != bot.id => Some((true, format!("[{}]: {}", names.get(&speaker).map(String::as_str).unwrap_or("Another bot"), m.body))),
                 Role::Bot => Some((false, m.body)),
                 _ => None,
-            }
+            };
+            line.map(|line| (Some(m.id), line))
         }))
         .collect()
 }

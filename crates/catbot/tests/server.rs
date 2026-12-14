@@ -6679,6 +6679,8 @@ struct Roomy {
     removed: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
     /// What `/api/ps` says is loaded.
     loaded: std::sync::Arc<std::sync::Mutex<Vec<Value>>>,
+    /// Every chat request, whole.
+    bodies: std::sync::Arc<std::sync::Mutex<Vec<Value>>>,
 }
 
 fn roomy_ollama(seen: Roomy) -> Router {
@@ -6712,6 +6714,14 @@ fn roomy_ollama(seen: Roomy) -> Router {
         Json(json!({}))
     };
     let chat = |State(r): State<Roomy>, Json(b): Json<Value>| async move {
+        r.bodies.lock().unwrap().push(b.clone());
+        // Asked for a summary (stage 37.10): whole, not streamed, thinking first as Qwen does.
+        if b["stream"] == false {
+            return Response::builder()
+                .header("content-type", "application/json")
+                .body(Body::from(json!({ "choices": [{ "message": { "content": "<think>hmm</think>Moo is planting beans in the north bed." } }] }).to_string()))
+                .unwrap();
+        }
         r.asked.lock().unwrap().push(b["model"].as_str().unwrap_or_default().to_string());
         Response::builder()
             .header("content-type", "text/event-stream")
@@ -6793,6 +6803,99 @@ async fn an_ollama_bot_gets_a_copy_of_its_model_with_room_for_a_longer_chat() {
     // Removing the model removes Catbot's copy too.
     assert_eq!(s.call("POST", "/api/local-ai/ollama/remove", Some(json!({ "model": "qwen3:8b" }))).await.0, 200);
     assert_eq!(*seen.removed.lock().unwrap(), vec!["qwen3:8b", "catbot/qwen3-8b"]);
+}
+
+#[tokio::test]
+async fn a_long_chat_with_a_local_model_is_summarised_to_fit_its_memory() {
+    let s = setup().await;
+    let seen = Roomy::default();
+    seen.models.lock().unwrap().push("qwen3:8b".into());
+    let ollama = listen(roomy_ollama(seen.clone())).await;
+    s.app.with_store(|store| store.set_engine_key("ollama", "", Some(&format!("http://{ollama}/v1"))));
+    // The least memory Catbot gives a copy: 8,192 tokens, 6,144 of them for a request.
+    assert_eq!(s.call("POST", "/api/local-ai/ollama/room", Some(json!({ "size": 8192 }))).await.0, 200);
+    let mut events = s.events().await;
+    until(&mut events, "hello", |f| f["kind"] == "hello").await;
+    let (_, bot) = s.call("POST", "/api/bots", Some(json!({ "name": "Q" }))).await;
+    let id = bot["bot"]["id"].as_str().unwrap().to_string();
+    let path = format!("/api/bots/{id}");
+    let selection = json!({ "modelSelection": { "instanceId": "ollama", "model": "qwen3:8b" } });
+    assert_eq!(s.call("PATCH", &path, Some(selection)).await.0, 200);
+
+    // Each message about 5,000 bytes: by the fourth, the chat no longer fits.
+    for n in 1..=4 {
+        let text = format!("Message {n}: {}", "beans and soil ".repeat(330));
+        s.call("POST", &format!("{path}/messages"), Some(json!({ "text": text }))).await;
+        let done = until(&mut events, "turn.completed", |f| runtime(f, "turn.completed")).await;
+        assert_eq!(done["event"]["ok"], true, "{done}");
+    }
+    let bodies = seen.bodies.lock().unwrap().clone();
+    let summaries: Vec<&Value> = bodies.iter().filter(|b| b["stream"] == false).collect();
+    assert!(!summaries.is_empty(), "the model was asked for a summary");
+    assert_eq!(summaries[0]["model"], "catbot/qwen3-8b", "by the same model on this computer");
+    assert!(summaries[0].get("tools").is_none());
+    let last = bodies.iter().rev().find(|b| b["stream"] == true).unwrap();
+    let messages = last["messages"].as_array().unwrap();
+    assert!(messages[1]["content"].as_str().unwrap().contains("Moo is planting beans in the north bed."), "{}", messages[1]);
+    assert!(!messages[1]["content"].as_str().unwrap().contains("<think>"));
+    assert!(messages.last().unwrap()["content"].as_str().unwrap().starts_with("Message 4:"), "the latest message whole");
+    assert!(serde_json::to_vec(last).unwrap().len() < 6144 * 3, "it fits");
+
+    // The chat says so, and the summary stands in for those messages from now on.
+    let thread = bot["bot"]["threadId"].as_str().unwrap();
+    let (_, chat) = s.call("GET", &format!("/api/threads/{thread}/messages?limit=50"), None).await;
+    let notes: Vec<&str> = chat["messages"].as_array().unwrap().iter().filter_map(|m| m["tool"]["name"].as_str()?.strip_prefix("notice: ")).collect();
+    assert!(notes.iter().any(|n| n.starts_with("Summarised ") && n.contains("to fit qwen3-8b's memory (8192 tokens)")), "{notes:?}");
+    s.call("POST", &format!("{path}/messages"), Some(json!({ "text": "And now?" }))).await;
+    until(&mut events, "turn.completed", |f| runtime(f, "turn.completed")).await;
+    let bodies = seen.bodies.lock().unwrap().clone();
+    let next = bodies.last().unwrap();
+    assert_eq!(next["stream"], true, "no new summary needed");
+    assert!(next["messages"][1]["content"].as_str().unwrap().contains("Moo is planting beans"), "{}", next["messages"][1]);
+}
+
+#[tokio::test]
+async fn a_local_model_that_says_its_too_long_is_fitted_to_what_it_holds() {
+    use axum::{Json, extract::State};
+    let s = setup().await;
+    let bodies: std::sync::Arc<std::sync::Mutex<Vec<Value>>> = Default::default();
+    // LM Studio: Catbot doesn't know how much it holds until it says.
+    let chat = |State(seen): State<std::sync::Arc<std::sync::Mutex<Vec<Value>>>>, Json(b): Json<Value>| async move {
+        seen.lock().unwrap().push(b.clone());
+        if b["stream"] == false {
+            return Response::builder().header("content-type", "application/json")
+                .body(Body::from(json!({ "choices": [{ "message": { "content": "The person sent long notes about beans." } }] }).to_string())).unwrap();
+        }
+        if serde_json::to_vec(&b).unwrap().len() > 20_000 {
+            let said = json!({ "error": { "message": "Trying to keep the first 5200 tokens when context the overflows. However, the model is loaded with context length of only 8192 tokens" } });
+            return Response::builder().status(400).header("content-type", "application/json").body(Body::from(said.to_string())).unwrap();
+        }
+        Response::builder().header("content-type", "text/event-stream")
+            .body(Body::from("data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")).unwrap()
+    };
+    let studio = listen(Router::new()
+        .route("/v1/models", get(|| async { Json(json!({ "data": [{ "id": "m" }] })) }))
+        .route("/v1/chat/completions", post(chat))
+        .with_state(bodies.clone())).await;
+    s.app.with_store(|store| store.set_engine_key("lmstudio", "", Some(&format!("http://{studio}/v1"))));
+    let mut events = s.events().await;
+    until(&mut events, "hello", |f| f["kind"] == "hello").await;
+    let (_, bot) = s.call("POST", "/api/bots", Some(json!({ "name": "L" }))).await;
+    let path = format!("/api/bots/{}", bot["bot"]["id"].as_str().unwrap());
+    assert_eq!(s.call("PATCH", &path, Some(json!({ "modelSelection": { "instanceId": "lmstudio", "model": "m" } }))).await.0, 200);
+    for n in 1..=3 {
+        let text = format!("Note {n}: {}", "beans ".repeat(800));
+        s.call("POST", &format!("{path}/messages"), Some(json!({ "text": text }))).await;
+        let done = until(&mut events, "turn.completed", |f| runtime(f, "turn.completed")).await;
+        let thread = bot["bot"]["threadId"].as_str().unwrap();
+        assert_eq!(done["event"]["ok"], true, "turn {n}: {}", s.call("GET", &format!("/api/threads/{thread}/messages?limit=50"), None).await.1);
+    }
+    let bodies = bodies.lock().unwrap().clone();
+    assert!(bodies.iter().any(|b| b["stream"] == false), "summarised after it said it holds 8192");
+    let last = bodies.last().unwrap();
+    assert_eq!(last["stream"], true);
+    assert!(last["messages"][1]["content"].as_str().unwrap().contains("long notes about beans"), "{}", last["messages"][1]);
+    assert!(serde_json::to_vec(last).unwrap().len() <= 20_000);
 }
 
 /// A stand-in chat API that answers with each status in `plan` in turn (then 200s), saying

@@ -53,6 +53,9 @@ pub struct ApiTurn {
     /// The conversation so far, oldest first, ending with the person's new message:
     /// (true for the person, false for the bot, text).
     pub history: Vec<(bool, String)>,
+    /// The stored message each line of `history` came from, where it came from one: what a
+    /// summary covers is kept by these (stage 37.10).
+    pub history_ids: Vec<Option<i64>>,
     /// Pictures attached to the person's newest message: (type, bytes), shown to the model.
     pub pictures: Vec<(String, Vec<u8>)>,
     pub workspace: Workspace,
@@ -165,6 +168,15 @@ async fn converse(turn: &ApiTurn, tx: &mpsc::Sender<Event>, answers: &Answerer, 
         }
         last["content"] = json!(parts);
     }
+    // A model on this computer is fitted into its memory before each step (stage 37.10).
+    let local = crate::engines::on_this_computer(turn.engine);
+    let mut fitting = Fitting {
+        fit: used.window.filter(|_| local).map(crate::fit::Fit::new),
+        history_end: 1 + turn.history.len(),
+        ids: turn.history_ids.clone(),
+        retried: false,
+    };
+    fitting.ids.resize(turn.history.len(), None);
     let mut use_tools = true;
     let mut reply = String::new();
     // The answer so far when it was cut short and is being carried on, and how many times.
@@ -175,8 +187,24 @@ async fn converse(turn: &ApiTurn, tx: &mpsc::Sender<Event>, answers: &Answerer, 
         // Providers can reject either option first. Each rejection removes one
         // option for the remainder of the turn, so at most two retries are needed.
         let mut retries = 0;
+        if fitting.fit.is_some() {
+            make_room(client, turn, &mut messages, &mut fitting, use_tools, tx).await?;
+        }
         let mut round = loop {
             match ask(client, turn, &messages, use_tools, used, tx).await {
+                // Longer than a model on this computer holds: fitted to what it says it holds, once.
+                Err(Failure::TooLong { holds, why }) if local && !fitting.retried => {
+                    fitting.retried = true;
+                    let fit = match (holds, fitting.fit) {
+                        (Some(holds), Some(fit)) => crate::fit::Fit { window: holds.min(fit.window), per_token: fit.per_token },
+                        (Some(holds), None) => crate::fit::Fit::new(holds),
+                        // It didn't say how much: the guess of bytes per token was too high.
+                        (None, Some(fit)) => crate::fit::Fit { window: fit.window, per_token: (fit.per_token * 0.75).max(2.0) },
+                        (None, None) => return Err(why),
+                    };
+                    fitting.fit = Some(fit);
+                    make_room(client, turn, &mut messages, &mut fitting, use_tools, tx).await?;
+                }
                 Err(Failure::NoUsageOption) if !used.no_usage_option => used.no_usage_option = true,
                 Err(Failure::NoTools) if use_tools => use_tools = false,
                 // A model that reads only text: the pictures give way to a note (MausBot 0.1.186).
@@ -215,6 +243,10 @@ async fn converse(turn: &ApiTurn, tx: &mpsc::Sender<Event>, answers: &Answerer, 
         account(used, &round, &messages);
         // How full the model's context was this round, for `/context` (stage 34.5).
         if let Some((tokens, _)) = round.usage {
+            if let Some(fit) = fitting.fit.as_mut() {
+                let tools = if use_tools { tool_list(turn) } else { json!([]) };
+                fit.learn(crate::fit::request_bytes(&messages, &tools), tokens.input + tokens.cache_read);
+            }
             let _ = tx.send(Event::Context { tokens: Some(tokens.input + tokens.cache_read), window: used.window }).await;
         }
         if !round.text.trim().is_empty() {
@@ -253,6 +285,116 @@ async fn converse(turn: &ApiTurn, tx: &mpsc::Sender<Event>, answers: &Answerer, 
         }
     }
     Err(format!("The bot took more than {MOST_ROUNDS} rounds of tool calls, so Catbot stopped it here."))
+}
+
+/// Where a local model's request stands against its memory (stage 37.10).
+struct Fitting {
+    /// Its memory and bytes per token, when Catbot knows how much it holds.
+    fit: Option<crate::fit::Fit>,
+    /// One past the chat's last message in the request (the turn's own come after).
+    history_end: usize,
+    /// The stored message behind each of the chat's messages in the request (`1..history_end`).
+    ids: Vec<Option<i64>>,
+    /// Whether a refusal for length was fitted and tried again already.
+    retried: bool,
+}
+
+/// Fits the request into the model's memory (`fit.rs`): older tool results give way, then older
+/// messages are summarised by the model itself, then the newest tool result loses its middle.
+/// Each says so in the chat. An error when even that doesn't fit.
+async fn make_room(client: &reqwest::Client, turn: &ApiTurn, messages: &mut Vec<Value>, fitting: &mut Fitting, use_tools: bool, tx: &mpsc::Sender<Event>) -> Result<(), String> {
+    use crate::fit;
+    let Some(f) = fitting.fit else { return Ok(()) };
+    let tools = if use_tools { tool_list(turn) } else { json!([]) };
+    let fits = |messages: &[Value]| f.fits(fit::request_bytes(messages, &tools));
+    if fits(messages) {
+        return Ok(());
+    }
+    let memory = format!("{}'s memory ({} tokens)", turn.model.strip_prefix(crate::engines::ROOMY).unwrap_or(&turn.model), f.window);
+    let left = fit::leave_out_old_results(messages, &tools, &f);
+    if left > 0 {
+        let _ = tx.send(Event::Notice { text: format!("Left out {left} of this turn's older tool result{} to fit {memory}.", if left == 1 { "" } else { "s" }) }).await;
+    }
+    if fits(messages) {
+        return Ok(());
+    }
+    let keep_from = fitting.history_end.saturating_sub(1);
+    let summary_tokens = (f.window / 8).clamp(256, 2048);
+    let end = fit::plan_summary(messages, &tools, &f, keep_from, summary_tokens).or((keep_from > 1).then_some(keep_from));
+    if let Some(end) = end {
+        match summarise(client, turn, &f, &messages[1..end], summary_tokens).await {
+            Ok(summary) => {
+                let covered = end - 1;
+                let through = fitting.ids.iter().take(covered).flatten().max().copied();
+                messages.splice(1..end, [fit::summary_message(&summary)]);
+                fitting.ids.splice(0..covered.min(fitting.ids.len()), [None]);
+                fitting.history_end -= covered - 1;
+                if let Some(through) = through {
+                    let _ = tx.send(Event::Compacted { summary, through }).await;
+                }
+                let _ = tx.send(Event::Notice {
+                    text: format!("Summarised {covered} earlier message{} to fit {memory}. The model on this computer wrote the summary; the chat carries on from it.", if covered == 1 { "" } else { "s" }),
+                }).await;
+            }
+            Err(why) => {
+                let _ = tx.send(Event::Notice { text: format!("Couldn't summarise the earlier messages to fit {memory}: {why}") }).await;
+            }
+        }
+    }
+    if fits(messages) {
+        return Ok(());
+    }
+    if fit::cut_newest_result(messages, &tools, &f) {
+        let _ = tx.send(Event::Notice { text: format!("Left out the middle of the last tool result to fit {memory}.") }).await;
+        if fits(messages) {
+            return Ok(());
+        }
+    }
+    let need = f.tokens(fit::request_bytes(messages, &tools));
+    Err(format!(
+        "This doesn't fit in {memory}, even shortened: its instructions, its tools and the latest message take about {need} tokens, and a \
+         request may take {} (a quarter is kept for the answer). Give the model more memory per chat (Settings › AI › Ollama › Models), \
+         pick a smaller model, or send a shorter message.",
+        f.budget()
+    ))
+}
+
+/// The model's own summary of some of the chat's earlier messages, a piece at a time so each
+/// request fits its memory.
+async fn summarise(client: &reqwest::Client, turn: &ApiTurn, f: &crate::fit::Fit, older: &[Value], summary_tokens: u64) -> Result<String, String> {
+    use crate::fit;
+    let words = summary_tokens * 3 / 4;
+    let room = f.budget().saturating_sub(summary_tokens + 300);
+    let piece_bytes = (room as f64 * f.per_token * 0.9) as usize;
+    let mut so_far: Option<String> = None;
+    for piece in fit::pieces(&fit::transcript(older, "Assistant"), piece_bytes) {
+        let request = fit::summary_request(so_far.as_deref(), &piece, words);
+        so_far = Some(complete(client, turn, &request).await?);
+    }
+    so_far.ok_or_else(|| "there was nothing to summarise".to_string())
+}
+
+/// One answer to `messages`, whole (not streamed), with no tools and no thinking shown.
+async fn complete(client: &reqwest::Client, turn: &ApiTurn, messages: &[Value]) -> Result<String, String> {
+    let body = json!({ "model": turn.model, "messages": messages, "stream": false });
+    let mut request = client.post(format!("{}/chat/completions", turn.access.url)).json(&body);
+    if let Some(key) = &turn.access.key {
+        request = request.bearer_auth(key);
+    }
+    let response = request.send().await.map_err(|e| reach_error(turn.engine, &turn.access.url, &e))?;
+    let status = response.status();
+    let text = response.text().await.map_err(|e| e.to_string())?;
+    if !status.is_success() {
+        return Err(format!("{} answered {status}: {}", turn.engine.name, text.chars().take(300).collect::<String>()));
+    }
+    let said: Value = serde_json::from_str(&text).map_err(|_| format!("{} gave an answer Catbot couldn't read", turn.engine.name))?;
+    let content = said["choices"][0]["message"]["content"].as_str().unwrap_or_default();
+    let content = match (content.find("<think>"), content.find("</think>")) {
+        (Some(_), Some(end)) => &content[end + "</think>".len()..],
+        _ => content,
+    };
+    let content = content.trim();
+    if content.is_empty() { Err(format!("{} wrote nothing", turn.engine.name)) } else { Ok(content.to_string()) }
 }
 
 /// Whether an answer with no tool calls stopped mid-task: nothing in it, or its last sentence
@@ -386,6 +528,9 @@ enum Failure {
     /// The answer stopped partway (the stream broke, or ended without saying it was done), with
     /// what came before it.
     Cut { partial: Round, why: String },
+    /// The request is longer than the model holds, with how much it holds if the API said
+    /// (stage 37.10), and the words to show if it can't be fitted.
+    TooLong { holds: Option<u64>, why: String },
     Other(String),
 }
 
@@ -396,8 +541,18 @@ impl std::fmt::Display for Failure {
             Failure::NoUsageOption => f.write_str("This API doesn't report usage."),
             Failure::NoPictures => f.write_str("This model can't look at pictures."),
             Failure::Cut { why, .. } => f.write_str(why),
+            Failure::TooLong { why, .. } => f.write_str(why),
             Failure::Other(text) => f.write_str(text),
         }
+    }
+}
+
+/// The tools as the API is told about them. A model on this computer has short memory:
+/// Catbot's tools come on demand (stage 37.9).
+fn tool_list(turn: &ApiTurn) -> Value {
+    match crate::engines::on_this_computer(turn.engine) {
+        true => tools::definitions_on_demand(&turn.workspace),
+        false => tools::definitions(&turn.workspace),
     }
 }
 
@@ -416,11 +571,7 @@ async fn ask(client: &reqwest::Client, turn: &ApiTurn, messages: &[Value], with_
         body["stream_options"] = json!({ "include_usage": true });
     }
     if with_tools {
-        // A model on this computer has short memory: Catbot's tools come on demand (stage 37.9).
-        body["tools"] = match crate::engines::on_this_computer(turn.engine) {
-            true => tools::definitions_on_demand(&turn.workspace),
-            false => tools::definitions(&turn.workspace),
-        };
+        body["tools"] = tool_list(turn);
     }
     let mut request = client.post(format!("{}/chat/completions", turn.access.url)).json(&body);
     if let Some(key) = &turn.access.key {
@@ -441,6 +592,9 @@ async fn ask(client: &reqwest::Client, turn: &ApiTurn, messages: &[Value], with_
         let pictures = messages.iter().any(|m| m["content"].as_array().is_some_and(|parts| parts.iter().any(|p| p["type"] == "image_url")));
         if pictures && matches!(status.as_u16(), 400 | 415 | 422) && ["image", "vision", "picture", "multimodal", "multi-modal"].iter().any(|w| lower.contains(w)) {
             return Err(Failure::NoPictures);
+        }
+        if let Some(holds) = crate::fit::too_long(&said) {
+            return Err(Failure::TooLong { holds, why: format!("{} answered {status}: {said}", turn.engine.name) });
         }
         if with_tools && status.as_u16() == 400 && lower.contains("tool") {
             return Err(Failure::NoTools);

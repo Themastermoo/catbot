@@ -111,6 +111,10 @@ pub enum Event {
     /// How full the model's context was on its latest call, in tokens, and how much it holds,
     /// as far as the AI says (stage 34.5): for `/context`.
     Context { tokens: Option<u64>, window: Option<u64> },
+    /// The chat's earlier messages, up to and including stored message `through`, were
+    /// summarised to fit a local model's memory (stage 37.10): from now on the summary stands in
+    /// for them.
+    Compacted { summary: String, through: i64 },
     /// The turn is over.
     Finished(Outcome),
 }
