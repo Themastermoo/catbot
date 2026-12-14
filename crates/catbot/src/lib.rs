@@ -16,6 +16,7 @@ pub mod console;
 pub mod engines;
 pub mod http;
 pub mod login;
+pub mod map;
 pub mod memory;
 pub mod pi;
 pub mod proxy;

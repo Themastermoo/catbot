@@ -10,7 +10,7 @@
 //! after as its next native turn (OpenMausBot's finding, CLI 2.1.282). Stdin closes at each
 //! `result`: the CLI still reads what was already written, and exits once it has answered it.
 
-use std::{path::PathBuf, process::Stdio};
+use std::{path::{Path, PathBuf}, process::Stdio};
 
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -165,6 +165,12 @@ impl Tokens {
 
 /// The command line for a turn, after the program name.
 pub fn args(turn: &Turn) -> Vec<String> {
+    args_with(turn, None)
+}
+
+/// The arguments, with the system prompt in `prompt_file` instead of on the command line when
+/// it's given (a long prompt, which a command line can't hold: stage 37.9).
+fn args_with(turn: &Turn, prompt_file: Option<&Path>) -> Vec<String> {
     let mut args: Vec<String> = [
         "-p",
         "--output-format",
@@ -191,8 +197,10 @@ pub fn args(turn: &Turn) -> Vec<String> {
     for dir in &turn.extra_dirs {
         args.extend(["--add-dir".into(), dir.to_string_lossy().into_owned()]);
     }
-    if let Some(system) = &turn.system_prompt {
-        args.extend(["--append-system-prompt".into(), system.clone()]);
+    match (prompt_file, &turn.system_prompt) {
+        (Some(file), Some(_)) => args.extend(["--append-system-prompt-file".into(), file.to_string_lossy().into_owned()]),
+        (None, Some(system)) => args.extend(["--append-system-prompt".into(), system.clone()]),
+        (_, None) => {}
     }
     match &turn.session {
         Session::New(id) => args.extend(["--session-id".into(), id.clone()]),
@@ -453,13 +461,40 @@ pub struct Running {
     /// A turn Catbot runs itself (a chat API, `api.rs`): its task and its own questions.
     task: Option<tokio::task::JoinHandle<()>>,
     answers: Option<Answerer>,
+    /// The file a long system prompt was given in, kept until the turn is done with, then removed.
+    _prompt_file: Option<PromptFile>,
+}
+
+/// Past this many bytes, the system prompt goes to Claude Code in a file.
+const LONG_PROMPT: usize = 8_000;
+
+/// A system prompt in a file in a folder only this user can open, removed with it.
+struct PromptFile {
+    dir: PathBuf,
+    path: PathBuf,
+}
+
+impl PromptFile {
+    fn write(text: &str) -> std::io::Result<PromptFile> {
+        let dir = crate::approval::private_dir()?;
+        let path = dir.join("instructions.md");
+        let file = PromptFile { dir, path };
+        crate::approval::write_private(&file.path, text.as_bytes())?;
+        Ok(file)
+    }
+}
+
+impl Drop for PromptFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
 }
 
 impl Running {
     /// A turn driven inside Catbot rather than by a program: its events, the task making them,
     /// and the answerer its approval questions wait on.
     pub fn in_process(events: mpsc::Receiver<Event>, task: tokio::task::JoinHandle<()>, answers: Answerer) -> Self {
-        Self { events, steer: None, child: None, broker: None, task: Some(task), answers: Some(answers) }
+        Self { events, steer: None, child: None, broker: None, task: Some(task), answers: Some(answers), _prompt_file: None }
     }
 
     /// With a way to steer it.
@@ -555,7 +590,13 @@ pub async fn start(turn: &Turn) -> std::io::Result<Running> {
         Some(helper) => Some(Broker::start(helper, tx.downgrade(), turn.catbot_tools.as_ref())?),
         None => None,
     };
-    let mut command_args = args(turn);
+    // A long system prompt (a vault's map can run to a hundred thousand characters) goes in a
+    // file of its own; a command line holds far less, on Windows least of all.
+    let prompt_file = match &turn.system_prompt {
+        Some(system) if system.len() > LONG_PROMPT => Some(PromptFile::write(system)?),
+        _ => None,
+    };
+    let mut command_args = args_with(turn, prompt_file.as_ref().map(|f| f.path.as_path()));
     if let Some(broker) = &broker {
         command_args.extend(broker.args());
     }
@@ -651,7 +692,7 @@ pub async fn start(turn: &Turn) -> std::io::Result<Running> {
         }
     });
 
-    Ok(Running { events, steer: Some(steer), child: Some(child), broker, task: Some(task), answers: None })
+    Ok(Running { events, steer: Some(steer), child: Some(child), broker, task: Some(task), answers: None, _prompt_file: prompt_file })
 }
 
 #[cfg(test)]
@@ -686,6 +727,8 @@ mod tests {
         assert!(args(&Turn { effort: Some("high".into()), ..turn() }).join(" ").contains("--effort high"));
         assert!(a.contains("--add-dir /home/moo/VaultCodex"));
         assert!(a.contains("--append-system-prompt You are Assistant."));
+        let filed = args_with(&turn(), Some(Path::new("/tmp/catbot-x/instructions.md"))).join(" ");
+        assert!(filed.contains("--append-system-prompt-file /tmp/catbot-x/instructions.md") && !filed.contains("You are Assistant."));
         assert!(a.ends_with("--session-id 11111111-2222-4333-8444-555555555555"));
 
         let mut resumed = turn();

@@ -151,23 +151,27 @@ pub fn rename_bot(dir: &Path, old: &Bot, new: &Bot) -> std::io::Result<()> {
     std::fs::remove_file(&from)
 }
 
-/// What a bot is told about the vault, for its standing instructions.
-pub fn prompt(dir: &Path, bot: &Bot, codex: bool) -> String {
+/// What a bot is told about the vault, for its standing instructions: where it is, the start of
+/// the bot's own note (so it needn't read it before answering), how to keep the notes, and a map
+/// as deep as `depth` (stage 37.9).
+pub fn prompt(dir: &Path, bot: &Bot, codex: bool, depth: crate::map::Depth) -> String {
     let today = chrono::Local::now().format("%Y-%m-%d");
     let me = note_name(&bot.name);
     let mut text = format!(
         "\n\nYour memory vault is {path}: Markdown notes that Catbot's bots keep on this computer, linked to one another \
-         with [[wikilinks]]. The person reads them in Obsidian. At the start of a conversation, read your own note, \
-         Bots/{me}.md (and the vault's AGENTS.md if you haven't yet). Keep these up to date as you work:\n\
-         - Bots/{me}.md, about you: who you are, what you're working on, what you've learned. Rewrite it so it stays \
-         current rather than growing forever.\n\
+         with [[wikilinks]]. The person reads them in Obsidian. You needn't read anything there before answering: the \
+         start of your own note is below and the map says what's where, so open a note only when the work needs it. \
+         Keep these up to date as you work:\n\
+         - Bots/{me}.md, about you: who you are, what you're working on, what you've learned. Put what matters most at \
+         its top, and rewrite it so it stays current rather than growing forever.\n\
          - Projects/<project name>.md, one note per project you work on, shared with the other bots: what it is, where \
          it lives, decisions, current state. Read it before working on a project; add to it, don't overwrite what other \
          bots wrote.\n\
          - Journal/{today} {me}.md, today's journal: a few lines per working session (what was asked, what you did, \
          what's left), linking the projects and notes involved.\n\
-         Link each note to the others it relates to. Save what will matter later, not every detail, and say briefly \
-         what you saved. Never put passwords, keys or other secrets in these notes.",
+         Before you write or change a note for the first time in a conversation, read the vault's AGENTS.md. Link each \
+         note to the others it relates to. Save what will matter later, not every detail, and say briefly what you \
+         saved. Never put passwords, keys or other secrets in these notes.",
         path = dir.display(),
     );
     if codex {
@@ -177,7 +181,40 @@ pub fn prompt(dir: &Path, bot: &Bot, codex: bool) -> String {
              copying what it says.",
         );
     }
+    match brief(dir, bot) {
+        Some(start) => text.push_str(&format!("\n\nThe start of your note, Bots/{me}.md:\n{start}")),
+        None => text.push_str(&format!("\n\nYou have no note yet: start Bots/{me}.md when you have something worth keeping.")),
+    }
+    text.push_str(&crate::chat::map_section("your memory vault", dir, depth));
     text
+}
+
+/// How much of the bot's own note its instructions carry.
+const BRIEF: usize = 500;
+
+/// The start of the bot's own note: its text after the frontmatter and title, up to `BRIEF`
+/// characters (ending at a line or a word), and where the rest is.
+pub fn brief(dir: &Path, bot: &Bot) -> Option<String> {
+    let text = std::fs::read_to_string(dir.join(bot_note(bot))).ok()?;
+    let mut body = text.as_str();
+    if let Some(rest) = body.strip_prefix("---\n").or_else(|| body.strip_prefix("---\r\n")) {
+        body = rest.split_once("\n---").map(|(_, after)| after.split_once('\n').map_or("", |(_, b)| b)).unwrap_or(rest);
+    }
+    let body = body.trim_start();
+    let body = match body.strip_prefix("# ") {
+        Some(titled) => titled.split_once('\n').map_or("", |(_, b)| b).trim_start(),
+        None => body,
+    };
+    let body = body.trim_end();
+    if body.is_empty() {
+        return None;
+    }
+    if body.chars().count() <= BRIEF {
+        return Some(body.to_string());
+    }
+    let short: String = body.chars().take(BRIEF).collect();
+    let at = short.rfind('\n').filter(|&at| at > BRIEF / 2).or_else(|| short.rfind(' ')).unwrap_or(short.len());
+    Some(format!("{}\n… (the rest is in the note)", short[..at].trim_end()))
 }
 
 fn home_note(codex: bool) -> String {
@@ -216,7 +253,7 @@ it.\n\
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{claude::PermissionMode, store::{NewBot, Store}};
+    use crate::{claude::PermissionMode, map::Depth, store::{NewBot, Store}};
 
     fn bot(store: &Store, name: &str) -> Bot {
         store
@@ -291,10 +328,34 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(&dir.path().join("home")).unwrap();
         let scout = bot(&store, "Scout");
-        let text = prompt(Path::new("/home/moo/CatbotMemory"), &scout, true);
+        let text = prompt(Path::new("/home/moo/CatbotMemory"), &scout, true, Depth::Notes);
         assert!(text.contains("/home/moo/CatbotMemory") && text.contains("Bots/Scout.md"));
         assert!(text.contains(&format!("Journal/{} Scout.md", chrono::Local::now().format("%Y-%m-%d"))));
         assert!(text.contains("[[Codex/"));
-        assert!(!prompt(Path::new("/m"), &scout, false).contains("Codex"));
+        assert!(!text.contains("At the start of a conversation"), "no reads before answering");
+        assert!(text.contains("You have no note yet"));
+        assert!(!prompt(Path::new("/m"), &scout, false, Depth::Notes).contains("Codex"));
+    }
+
+    #[test]
+    fn the_prompt_carries_the_start_of_the_bots_note_and_a_map() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("home")).unwrap();
+        let vault = dir.path().join("memory");
+        prepare(&vault, None).unwrap();
+        let scout = bot(&store, "Scout");
+        ensure_bot_note(&vault, &scout).unwrap();
+        let text = prompt(&vault, &scout, false, Depth::Notes);
+        assert!(text.contains("The start of your note, Bots/Scout.md:\nOne of Catbot's bots."), "{text}");
+        assert!(!text.contains("bot: \"Scout\""), "no frontmatter");
+        assert!(text.contains("Map of your memory vault (every note") && text.contains("Bots/\n- Scout.md\n"), "{text}");
+        let folders = prompt(&vault, &scout, false, Depth::Folders);
+        assert!(folders.contains("Bots/ — 1 note\n"), "{folders}");
+        // A long note is cut, and says where the rest is.
+        let long = format!("---\ntype: bot\n---\n\n# Scout\n\n## Working on\n\n{}", "Planting beans in the north bed. ".repeat(40));
+        std::fs::write(vault.join("Bots/Scout.md"), long).unwrap();
+        let start = brief(&vault, &scout).unwrap();
+        assert!(start.starts_with("## Working on\n\nPlanting beans") && start.ends_with("… (the rest is in the note)"), "{start}");
+        assert!(start.chars().count() < BRIEF + 40);
     }
 }

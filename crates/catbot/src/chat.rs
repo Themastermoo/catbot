@@ -29,8 +29,10 @@ pub struct Options {
     pub memory: Option<PathBuf>,
 }
 
-/// The bot's standing instructions: who it is, where it works, and how to use Codex and the memory vault.
-pub fn system_prompt(bot: &Bot, codex: Option<&Path>, memory: Option<&Path>) -> String {
+/// The bot's standing instructions: who it is, where it works, and how to use Codex and the memory
+/// vault, with a map of each (`map.rs`) as deep as `depth` says, so the bot reads only what a
+/// question needs (stage 37.9).
+pub fn system_prompt(bot: &Bot, codex: Option<&Path>, memory: Option<&Path>, depth: crate::map::Depth) -> String {
     let mut prompt = format!("You are {}, one of the person's bots in Catbot, a chat app where they talk to a team of AI bots.", bot.name);
     if !bot.instructions.is_empty() {
         prompt.push_str("\n\n");
@@ -46,21 +48,35 @@ pub fn system_prompt(bot: &Bot, codex: Option<&Path>, memory: Option<&Path>) -> 
     if let Some(codex) = codex {
         prompt.push_str(&format!(
             "\n\nCodex, the shared memory of all the person's bots, is an Obsidian vault of Markdown notes at {path}. \
-             Look there before answering questions about the person, their projects or earlier decisions (start from \
-             any index, home or README note). When you learn something durable that future bots should know, add or \
-             update a note there: follow the vault's existing structure and naming, and link related notes with \
-             [[wikilinks]]. Say briefly what you're saving there and why. \
-             Never put passwords, keys or other secrets in it. If the vault has an AGENTS.md, read it first and \
-             follow it.",
+             When a question is about the person, their projects or earlier decisions, look there: the map below says \
+             what's where, so open only the notes the question needs rather than reading ahead. When you learn something \
+             durable that future bots should know, add or update a note there: follow the vault's existing structure and \
+             naming, and link related notes with [[wikilinks]]. Say briefly what you're saving there and why. Never put \
+             passwords, keys or other secrets in it. Before you write or change a Codex note, read the vault's AGENTS.md \
+             if it has one, and follow it.",
             path = codex.display()
         ));
+        prompt.push_str(&map_section("Codex", codex, depth));
     }
     if let Some(memory) = memory {
-        prompt.push_str(&crate::memory::prompt(memory, bot, codex.is_some() && crate::memory::has_codex(memory)));
+        prompt.push_str(&crate::memory::prompt(memory, bot, codex.is_some() && crate::memory::has_codex(memory), depth));
     }
     prompt.push_str(crate::server::images::BOT_NOTE);
     prompt.push_str(crate::server::skills::BOT_NOTE);
     prompt
+}
+
+/// A vault's map under a heading that says how to use it (empty when the vault has no notes).
+pub fn map_section(name: &str, root: &Path, depth: crate::map::Depth) -> String {
+    let map = crate::map::map(root, depth);
+    if map.is_empty() {
+        return String::new();
+    }
+    let how = match depth {
+        crate::map::Depth::Notes => "every note, by folder, with its summary; paths are from the vault's top",
+        crate::map::Depth::Folders => "its folders and how many notes each holds; search or list a folder to find a note",
+    };
+    format!("\n\nMap of {name} ({how}):\n{map}")
 }
 
 /// The turn that runs a bot: its model, approval level, folder, instructions, Codex and memory vault.
@@ -79,7 +95,7 @@ pub fn bot_turn(
         model: bot.model.clone(),
         permission_mode: bot.mode,
         cwd: bot.folder.clone(),
-        system_prompt: Some(system_prompt(bot, codex.as_deref(), memory.as_deref())),
+        system_prompt: Some(system_prompt(bot, codex.as_deref(), memory.as_deref(), crate::map::Depth::Notes)),
         cli,
         isolated: true,
         approval_helper,
@@ -282,7 +298,7 @@ pub fn history(store: &Store, name: &str, limit: usize, json: bool) -> Result<()
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{claude::PermissionMode, store::NewBot};
+    use crate::{claude::PermissionMode, map::Depth, store::NewBot};
 
     #[test]
     fn the_system_prompt_names_the_bot_its_folder_and_codex() {
@@ -291,14 +307,14 @@ mod tests {
         let bot = store
             .create_bot(NewBot { name: "Scout".into(), instructions: "Find things.".into(), model: None, mode: PermissionMode::Default, codex: true })
             .unwrap();
-        let with = system_prompt(&bot, Some(Path::new("/home/moo/VaultCodex")), None);
+        let with = system_prompt(&bot, Some(Path::new("/home/moo/VaultCodex")), None, Depth::Notes);
         assert!(with.starts_with("You are Scout"));
         assert!(with.contains("Find things."));
         assert!(with.contains(&bot.folder.display().to_string()));
         assert!(with.contains("/home/moo/VaultCodex"));
-        let without = system_prompt(&bot, None, None);
+        let without = system_prompt(&bot, None, None, Depth::Notes);
         assert!(!without.contains("Codex"));
-        let remembering = system_prompt(&bot, None, Some(Path::new("/home/moo/CatbotMemory")));
+        let remembering = system_prompt(&bot, None, Some(Path::new("/home/moo/CatbotMemory")), Depth::Notes);
         assert!(remembering.contains("/home/moo/CatbotMemory") && remembering.contains("Bots/Scout.md"));
         assert!(!remembering.contains("Codex"));
     }

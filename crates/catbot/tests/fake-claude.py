@@ -95,7 +95,9 @@ message = json.loads(sys.stdin.readline())
 import os
 if os.environ.get("FAKE_CLAUDE_LOG"):
     with open(os.environ["FAKE_CLAUDE_LOG"], "a") as log:
-        log.write(json.dumps({"args": sys.argv[1:], "cwd": os.getcwd(), "apiKey": "ANTHROPIC_API_KEY" in os.environ}) + "\n")
+        filed = arg_after("--append-system-prompt-file")
+        system_file = open(filed, encoding="utf-8").read() if filed else None
+        log.write(json.dumps({"args": sys.argv[1:], "cwd": os.getcwd(), "apiKey": "ANTHROPIC_API_KEY" in os.environ, "systemFile": system_file}) + "\n")
 
 # The real CLI, asked to resume a conversation it no longer has, answers with an error result.
 if (arg_after("--resume") or "").startswith("gone"):
@@ -105,6 +107,10 @@ if (arg_after("--resume") or "").startswith("gone"):
 prompt = message["message"]["content"]
 
 system = arg_after("--append-system-prompt") or ""
+if arg_after("--append-system-prompt-file"):
+    # A long system prompt comes in a file (stage 37.9).
+    with open(arg_after("--append-system-prompt-file"), encoding="utf-8") as f:
+        system = f.read()
 if "draw pictures as SVG" in system or "Blender Python" in system:
     out({"type": "system", "subtype": "init", "session_id": session, "model": "claude-fake"})
     if "SVG" in system and "Blender" not in system:

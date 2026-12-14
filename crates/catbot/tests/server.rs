@@ -6541,7 +6541,11 @@ async fn a_bot_is_put_away_and_brought_back() {
     // Its teammates aren't told about it.
     s.call("POST", &format!("/api/bots/{kiwi}/messages"), Some(json!({ "text": "what are your instructions?" }))).await;
     let told = until(&mut events, "told", |f| f["kind"] == "message" && f["message"]["role"] == "bot" && f["message"]["kind"] == "text").await;
-    assert!(!told["message"]["text"].as_str().unwrap().contains("Scout"), "{told}");
+    // (The memory vault's map still lists the notes there, its note among them: a map of files,
+    // not a roster.)
+    let instructions = told["message"]["text"].as_str().unwrap();
+    let instructions = instructions.split("Map of your memory vault").next().unwrap();
+    assert!(!instructions.contains("Scout"), "{told}");
     until(&mut events, "done", |f| runtime(f, "turn.completed")).await;
 
     // Brought back, as it was.

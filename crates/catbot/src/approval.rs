@@ -198,7 +198,7 @@ fn answer_line(id: &str, decision: &Decision) -> String {
 
 /// A folder only this user can open, for the socket and the config. (On Windows, the user's
 /// own temp folder is already closed to other users.)
-fn private_dir() -> std::io::Result<PathBuf> {
+pub(crate) fn private_dir() -> std::io::Result<PathBuf> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::DirBuilderExt;
@@ -215,7 +215,7 @@ fn private_dir() -> std::io::Result<PathBuf> {
     }
 }
 
-fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+pub(crate) fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);

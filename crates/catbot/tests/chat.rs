@@ -166,6 +166,28 @@ async fn a_bot_kept_out_of_codex_never_sees_it() {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn a_big_codex_reaches_claude_as_a_map_in_a_file() {
+    let s = Setup::new();
+    let codex = s.dir.path().join("Codex");
+    std::fs::write(codex.join("00 Home.md"), "---\nsummary: Front door of the Codex.\n---\n# Home\n").unwrap();
+    std::fs::create_dir_all(codex.join("20 Projects")).unwrap();
+    for n in 0..200 {
+        std::fs::write(codex.join(format!("20 Projects/Project {n}.md")), format!("---\nsummary: What project {n} is and where it lives.\n---\n")).unwrap();
+    }
+    s.say("hi", false).await;
+    let start = &s.starts()[0];
+    // Too long for a command line, so it went in a file, which is gone once the turn is over.
+    assert!(arg_after(start, "--append-system-prompt").is_none());
+    let file = arg_after(start, "--append-system-prompt-file").unwrap();
+    assert!(!Path::new(file).exists());
+    let system = start["systemFile"].as_str().unwrap();
+    assert!(system.starts_with("You are Scout"));
+    assert!(system.contains("Map of Codex (every note") && system.contains("- 00 Home.md — Front door of the Codex.\n"));
+    assert!(system.contains("20 Projects/\n- Project 0.md — What project 0 is and where it lives.\n"));
+    assert!(system.contains("Map of your memory vault") && system.contains("The start of your note, Bots/Scout.md"));
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn tool_steps_are_saved_with_the_reply() {
     let s = Setup::new();
     s.say("tool", false).await;
