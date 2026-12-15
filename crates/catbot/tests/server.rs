@@ -6854,6 +6854,97 @@ async fn a_long_chat_with_a_local_model_is_summarised_to_fit_its_memory() {
     assert!(next["messages"][1]["content"].as_str().unwrap().contains("Moo is planting beans"), "{}", next["messages"][1]);
 }
 
+/// A stand-in LM Studio that answers each chat request with the next of `plan`: an HTTP status
+/// with an error, a tool call, or words. Every request is kept.
+fn planned_studio(plan: Vec<Value>, seen: std::sync::Arc<std::sync::Mutex<Vec<Value>>>) -> Router {
+    let plan = std::sync::Arc::new(std::sync::Mutex::new(std::collections::VecDeque::from(plan)));
+    Router::new()
+        .route("/v1/models", get(|| async { axum::Json(json!({ "data": [{ "id": "m" }] })) }))
+        .route("/v1/chat/completions", post(move |axum::Json(body): axum::Json<Value>| {
+            let (plan, seen) = (plan.clone(), seen.clone());
+            async move {
+                let n = { let mut seen = seen.lock().unwrap(); seen.push(body); seen.len() };
+                let next = plan.lock().unwrap().pop_front().unwrap_or(json!({ "say": "All done." }));
+                if let Some(status) = next["status"].as_u64() {
+                    let said = json!({ "error": { "message": "model runner has unexpectedly stopped" } });
+                    return Response::builder().status(status as u16).header("content-type", "application/json").body(Body::from(said.to_string())).unwrap();
+                }
+                let chunk = match next["tool"].as_str() {
+                    Some(tool) => json!({ "choices": [{ "delta": { "tool_calls": [{ "index": 0, "id": format!("call-{n}"), "function": { "name": tool, "arguments": "{\"path\":\".\"}" } }] } }] }),
+                    None => json!({ "choices": [{ "delta": { "content": next["say"] } }] }),
+                };
+                let text = format!("data: {chunk}\n\ndata: [DONE]\n\n");
+                Response::builder().header("content-type", "text/event-stream").body(Body::from(text)).unwrap()
+            }
+        }))
+}
+
+/// A bot on the stand-in LM Studio, and its chat's path and thread.
+async fn studio_bot(s: &Setup, studio: std::net::SocketAddr) -> (String, String) {
+    s.app.with_store(|store| store.set_engine_key("lmstudio", "", Some(&format!("http://{studio}/v1"))));
+    let (_, bot) = s.call("POST", "/api/bots", Some(json!({ "name": "Q" }))).await;
+    let path = format!("/api/bots/{}", bot["bot"]["id"].as_str().unwrap());
+    assert_eq!(s.call("PATCH", &path, Some(json!({ "modelSelection": { "instanceId": "lmstudio", "model": "m" } }))).await.0, 200);
+    (path, bot["bot"]["threadId"].as_str().unwrap().to_string())
+}
+
+#[tokio::test]
+async fn patience_for_ai_on_this_computer_is_a_setting_with_no_limits_at_first() {
+    let s = setup().await;
+    let (_, all) = s.call("GET", "/api/local-ai", None).await;
+    assert_eq!(all["patience"], json!({ "quiet": null, "tries": null, "quietSteps": [1, 2, 5, 10, 15, 30, 60] }));
+    assert_eq!(s.call("POST", "/api/local-ai/patience", Some(json!({ "quiet": 7, "tries": null }))).await.0, 400);
+    assert_eq!(s.call("POST", "/api/local-ai/patience", Some(json!({ "quiet": null, "tries": 0 }))).await.0, 400);
+    let (status, all) = s.call("POST", "/api/local-ai/patience", Some(json!({ "quiet": 30, "tries": 4 }))).await;
+    assert_eq!(status, 200);
+    assert_eq!((all["patience"]["quiet"].clone(), all["patience"]["tries"].clone()), (json!(30), json!(4)));
+    let set = catbot::server::local_ai::patience(&s.app);
+    assert_eq!((set.quiet, set.tries), (Some(std::time::Duration::from_secs(1800)), Some(4)));
+    let (_, all) = s.call("POST", "/api/local-ai/patience", Some(json!({ "quiet": null, "tries": null }))).await;
+    assert_eq!(all["patience"]["quiet"], Value::Null);
+}
+
+#[tokio::test]
+async fn a_model_on_this_computer_runs_until_its_done() {
+    let s = setup().await;
+    let seen: std::sync::Arc<std::sync::Mutex<Vec<Value>>> = Default::default();
+    // It fails once, calls tools for 45 rounds (past the 40 an online AI gets), stops mid-task
+    // five times (past the 3 nudges an online AI gets), then finishes.
+    let mut plan = vec![json!({ "status": 500 })];
+    plan.extend((0..45).map(|_| json!({ "tool": "list_files" })));
+    plan.extend((0..5).map(|_| json!({ "say": "Let me check one more thing." })));
+    plan.push(json!({ "say": "All done." }));
+    let studio = listen(planned_studio(plan, seen.clone())).await;
+    let mut events = s.events().await;
+    until(&mut events, "hello", |f| f["kind"] == "hello").await;
+    let (path, thread) = studio_bot(&s, studio).await;
+    s.call("POST", &format!("{path}/messages"), Some(json!({ "text": "Do the long job." }))).await;
+    let done = until(&mut events, "turn.completed", |f| runtime(f, "turn.completed")).await;
+    assert_eq!(done["event"]["ok"], true, "{done}");
+    assert_eq!(seen.lock().unwrap().len(), 1 + 45 + 5 + 1);
+    let (_, chat) = s.call("GET", &format!("/api/threads/{thread}/messages?limit=200"), None).await;
+    let notes: Vec<String> = chat["messages"].as_array().unwrap().iter().filter_map(|m| m["tool"]["name"].as_str()?.strip_prefix("notice: ").map(str::to_string)).collect();
+    assert!(notes.iter().any(|n| n.contains("answered 500") && n.ends_with("Trying again in 2 seconds (try 1).")), "{notes:?}");
+    assert!(notes.iter().any(|n| n == "It stopped mid-task, so Catbot told it to carry on (5)."), "{notes:?}");
+    let texts: Vec<&str> = chat["messages"].as_array().unwrap().iter().filter(|m| m["role"] == "assistant" || m["role"] == "bot").filter_map(|m| m["text"].as_str()).collect();
+    assert!(texts.iter().any(|t| t.contains("All done.")), "{texts:?}");
+}
+
+#[tokio::test]
+async fn a_failing_model_on_this_computer_is_tried_as_often_as_set() {
+    let s = setup().await;
+    assert_eq!(s.call("POST", "/api/local-ai/patience", Some(json!({ "quiet": null, "tries": 1 }))).await.0, 200);
+    let seen: std::sync::Arc<std::sync::Mutex<Vec<Value>>> = Default::default();
+    let studio = listen(planned_studio(vec![json!({ "status": 503 }), json!({ "status": 503 }), json!({ "status": 503 })], seen.clone())).await;
+    let mut events = s.events().await;
+    until(&mut events, "hello", |f| f["kind"] == "hello").await;
+    let (path, _) = studio_bot(&s, studio).await;
+    s.call("POST", &format!("{path}/messages"), Some(json!({ "text": "Go." }))).await;
+    // Then it gives up on the model (and Catbot's fallback AI, a stand-in Claude here, answers).
+    until(&mut events, "turn.completed", |f| runtime(f, "turn.completed")).await;
+    assert_eq!(seen.lock().unwrap().len(), 2, "the first try and one more");
+}
+
 #[tokio::test]
 async fn a_local_model_that_says_its_too_long_is_fitted_to_what_it_holds() {
     use axum::{Json, extract::State};

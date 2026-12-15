@@ -465,6 +465,8 @@ async fn run(
         && gave_up(&result)
         && trouble == Some("down")
         && let Some(engine) = engine
+        // An AI on this computer was already tried again as often as Settings says (stage 37.12).
+        && !engines::on_this_computer(engine)
     {
         save_and_send(app, thread, Role::Note, &format!("{} didn't answer, so Catbot is trying again in a few seconds.", engine.name), None);
         let waited = tokio::select! {
@@ -965,7 +967,8 @@ fn start_api(app: &Arc<App>, bot: &Bot, thread: &str, codex: Option<std::path::P
     let effort = bot.effort.clone().filter(|e| engines::effort_levels(engine, &model).is_some_and(|l| l.contains(&e.as_str())));
     // An Ollama model goes as Catbot's copy with room for a longer chat (stage 37.1).
     let room = (engine.id == "ollama").then(|| Box::pin(super::local_ai::room(app.clone(), model.clone())) as api::Room);
-    Ok(api::start(api::ApiTurn { engine, access, model, system, history, history_ids, pictures, workspace, effort }, room))
+    let patience = super::local_ai::patience(app);
+    Ok(api::start(api::ApiTurn { engine, access, model, system, history, history_ids, patience, pictures, workspace, effort }, room))
 }
 
 /// Starts a turn on an agent program: the program found on this computer, the session to carry

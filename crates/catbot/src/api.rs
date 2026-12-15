@@ -20,7 +20,8 @@ use crate::claude::{Event, Outcome, Running, Tokens};
 use crate::engines::{Access, Engine};
 use crate::tools::{self, Workspace};
 
-/// How many rounds of tool calls a turn may take before Catbot stops it.
+/// How many rounds of tool calls a turn may take before Catbot stops it. A model on this
+/// computer has no limit: it runs until it's done or the person presses Stop (stage 37.12).
 const MOST_ROUNDS: usize = 40;
 /// How many times one answer cut short (at the length limit, or by a dropped stream) is carried
 /// on, and how many times a request that failed before anything came back is tried again
@@ -32,7 +33,8 @@ const MOST_RETRIES: usize = 2;
 /// What a model whose answer was cut short is asked.
 const CARRY_ON: &str = "Your last answer was cut off. Carry on exactly where it stopped, mid-sentence if need be, without repeating \
                         anything and without saying that you're carrying on.";
-/// How many times a model that stops mid-task is asked to go on, in one turn (stage 36.30).
+/// How many times in a row a model that stops mid-task is asked to go on (stage 36.30). A model
+/// on this computer is asked as often as it takes (stage 37.12).
 const MOST_NUDGES: usize = 3;
 /// What it's asked.
 const NUDGE: &str = "You stopped without calling a tool, but the task isn't finished: your last message said what you'd do next. \
@@ -42,6 +44,22 @@ const NUDGE: &str = "You stopped without calling a tool, but the task isn't fini
 pub const STALLED: &str = "The model stopped mid-task";
 /// What stands where a picture was, for a model that reads only text.
 const NO_PICTURE: &str = "[A picture was attached here, but this model can only read text, so it was left out. Say so if it matters.]";
+
+/// How patient Catbot is with a model on this computer (stage 37.12, Moo: "let's tighten it up
+/// so that qwen can run indefinitely"). Set in Settings › AI › On this computer.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Patience {
+    /// How long it may send nothing; none: no limit.
+    pub quiet: Option<std::time::Duration>,
+    /// How many times in a row a step that failed (Ollama down, crashed or cut off) is tried
+    /// again; none: until the person presses Stop.
+    pub tries: Option<u32>,
+}
+
+/// How long to wait before trying a failed step again: 2 seconds, doubling, at most a minute.
+pub fn wait_before(attempt: u32) -> std::time::Duration {
+    std::time::Duration::from_secs((2u64 << attempt.saturating_sub(1).min(5)).min(60))
+}
 
 /// A turn on a chat API.
 pub struct ApiTurn {
@@ -56,6 +74,9 @@ pub struct ApiTurn {
     /// The stored message each line of `history` came from, where it came from one: what a
     /// summary covers is kept by these (stage 37.10).
     pub history_ids: Vec<Option<i64>>,
+    /// How long a model on this computer may go quiet, and how often a failed step is tried
+    /// again (stage 37.12). Online AIs keep Catbot's own limits.
+    pub patience: Patience,
     /// Pictures attached to the person's newest message: (type, bytes), shown to the model.
     pub pictures: Vec<(String, Vec<u8>)>,
     pub workspace: Workspace,
@@ -152,11 +173,13 @@ async fn converse(turn: &ApiTurn, tx: &mpsc::Sender<Event>, answers: &Answerer, 
     if turn.model.trim().is_empty() {
         return Err(format!("Pick a model for this bot: {} has no default one.", turn.engine.name));
     }
-    // An AI on this computer may be slow to say anything: it gets longer (stage 37.11).
+    // An AI on this computer may be slow to say anything: it waits as long as the person set
+    // (stage 37.11, 37.12).
     let client = match crate::engines::on_this_computer(turn.engine) {
-        true => crate::http::local_stream_client(),
-        false => crate::http::stream_client(),
+        true => crate::http::local_stream_client(turn.patience.quiet),
+        false => crate::http::stream_client().clone(),
     };
+    let client = &client;
     let mut messages = vec![json!({ "role": "system", "content": turn.system })];
     for (person, text) in &turn.history {
         messages.push(json!({ "role": if *person { "user" } else { "assistant" }, "content": text }));
@@ -187,7 +210,14 @@ async fn converse(turn: &ApiTurn, tx: &mpsc::Sender<Event>, answers: &Answerer, 
     let mut carried = String::new();
     let mut continues = 0;
     let mut nudges = 0;
-    for _ in 0..MOST_ROUNDS {
+    // Steps that failed in a row, for a model on this computer (stage 37.12).
+    let mut failed: u32 = 0;
+    let mut rounds = 0;
+    loop {
+        if !local && rounds >= MOST_ROUNDS {
+            return Err(format!("The bot took more than {MOST_ROUNDS} rounds of tool calls, so Catbot stopped it here."));
+        }
+        rounds += 1;
         // Providers can reject either option first. Each rejection removes one
         // option for the remainder of the turn, so at most two retries are needed.
         let mut retries = 0;
@@ -214,20 +244,30 @@ async fn converse(turn: &ApiTurn, tx: &mpsc::Sender<Event>, answers: &Answerer, 
                 // A model that reads only text: the pictures give way to a note (MausBot 0.1.186).
                 Err(Failure::NoPictures) if leave_out_pictures(&mut messages) => {}
                 // Nothing came back yet: the same again, after a moment.
-                Err(Failure::Cut { partial, .. }) if partial.text.trim().is_empty() && retries < MOST_RETRIES => {
+                Err(Failure::Cut { partial, .. }) if !local && partial.text.trim().is_empty() && retries < MOST_RETRIES => {
                     retries += 1;
                     tokio::time::sleep(std::time::Duration::from_millis(800 * retries as u64)).await;
                 }
                 // Some of the answer came: kept, and carried on below. Its tool calls may be
                 // cut too, so they're left.
-                Err(Failure::Cut { partial, .. }) if continues < MOST_CONTINUES => {
+                Err(Failure::Cut { partial, .. }) if !partial.text.trim().is_empty() && (local || continues < MOST_CONTINUES) => {
                     break Round { text: partial.text, calls: Vec::new(), usage: partial.usage, finish: Some("cut".into()) };
+                }
+                // A model on this computer that failed (Ollama down, crashed, cut off): tried
+                // again, waiting longer each time, as often as the person set, or until Stop.
+                Err(failure @ (Failure::Down(_) | Failure::Cut { .. })) if local && turn.patience.tries.is_none_or(|most| failed < most) => {
+                    failed += 1;
+                    let wait = wait_before(failed);
+                    let of = turn.patience.tries.map(|most| format!(" of {most}")).unwrap_or_default();
+                    let _ = tx.send(Event::Notice { text: format!("{failure} Trying again in {} seconds (try {failed}{of}).", wait.as_secs()) }).await;
+                    tokio::time::sleep(wait).await;
                 }
                 result => break result.map_err(|failure| failure.to_string())?,
             }
         };
+        failed = 0;
         // Cut short with no tools to call: kept, and the model asked to carry on.
-        if round.calls.is_empty() && matches!(round.finish.as_deref(), Some("length" | "cut")) && continues < MOST_CONTINUES {
+        if round.calls.is_empty() && matches!(round.finish.as_deref(), Some("length" | "cut")) && (local || continues < MOST_CONTINUES) {
             continues += 1;
             if !carried.is_empty() {
                 // The last ask to carry on, and the part it answered, make way for the whole.
@@ -268,9 +308,10 @@ async fn converse(turn: &ApiTurn, tx: &mpsc::Sender<Event>, answers: &Answerer, 
             // it stops the turn?"). It's told to go on, a few times; then the turn stops with
             // Continue under it.
             if use_tools && stalled(&round.text) {
-                if nudges < MOST_NUDGES {
+                if local || nudges < MOST_NUDGES {
                     nudges += 1;
-                    let _ = tx.send(Event::Notice { text: format!("It stopped mid-task, so Catbot told it to carry on ({nudges} of {MOST_NUDGES}).") }).await;
+                    let count = if local { format!("{nudges}") } else { format!("{nudges} of {MOST_NUDGES}") };
+                    let _ = tx.send(Event::Notice { text: format!("It stopped mid-task, so Catbot told it to carry on ({count}).") }).await;
                     messages.push(said);
                     messages.push(json!({ "role": "user", "content": NUDGE }));
                     continue;
@@ -279,6 +320,8 @@ async fn converse(turn: &ApiTurn, tx: &mpsc::Sender<Event>, answers: &Answerer, 
             }
             return Ok(reply);
         }
+        // It called a tool: the nudges in a row start again.
+        nudges = 0;
         said["tool_calls"] = Value::Array(
             round.calls.iter().map(|c| json!({ "id": c.id, "type": "function", "function": { "name": c.name, "arguments": c.arguments } })).collect(),
         );
@@ -288,7 +331,6 @@ async fn converse(turn: &ApiTurn, tx: &mpsc::Sender<Event>, answers: &Answerer, 
             messages.push(json!({ "role": "tool", "tool_call_id": call.id, "content": output }));
         }
     }
-    Err(format!("The bot took more than {MOST_ROUNDS} rounds of tool calls, so Catbot stopped it here."))
 }
 
 /// Where a local model's request stands against its memory (stage 37.10).
@@ -385,7 +427,7 @@ async fn complete(client: &reqwest::Client, turn: &ApiTurn, messages: &[Value]) 
     if let Some(key) = &turn.access.key {
         request = request.bearer_auth(key);
     }
-    let response = request.send().await.map_err(|e| reach_error(turn.engine, &turn.access.url, &e))?;
+    let response = request.send().await.map_err(|e| reach_error(turn.engine, &turn.access.url, &e, turn.patience.quiet))?;
     let status = response.status();
     let text = response.text().await.map_err(|e| e.to_string())?;
     if !status.is_success() {
@@ -532,6 +574,9 @@ enum Failure {
     /// The answer stopped partway (the stream broke, or ended without saying it was done), with
     /// what came before it.
     Cut { partial: Round, why: String },
+    /// Not reached, or it failed on its side (5xx): a model on this computer is tried again
+    /// (stage 37.12).
+    Down(String),
     /// The request is longer than the model holds, with how much it holds if the API said
     /// (stage 37.10), and the words to show if it can't be fitted.
     TooLong { holds: Option<u64>, why: String },
@@ -546,6 +591,7 @@ impl std::fmt::Display for Failure {
             Failure::NoPictures => f.write_str("This model can't look at pictures."),
             Failure::Cut { why, .. } => f.write_str(why),
             Failure::TooLong { why, .. } => f.write_str(why),
+            Failure::Down(why) => f.write_str(why),
             Failure::Other(text) => f.write_str(text),
         }
     }
@@ -581,7 +627,7 @@ async fn ask(client: &reqwest::Client, turn: &ApiTurn, messages: &[Value], with_
     if let Some(key) = &turn.access.key {
         request = request.bearer_auth(key);
     }
-    let response = request.send().await.map_err(|e| Failure::Other(reach_error(turn.engine, &turn.access.url, &e)))?;
+    let response = request.send().await.map_err(|e| Failure::Down(reach_error(turn.engine, &turn.access.url, &e, turn.patience.quiet)))?;
     let status = response.status();
     if !status.is_success() {
         let text = response.text().await.unwrap_or_default();
@@ -607,6 +653,7 @@ async fn ask(client: &reqwest::Client, turn: &ApiTurn, messages: &[Value], with_
             401 | 403 => format!("{} turned the key away ({status}): {said} Check the key in the bot's settings.", turn.engine.name),
             404 => format!("{} doesn't know the model {} ({said}). Pick another in the bot's settings.", turn.engine.name, turn.model),
             429 => format!("{} says to slow down or that the account is out of credit: {said}", turn.engine.name),
+            500..=599 => return Err(Failure::Down(format!("{} answered {status}: {said}", turn.engine.name))),
             _ => format!("{} answered {status}: {said}", turn.engine.name),
         }));
     }
@@ -622,7 +669,7 @@ async fn ask(client: &reqwest::Client, turn: &ApiTurn, messages: &[Value], with_
     while let Some(chunk) = stream.next().await {
         let chunk = match chunk {
             Ok(chunk) => chunk,
-            Err(e) if e.is_timeout() => return Err(stopped(round, calls, went_quiet(turn.engine, true))),
+            Err(e) if e.is_timeout() => return Err(stopped(round, calls, went_quiet(turn.engine, true, turn.patience.quiet))),
             Err(e) => return Err(stopped(round, calls, format!("{} stopped answering partway: {e}", turn.engine.name))),
         };
         for line in lines.push(&chunk) {
@@ -723,9 +770,9 @@ async fn apply_line(line: &str, round: &mut Round, calls: &mut BTreeMap<u64, Cal
     Ok(false)
 }
 
-fn reach_error(engine: &Engine, url: &str, err: &reqwest::Error) -> String {
+fn reach_error(engine: &Engine, url: &str, err: &reqwest::Error, quiet: Option<std::time::Duration>) -> String {
     if err.is_timeout() && !err.is_connect() {
-        return went_quiet(engine, false);
+        return went_quiet(engine, false, quiet);
     }
     if engine.needs_key {
         format!("Couldn't reach {} at {url}: {err}", engine.name)
@@ -735,9 +782,12 @@ fn reach_error(engine: &Engine, url: &str, err: &reqwest::Error) -> String {
 }
 
 /// Why a turn stopped when the AI sent nothing for too long: reached, but quiet (stage 37.11).
-fn went_quiet(engine: &Engine, partway: bool) -> String {
+fn went_quiet(engine: &Engine, partway: bool, local_quiet: Option<std::time::Duration>) -> String {
     let local = crate::engines::on_this_computer(engine);
-    let quiet = if local { crate::http::LOCAL_QUIET } else { crate::http::QUIET };
+    let quiet = match local {
+        true => local_quiet.unwrap_or(crate::http::QUIET),
+        false => crate::http::QUIET,
+    };
     let how_long = match quiet.as_secs() {
         s if s >= 120 => format!("{} minutes", s / 60),
         s => format!("{s} seconds"),
@@ -782,11 +832,17 @@ mod tests {
     #[test]
     fn going_quiet_is_told_apart_from_not_running() {
         let ollama = crate::engines::find("ollama").unwrap();
-        let said = went_quiet(ollama, true);
+        let said = went_quiet(ollama, true, Some(std::time::Duration::from_secs(600)));
         assert!(said.starts_with("Ollama (this computer) went quiet for 10 minutes partway through its answer"), "{said}");
         assert!(said.contains("smaller pieces") && !said.contains("Is it running"));
         let openai = crate::engines::find("openai").unwrap();
-        assert!(went_quiet(openai, false).contains("went quiet for 90 seconds before it started answering"));
+        assert!(went_quiet(openai, false, None).contains("went quiet for 90 seconds before it started answering"));
+    }
+
+    #[test]
+    fn a_failed_step_waits_longer_each_time_up_to_a_minute() {
+        let waits: Vec<u64> = (1..=8).map(|n| wait_before(n).as_secs()).collect();
+        assert_eq!(waits, [2, 4, 8, 16, 32, 60, 60, 60]);
     }
 
     #[test]

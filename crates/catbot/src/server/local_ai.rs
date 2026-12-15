@@ -17,8 +17,16 @@
 //! - `POST /api/local-ai/ollama/remove {model}`: removes one.
 //! - `POST /api/local-ai/ollama/room {size}`: how many tokens of chat each model holds; `null`
 //!   is Auto.
+//! - `POST /api/local-ai/patience {quiet, tries}`: how many minutes a model may send nothing, and
+//!   how many times in a row a failed step is tried again; `null` is no limit (stage 37.12).
 //!
 //! The rest of the time an engine on this computer is like any other (`engines.rs`).
+//!
+//! **Running until it's done (stage 37.12).** Moo (2026-12-14): "I'm not happy with how often qwen
+//! stops in catbot, let's tighten it up so that qwen can run indefinitely." A model on this
+//! computer has no limit on rounds of tool calls, is nudged as often as it stops mid-task, waits
+//! as long as Settings says when it sends nothing (a slider, no limit by default), and a step
+//! that fails is tried again as often as Settings says (a number, until Stop by default).
 //!
 //! **Room for a longer chat (stage 37.1).** On a graphics card under 24 GB, Ollama gives a model
 //! only 4096 tokens unless asked, and the OpenAI-style address Catbot talks to can't ask. A
@@ -459,6 +467,20 @@ pub fn auto_room(bytes: u64, facts: Facts, gpu: Option<f64>) -> u64 {
 }
 
 /// The size chosen in Settings, or `None` for Auto.
+/// Where the patience setting is kept: `{quiet: minutes|null, tries: n|null}`.
+const PATIENCE: &str = "local_patience";
+/// The slider's stops, in minutes; past the last is no limit.
+pub const QUIET_STEPS: [u64; 7] = [1, 2, 5, 10, 15, 30, 60];
+
+/// How patient Catbot is with a model on this computer, as set; no limits by default.
+pub fn patience(app: &App) -> crate::api::Patience {
+    let set = app.with_store(|store| store.setting(PATIENCE)).flatten().unwrap_or(Value::Null);
+    crate::api::Patience {
+        quiet: set["quiet"].as_u64().filter(|m| *m > 0).map(|m| Duration::from_secs(m * 60)),
+        tries: set["tries"].as_u64().filter(|n| *n > 0).map(|n| n.min(u32::MAX as u64) as u32),
+    }
+}
+
 fn chosen_size(app: &App) -> Option<u64> {
     app.with_store(|store| store.setting(ROOM)).flatten().and_then(|v| v.as_u64())
 }
@@ -611,6 +633,11 @@ async fn shown(app: &App) -> Value {
         "lmstudio": one("lmstudio", lmstudio),
         "memory": { "gpu": gpu, "ram": ram },
         "room": { "size": setting, "sizes": SIZES },
+        "patience": {
+            "quiet": patience(app).quiet.map(|q| q.as_secs() / 60),
+            "tries": patience(app).tries,
+            "quietSteps": QUIET_STEPS,
+        },
         "suggested": SUGGESTED.iter().map(|(name, about, need)| json!({
             "name": name, "about": about, "needs": need, "fit": fit(*need, gpu, ram),
             "have": have.iter().any(|h| h == name),
@@ -628,7 +655,7 @@ pub async fn route(app: &Arc<App>, method: &axum::http::Method, rest: &[&str], q
     use axum::http::Method;
     match (method, rest) {
         (&Method::GET, []) => Ok((StatusCode::OK, shown(app).await)),
-        (_, [_, "start" | "use"] | ["ollama", "pull" | "remove" | "room"]) if !at_home => Err((StatusCode::FORBIDDEN, "AI on this computer is managed at home".into())),
+        (_, [_, "start" | "use"] | ["ollama", "pull" | "remove" | "room"] | ["patience"]) if !at_home => Err((StatusCode::FORBIDDEN, "AI on this computer is managed at home".into())),
         (&Method::POST, [id, "use"]) => {
             engine(id)?;
             add(app, id)?;
@@ -691,6 +718,19 @@ pub async fn route(app: &Arc<App>, method: &axum::http::Method, rest: &[&str], q
                 },
             };
             app.try_store(|store| store.set_setting(ROOM, &size)).map_err(fail)?;
+            app.hub.send(json!({ "kind": "local-ai" }));
+            Ok((StatusCode::OK, shown(app).await))
+        }
+        (&Method::POST, ["patience"]) => {
+            let minutes = match &body["quiet"] {
+                Value::Null => None,
+                n => Some(n.as_u64().filter(|m| QUIET_STEPS.contains(m)).ok_or_else(|| bad("quiet is null (no limit) or one of 1, 2, 5, 10, 15, 30, 60 minutes"))?),
+            };
+            let tries = match &body["tries"] {
+                Value::Null => None,
+                n => Some(n.as_u64().filter(|n| (1..=1000).contains(n)).ok_or_else(|| bad("tries is null (until Stop) or 1 to 1000"))?),
+            };
+            app.try_store(|store| store.set_setting(PATIENCE, &json!({ "quiet": minutes, "tries": tries }))).map_err(fail)?;
             app.hub.send(json!({ "kind": "local-ai" }));
             Ok((StatusCode::OK, shown(app).await))
         }
