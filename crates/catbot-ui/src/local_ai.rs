@@ -97,7 +97,98 @@ pub fn OnThisComputer() -> Element {
                 p { class: "px-4 pt-2 text-[12px] leading-relaxed text-ink-tertiary",
                     "AI on this computer is free and private: nothing leaves your PC. It's slower and less capable than the online AIs."
                 }
+                Patience { quiet: all["patience"]["quiet"].as_u64(), tries: all["patience"]["tries"].as_u64(),
+                    steps: all["patience"]["quietSteps"].as_array().into_iter().flatten().filter_map(Value::as_u64).collect::<Vec<u64>>() }
             },
+        }
+    }
+}
+
+/// The slider's words for a stop: minutes, or no limit past the last.
+pub fn quiet_words(steps: &[u64], at: usize) -> String {
+    match steps.get(at) {
+        Some(1) => "1 minute".into(),
+        Some(m) if *m >= 60 && m % 60 == 0 => format!("{} hour{}", m / 60, if *m == 60 { "" } else { "s" }),
+        Some(m) => format!("{m} minutes"),
+        None => "No limit".into(),
+    }
+}
+
+/// How patient Catbot is with a model on this computer (stage 37.12): how long it may send
+/// nothing (a slider; past the last stop, no limit), and how many times in a row a step that
+/// failed is tried again (a number; empty, until Stop). Both start with no limit.
+#[component]
+fn Patience(quiet: Option<u64>, tries: Option<u64>, steps: Vec<u64>) -> Element {
+    let mut problem = use_signal(|| None::<String>);
+    let mut showing = use_signal(|| None::<usize>);
+    if steps.is_empty() {
+        return rsx! {};
+    }
+    // The slider: one stop per step, and one more for no limit.
+    let at = quiet.and_then(|m| steps.iter().position(|s| *s == m)).unwrap_or(steps.len());
+    let shown = quiet_words(&steps, showing().unwrap_or(at));
+    let mut save = move |quiet: Option<u64>, tries: Option<u64>| {
+        problem.set(None);
+        spawn(async move {
+            if let Err(err) = api::post("/api/local-ai/patience", &json!({ "quiet": quiet, "tries": tries })).await {
+                problem.set(Some(err));
+            }
+        });
+    };
+    let picked = steps.clone();
+    let typed_tries = tries.map(|n| n.to_string()).unwrap_or_default();
+    rsx! {
+        div { class: "{CARD} mx-4 mt-3 px-4 py-3", "data-local-patience": true,
+            h4 { class: "text-[13px] font-semibold text-ink", "Patience" }
+            p { class: "text-[12px] text-ink-tertiary", "For bots on Ollama and LM Studio. They run until the task is done or you press Stop: no limit on steps, and they're told to carry on each time they stop partway." }
+            div { class: "mt-2 flex items-center gap-3",
+                span { class: "min-w-0 flex-1 text-[13px] text-ink", "Wait for a reply" }
+                span { "data-patience-quiet": "{shown}", class: "text-[13px] font-medium text-ink", "{shown}" }
+            }
+            input {
+                r#type: "range",
+                "aria-label": "Wait for a reply",
+                min: "0",
+                max: "{steps.len()}",
+                step: "1",
+                value: "{showing().unwrap_or(at)}",
+                class: "w-full accent-accent",
+                oninput: move |e| showing.set(e.value().parse().ok()),
+                onchange: move |e| {
+                    if let Ok(i) = e.value().parse::<usize>() {
+                        save(picked.get(i).copied(), tries);
+                    }
+                    showing.set(None);
+                },
+            }
+            p { class: "text-[12px] text-ink-tertiary", "How long a model may send nothing before Catbot stops waiting. A big model can think, or write a long file, for minutes in silence." }
+            div { class: "mt-3 flex items-center gap-3",
+                span { class: "min-w-0 flex-1 text-[13px] text-ink", "Tries when it fails" }
+                input {
+                    key: "tries-{typed_tries}",
+                    r#type: "number",
+                    min: 1,
+                    max: 1000,
+                    placeholder: "Until Stop",
+                    "aria-label": "Tries when it fails",
+                    "data-patience-tries": true,
+                    initial_value: "{typed_tries}",
+                    class: "w-28 rounded-lg bg-inset px-2 py-1 text-right text-[13px] text-ink focus:outline-none focus:ring-1 focus:ring-accent",
+                    onchange: move |e| {
+                        let value = e.value();
+                        let wanted = value.trim().parse::<u64>().ok().filter(|n| (1..=1000).contains(n));
+                        if value.trim().is_empty() || wanted.is_some() {
+                            save(quiet, wanted);
+                        } else {
+                            problem.set(Some("Tries is a number from 1 to 1000, or empty for until you press Stop.".into()));
+                        }
+                    },
+                }
+            }
+            p { class: "text-[12px] text-ink-tertiary", "When Ollama or LM Studio fails partway (it crashed, ran out of memory, or dropped the connection), Catbot tries the step again, waiting a little longer each time, up to a minute. Empty: until you press Stop." }
+            if let Some(err) = problem() {
+                p { role: "alert", class: "mt-1 text-[12px] text-danger", "{err}" }
+            }
         }
     }
 }
@@ -465,6 +556,13 @@ pub fn NewBotLocal(chosen: Signal<Option<(String, String)>>) -> Element {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_wait_reads_in_minutes_hours_or_no_limit() {
+        let steps = [1, 2, 5, 10, 15, 30, 60];
+        let words: Vec<String> = (0..=7).map(|i| quiet_words(&steps, i)).collect();
+        assert_eq!(words, ["1 minute", "2 minutes", "5 minutes", "10 minutes", "15 minutes", "30 minutes", "1 hour", "No limit"]);
+    }
 
     #[test]
     fn token_counts_are_short() {
