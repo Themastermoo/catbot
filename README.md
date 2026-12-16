@@ -26,13 +26,11 @@ home Linux box runs the agents (`claude`, `codex`), and any paired device
 
 ## Plan
 
-- **Look:** the React interface from
-  [OpenMausBot](https://github.com/milind-soni/OpenMausBot) (Apache 2.0), served
-  unchanged by the Rust server.
-- **Server:** written in Rust (tokio, axum, SQLite), speaking the same protocol
-  the interface expects.
-- **Migration:** route by route. Routes the Rust server doesn't handle yet are
-  passed through to the original Node server, which shrinks to nothing.
+- **Look:** Catbot's own interface, written in Rust with Dioxus
+  (`crates/catbot-ui`): one app for the browser, the desktop and the Android
+  phone, served by the Rust server.
+- **Server:** written in Rust (tokio, axum, SQLite). It runs the bots and answers
+  every route the interface uses.
 - **Access:** Tailscale only, never a forwarded port. Every device pairs with a
   one-time code and can be revoked. Bots run as their own Linux user.
 
