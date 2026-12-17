@@ -33,6 +33,9 @@
 //!   window top it may turn round and let itself down over the side to hang, then drop or come
 //!   back up; or run and jump to the next window top across a gap (`across`). When the window it
 //!   stands on moves it rides along, legs wide and wobbling (`Act::Ride`).
+//! - **Stage 38.5** (KDE Plasma): the desktop's icons are small places to stand (`pet_icons`). A
+//!   pet jumps up onto one, paws at it, sits or loafs there, jumps from icon to icon, and hops
+//!   down again. Icons under a window aren't there for it.
 //!
 //! One program holds every pet, each its own window; sending the last one home ends it.
 
@@ -313,6 +316,8 @@ const WALL_HOP: f64 = 240.0;
 /// side may be (CSS pixels).
 const GAP: (f64, f64) = (12.0, 300.0);
 const GAP_RISE: f64 = 130.0;
+/// How far a pet jumps from one desktop icon to another (CSS pixels).
+const ICON_HOP: f64 = 300.0;
 /// How long a run of the zoomies is at most (CSS pixels), and how long a pet wobbles on after
 /// the window under it stops (seconds).
 const ZOOM: f64 = 420.0;
@@ -383,7 +388,7 @@ fn along(from: (i32, i32), to: (i32, i32), t: f64) -> (i32, i32) {
 /// The side of a window a pet on `p` meets when it walks off that way: the window's own side
 /// (not where another window covers its top), with a drop under it.
 fn side_of(surfaces: &[crate::pet_tops::Surface], p: &Perch, going_left: bool, drop: i32) -> Option<Wall> {
-    let s = surfaces.iter().find(|s| s.id == p.id && s.left == p.left && s.right == p.right)?;
+    let s = surfaces.iter().find(|s| !is_icon(&s.id) && s.id == p.id && s.left == p.left && s.right == p.right)?;
     let own = if going_left { s.left == s.whole.0 } else { s.right == s.whole.1 };
     (own && s.bottom - s.y >= drop).then(|| Wall { id: s.id.clone(), edge: if going_left { s.left } else { s.right }, top: s.y, bottom: s.bottom, left_side: going_left })
 }
@@ -394,7 +399,7 @@ fn side_of(surfaces: &[crate::pet_tops::Surface], p: &Perch, going_left: bool, d
 fn wall_near(surfaces: &[crate::pet_tops::Surface], x: i32, feet: i32, reach: i32, (least, most): (i32, i32), hop: i32, roll: f64) -> Option<Wall> {
     let mut walls = Vec::new();
     for s in surfaces {
-        if feet - s.y < least || feet - s.y > most || s.bottom < feet - hop {
+        if is_icon(&s.id) || feet - s.y < least || feet - s.y > most || s.bottom < feet - hop {
             continue;
         }
         for (edge, own, left_side) in [(s.left, s.left == s.whole.0, true), (s.right, s.right == s.whole.1, false)] {
@@ -413,11 +418,41 @@ fn wall_near(surfaces: &[crate::pet_tops::Surface], x: i32, feet: i32, reach: i3
 fn across(surfaces: &[crate::pet_tops::Surface], p: &Perch, going_left: bool, gap: (i32, i32), rise: i32, half: i32) -> Option<Perch> {
     surfaces
         .iter()
-        .filter(|s| (s.y - p.feet).abs() <= rise && s.right - s.left >= half * 2 + 10)
+        .filter(|s| !is_icon(&s.id) && (s.y - p.feet).abs() <= rise && s.right - s.left >= half * 2 + 10)
         .map(|s| (if going_left { p.left - s.right } else { s.left - p.right }, s))
         .filter(|(g, _)| *g >= gap.0 && *g <= gap.1)
         .min_by_key(|(g, _)| *g)
         .map(|(_, s)| Perch { id: s.id.clone(), left: s.left, right: s.right, feet: s.y })
+}
+
+use crate::pet_tops::is_icon;
+
+/// A desktop icon to jump onto (stage 38.5), for a pet whose middle is at `x` with its feet at
+/// `feet`. From an icon (`on`), another within `hop` of it, any way; from the floor or a window
+/// top, one higher up, within `reach` across and twice that up. Picked by `roll` (0..1).
+fn icon_near(surfaces: &[crate::pet_tops::Surface], on: Option<&Perch>, x: i32, feet: i32, reach: i32, hop: i32, roll: f64) -> Option<Perch> {
+    let from_icon = on.is_some_and(|p| is_icon(&p.id));
+    let near: Vec<&crate::pet_tops::Surface> = surfaces
+        .iter()
+        .filter(|s| is_icon(&s.id) && on.is_none_or(|p| p.id != s.id))
+        .filter(|s| {
+            let (across, up) = (((s.left + s.right) / 2 - x).abs(), feet - s.y);
+            if from_icon { across <= hop && up.abs() <= hop } else { across <= reach && up >= 30 && up <= reach * 2 }
+        })
+        .collect();
+    let s = near.get(((near.len() as f64 * roll) as usize).min(near.len().saturating_sub(1)))?;
+    Some(Perch { id: s.id.clone(), left: s.left, right: s.right, feet: s.y })
+}
+
+/// The screens, for finding the desktop's icons on them.
+#[cfg(target_os = "linux")]
+fn screens(desktop: &dioxus::desktop::DesktopContext) -> Vec<crate::pet_icons::Screen> {
+    let main = desktop.window.primary_monitor().map(|m| (m.position().x, m.position().y));
+    desktop
+        .window
+        .available_monitors()
+        .map(|m| crate::pet_icons::Screen { x: m.position().x, y: m.position().y, w: m.size().width as i32, h: m.size().height as i32, primary: main == Some((m.position().x, m.position().y)) })
+        .collect()
 }
 
 /// Where a run of the zoomies ends: `far` on from `x` the way it faces, or the end of its floor
@@ -568,7 +603,7 @@ fn below(surfaces: &[crate::pet_tops::Surface], x: i32, feet: i32) -> Option<Per
 fn leap_to(surfaces: &[crate::pet_tops::Surface], x: i32, feet: i32, reach: i32, half: i32, roll: f64) -> Option<(i32, Perch)> {
     let near: Vec<&crate::pet_tops::Surface> = surfaces
         .iter()
-        .filter(|s| s.right - s.left >= half * 2 + 10 && s.y < feet - 40 && feet - s.y < reach * 2 && (x.clamp(s.left + half, s.right - half) - x).abs() <= reach)
+        .filter(|s| !is_icon(&s.id) && s.right - s.left >= half * 2 + 10 && s.y < feet - 40 && feet - s.y < reach * 2 && (x.clamp(s.left + half, s.right - half) - x).abs() <= reach)
         .collect();
     let s = near.get(((near.len() as f64) * roll) as usize % near.len().max(1))?;
     let land = x.clamp(s.left + half, s.right - half);
@@ -839,6 +874,9 @@ fn Pet(pet: PetInfo, index: usize) -> Element {
                     // (more often on a window or its side, to keep up with it when it moves)
                     looked = if perch.is_some() || wall.is_some() { 0.1 } else { 0.5 };
                     surfaces = crate::pet_tops::surfaces(span(&desktop));
+                    // The desktop's icons too (stage 38.5; KDE Plasma): small places to stand.
+                    #[cfg(target_os = "linux")]
+                    surfaces.extend(crate::pet_icons::shown(&screens(&desktop), span(&desktop)));
                 }
                 if !matches!(now, Act::Run | Act::Leap | Act::Climb | Act::Hang | Act::PullUp | Act::LetDown) {
                     wall = None;
@@ -961,6 +999,8 @@ fn Pet(pet: PetInfo, index: usize) -> Element {
                     Some(p) => (p.left, p.right, p.feet - h),
                     None => (left, right, ground),
                 };
+                // On a desktop icon there is no room to walk: it sits, plays and jumps about.
+                let on_icon = perch.as_ref().is_some_and(|p| is_icon(&p.id));
                 // Zoomies asked for (or come over it): off it goes, the way it faces if there is
                 // room that way.
                 if zoomies > 0 && matches!(now, Act::Walk | Act::Idle | Act::Sit | Act::Sleep | Act::Loaf) {
@@ -1050,6 +1090,11 @@ fn Pet(pet: PetInfo, index: usize) -> Element {
                         };
                         if left <= 0.0 {
                             motion = None;
+                            // Landed on a desktop icon: often a paw at it.
+                            if on_icon && chance(&mut seed) < 0.5 {
+                                flourish.set(Some(("paw", std::time::Instant::now() + Duration::from_secs_f64(play_seconds(dog, "paw")))));
+                                left_for = play_seconds(dog, "paw") + 1.0 + chance(&mut seed) * 3.0;
+                            }
                             act.set(Act::Idle);
                         } else {
                             motion = Some(Motion::Land(left));
@@ -1282,6 +1327,10 @@ fn Pet(pet: PetInfo, index: usize) -> Element {
                     }
                 }
                 left_for -= dt;
+                if now == Act::Walk && !busy && on_icon {
+                    act.set(Act::Idle);
+                    continue;
+                }
                 if now == Act::Walk && !busy {
                     walked += WALK * scale * dt;
                     let step = walked.floor() as i32;
@@ -1360,10 +1409,31 @@ fn Pet(pet: PetInfo, index: usize) -> Element {
                             continue;
                         }
                     }
+                    // Desktop icons (stage 38.5): from one to the next, or up onto one from the
+                    // floor or a window; and now and then down off them.
+                    if (on_icon && roll < 0.42 || !on_icon && (0.30..0.38).contains(&roll))
+                        && now != Act::Sleep
+                        && let Some(onto) = icon_near(&surfaces, perch.as_ref(), at.x + w / 2, at.y + h, (420.0 * scale) as i32, (ICON_HOP * scale) as i32, chance(&mut seed))
+                    {
+                        let to = (onto.left + onto.right) / 2 - w / 2;
+                        facing_left.set(to < at.x);
+                        motion = Some(Motion::Leap((at.x, at.y), (to, onto.feet - h), 0.0));
+                        act.set(Act::Leap);
+                        perch = Some(onto);
+                        left_for = 3.0 + chance(&mut seed) * 5.0;
+                        continue;
+                    }
+                    if on_icon && roll < 0.52 {
+                        perch = None;
+                        motion = Some(Motion::Fall(0.0));
+                        act.set(Act::Fall);
+                        continue;
+                    }
                     // Up a window's side (stage 38.4): a run to it, the climb, a moment hanging
                     // from the top, and over.
                     if (0.15..0.27).contains(&roll)
                         && now != Act::Sleep
+                        && !on_icon
                         && let Some(g) = grips
                         && let Some(wl) = wall_near(&surfaces, at.x + w / 2, at.y + h, (WALL_REACH * scale) as i32, ((CLIMB_LEAST * scale) as i32, (CLIMB_MOST * scale) as i32), (WALL_HOP * scale) as i32, chance(&mut seed))
                     {
@@ -1401,6 +1471,7 @@ fn Pet(pet: PetInfo, index: usize) -> Element {
                         _ if roll < 0.95 => Act::Sit,
                         _ => Act::Sleep,
                     };
+                    let next = if on_icon && next == Act::Walk { Act::Sit } else { next };
                     // A yawn before a nap; on waking, a long stretch and a yawn.
                     if next == Act::Sleep && now != Act::Sleep {
                         flourish.set(Some(("yawn", std::time::Instant::now() + Duration::from_secs_f64(play_seconds(dog, "yawn")))));
@@ -1826,6 +1897,22 @@ mod tests {
         assert_eq!(across(&tops, &on_a, false, (12, 200), 130, 52), None, "too wide");
         assert_eq!(across(&tops, &on_a, false, (12, 300), 10, 52), None, "too much higher");
         assert_eq!(across(&tops, &on_a, true, (12, 300), 130, 52), None);
+
+        // Desktop icons (stage 38.5): small places, not windows. From the ground a pet jumps up
+        // onto one in reach; from an icon, to one near it, up or down; never onto its own.
+        let mut with_icons = tops.clone();
+        with_icons.extend([Surface::of("icon:0:a.desktop", 4, 108, 264, 328), Surface::of("icon:0:b.desktop", 116, 220, 264, 328), Surface::of("icon:0:far.desktop", 1796, 1900, 8, 72)]);
+        assert!(is_icon("icon:0:a.desktop") && !is_icon("a"));
+        let up = icon_near(&with_icons, None, 150, 1000, 420, 300, 0.0).unwrap();
+        assert_eq!((up.id.as_str(), up.feet), ("icon:0:a.desktop", 264));
+        let on_a = Perch { id: "icon:0:a.desktop".into(), left: 4, right: 108, feet: 264 };
+        assert_eq!(icon_near(&with_icons, Some(&on_a), 56, 264, 420, 300, 0.99).unwrap().id, "icon:0:b.desktop");
+        assert_eq!(icon_near(&tops, None, 150, 1000, 420, 300, 0.0), None, "no icons, nothing to jump onto");
+        // An icon is no wall to climb, no side to hang from, and no window top to leap or jump to.
+        assert_eq!(wall_near(&with_icons, 56, 400, 520, (70, 560), 240, 0.0), None);
+        assert_eq!(side_of(&with_icons, &on_a, true, 10), None);
+        assert_eq!(across(&with_icons, &Perch { id: "x".into(), left: -200, right: -10, feet: 264 }, false, (12, 300), 130, 40), None);
+        assert_eq!(leap_to(&with_icons[3..], 56, 700, 420, 40, 0.0), None);
 
         // Zoomies run on the way it faces, to the end of its floor at most, if there is room.
         assert_eq!(zoom_to(500, 0, 2000, false, 400), Some(900));

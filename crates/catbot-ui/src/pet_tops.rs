@@ -31,6 +31,11 @@ pub struct Surface {
     pub bottom: i32,
 }
 
+/// Whether a surface is one of the desktop's icons (stage 38.5, `pet_icons`), not a window top.
+pub fn is_icon(id: &str) -> bool {
+    id.starts_with("icon:")
+}
+
 impl Surface {
     /// A window top with nothing over it: the stretch is the whole top edge.
     #[cfg(test)]
@@ -51,6 +56,32 @@ pub struct Frame {
 
 /// The latest frames, and the width of the screen they're measured on (0: the pet's own).
 static FRAMES: Mutex<Option<(Vec<Frame>, f64)>> = Mutex::new(None);
+
+#[cfg(target_os = "linux")]
+/// Windows that fill their screen (maximised or full screen): no top to stand on, but they
+/// cover what is under them (stage 38.5, for the desktop's icons). In the frames' own pixels.
+static FILLING: Mutex<Vec<Frame>> = Mutex::new(Vec::new());
+
+#[cfg(target_os = "linux")]
+/// How many of the pet program's pixels one of the desktop's own is, for a pet screen
+/// `screen_width` wide; None where the desktop hasn't said where its windows are.
+pub fn scale(screen_width: f64) -> Option<f64> {
+    let (_, width) = FRAMES.lock().unwrap_or_else(|e| e.into_inner()).clone()?;
+    Some(if width > 0.0 && screen_width > 0.0 { screen_width / width } else { 1.0 })
+}
+
+#[cfg(target_os = "linux")]
+/// Whether any window is over a part of the screen (left, top, right, bottom, in the pet
+/// program's pixels).
+pub fn covered(screen_width: f64, (left, top, right, bottom): (i32, i32, i32, i32)) -> bool {
+    let Some(scale) = scale(screen_width) else { return false };
+    let frames = FRAMES.lock().unwrap_or_else(|e| e.into_inner()).clone().map(|(f, _)| f).unwrap_or_default();
+    let filling = FILLING.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    frames.iter().chain(&filling).any(|f| {
+        let (x, y, w, h) = (f.x as f64 * scale, f.y as f64 * scale, f.w as f64 * scale, f.h as f64 * scale);
+        x < right as f64 && x + w > left as f64 && y < bottom as f64 && y + h > top as f64
+    })
+}
 
 /// The mouse pointer (stage 29.8, for pouncing): where it is, the width of the screen that's
 /// measured on (0: the pet's own), and when it last moved.
@@ -133,8 +164,11 @@ pub fn open_tops(frames: &[Frame]) -> Vec<Surface> {
 pub fn start() {
     #[cfg(target_os = "linux")]
     {
-        if let Some((frames, width)) = std::env::var("CATBOT_PET_TOPS").ok().and_then(|r| kde::read(&r)) {
+        if let Some(report) = std::env::var("CATBOT_PET_TOPS").ok()
+            && let Some((frames, width)) = kde::read(&report)
+        {
             keep(frames, width);
+            *FILLING.lock().unwrap_or_else(|e| e.into_inner()) = kde::filling(&report);
             return;
         }
         kde::start();
@@ -159,10 +193,10 @@ function send() {
     const list = all();
     for (let i = 0; i < list.length; i++) {
         const w = list[i];
-        if (!w.normalWindow || w.minimized || w.fullScreen || !here(w)) continue;
+        if (!w.normalWindow || w.minimized || !here(w)) continue;
         if (String(w.caption) === "Catbot pet") continue;
         const g = w.frameGeometry;
-        out.push({ id: String(w.internalId), x: Math.round(g.x), y: Math.round(g.y), w: Math.round(g.width), h: Math.round(g.height), max: w.maximized ? 1 : 0 });
+        out.push({ id: String(w.internalId), x: Math.round(g.x), y: Math.round(g.y), w: Math.round(g.width), h: Math.round(g.height), max: (w.maximized || w.fullScreen) ? 1 : 0 });
     }
     callDBus(SERVICE, "/", "org.catbot.Pets", "Windows", JSON.stringify({ width: workspace.workspaceWidth, windows: out }));
 }
@@ -200,6 +234,7 @@ if (workspace.cursorPosChanged) workspace.cursorPosChanged.connect(function () {
         fn windows(&self, report: String) {
             if let Some((frames, width)) = read(&report) {
                 keep(frames, width);
+                *super::FILLING.lock().unwrap_or_else(|e| e.into_inner()) = filling(&report);
             }
         }
 
@@ -222,6 +257,17 @@ if (workspace.cursorPosChanged) workspace.cursorPosChanged.connect(function () {
             .filter_map(|w| Some(Frame { id: w["id"].as_str()?.to_string(), x: w["x"].as_i64()? as i32, y: w["y"].as_i64()? as i32, w: w["w"].as_i64()? as i32, h: w["h"].as_i64()? as i32 }))
             .collect();
         Some((frames, value["width"].as_f64().unwrap_or(0.0)))
+    }
+
+    /// The windows in a report that fill their screen (`max`: maximised or full screen).
+    pub fn filling(report: &str) -> Vec<Frame> {
+        let value: serde_json::Value = serde_json::from_str(report).unwrap_or_default();
+        let windows = value["windows"].as_array().cloned().unwrap_or_default();
+        windows
+            .iter()
+            .filter(|w| w["max"] == 1)
+            .filter_map(|w| Some(Frame { id: w["id"].as_str()?.to_string(), x: w["x"].as_i64()? as i32, y: w["y"].as_i64()? as i32, w: w["w"].as_i64()? as i32, h: w["h"].as_i64()? as i32 }))
+            .collect()
     }
 
     /// On KDE Plasma: serves `org.catbot.Pets.p<pid>` and loads the script into KWin. Anything

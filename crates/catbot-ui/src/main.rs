@@ -67,6 +67,8 @@ mod teammap;
 mod board;
 mod panel;
 mod pets;
+#[cfg(all(feature = "desktop", target_os = "linux"))]
+mod pet_icons;
 #[cfg(feature = "desktop")]
 mod pet_tops;
 #[cfg(feature = "desktop")]
