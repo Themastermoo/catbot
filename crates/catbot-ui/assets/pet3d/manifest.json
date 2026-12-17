@@ -22,6 +22,31 @@
     "stride_css_px": 17.23,
     "cycle_seconds": 1.0
   },
+  "run": {
+    "stride_css_px": 36.18,
+    "cycle_seconds": 0.5
+  },
+  "climb": {
+    "wall_css_x": 74.44,
+    "stride_css_px": 19.92,
+    "cycle_seconds": 0.8571428571428571
+  },
+  "hang": {
+    "corner_css": [
+      74.44,
+      22.31
+    ]
+  },
+  "pull_up": {
+    "from_css": [
+      74.44,
+      22.31
+    ],
+    "to_css": [
+      29.65,
+      76.64
+    ]
+  },
   "poses": {
     "idle": {
       "intro": null,
@@ -114,6 +139,42 @@
     "look": {
       "intro": "look_around",
       "animation": "sit"
+    },
+    "paw": {
+      "intro": "paw",
+      "animation": "idle"
+    },
+    "run": {
+      "intro": null,
+      "animation": "run"
+    },
+    "skid": {
+      "intro": "skid",
+      "animation": "idle"
+    },
+    "wobble": {
+      "intro": null,
+      "animation": "wobble"
+    },
+    "loaf": {
+      "intro": "knead",
+      "animation": "loaf"
+    },
+    "roll": {
+      "intro": "roll_over",
+      "animation": "idle"
+    },
+    "climb": {
+      "intro": null,
+      "animation": "climb"
+    },
+    "hang": {
+      "intro": null,
+      "animation": "hang"
+    },
+    "pull_up": {
+      "intro": "pull_up",
+      "animation": "idle"
     }
   },
   "animations": {
@@ -412,6 +473,116 @@
         "base": "base_look_around.png",
         "mask": "mask_look_around.png",
         "gloss": "gloss_look_around.png"
+      }
+    },
+    "paw": {
+      "frames": 24,
+      "fps": 12,
+      "loop": false,
+      "next": "idle",
+      "sheets": {
+        "base": "base_paw.png",
+        "mask": "mask_paw.png",
+        "gloss": "gloss_paw.png"
+      }
+    },
+    "run": {
+      "frames": 8,
+      "fps": 16,
+      "loop": true,
+      "next": null,
+      "sheets": {
+        "base": "base_run.png",
+        "mask": "mask_run.png",
+        "gloss": "gloss_run.png"
+      }
+    },
+    "skid": {
+      "frames": 14,
+      "fps": 14,
+      "loop": false,
+      "next": "idle",
+      "sheets": {
+        "base": "base_skid.png",
+        "mask": "mask_skid.png",
+        "gloss": "gloss_skid.png"
+      }
+    },
+    "wobble": {
+      "frames": 12,
+      "fps": 14,
+      "loop": true,
+      "next": null,
+      "sheets": {
+        "base": "base_wobble.png",
+        "mask": "mask_wobble.png",
+        "gloss": "gloss_wobble.png"
+      }
+    },
+    "knead": {
+      "frames": 40,
+      "fps": 12,
+      "loop": false,
+      "next": "loaf",
+      "sheets": {
+        "base": "base_knead.png",
+        "mask": "mask_knead.png",
+        "gloss": "gloss_knead.png"
+      }
+    },
+    "loaf": {
+      "frames": 32,
+      "fps": 8,
+      "loop": true,
+      "next": null,
+      "sheets": {
+        "base": "base_loaf.png",
+        "mask": "mask_loaf.png",
+        "gloss": "gloss_loaf.png"
+      }
+    },
+    "roll_over": {
+      "frames": 44,
+      "fps": 14,
+      "loop": false,
+      "next": "idle",
+      "sheets": {
+        "base": "base_roll_over.png",
+        "mask": "mask_roll_over.png",
+        "gloss": "gloss_roll_over.png"
+      }
+    },
+    "climb": {
+      "frames": 12,
+      "fps": 14,
+      "loop": true,
+      "next": null,
+      "sheets": {
+        "base": "base_climb.png",
+        "mask": "mask_climb.png",
+        "gloss": "gloss_climb.png"
+      }
+    },
+    "hang": {
+      "frames": 32,
+      "fps": 12,
+      "loop": true,
+      "next": null,
+      "sheets": {
+        "base": "base_hang.png",
+        "mask": "mask_hang.png",
+        "gloss": "gloss_hang.png"
+      }
+    },
+    "pull_up": {
+      "frames": 26,
+      "fps": 16,
+      "loop": false,
+      "next": "idle",
+      "sheets": {
+        "base": "base_pull_up.png",
+        "mask": "mask_pull_up.png",
+        "gloss": "gloss_pull_up.png"
       }
     }
   },

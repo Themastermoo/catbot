@@ -1735,6 +1735,366 @@ def anim_head_tilt(t):
     return p, face(shape), lights(0.22 + 0.4 * max(one, two), 0.22 + 0.4 * max(one, two))
 
 
+# -- stage 38: play (a paw at things, a roll, kneading and the bread loaf, zoomies) and getting
+# -- about on windows (a run, a skid, a wobble, the climb, the hang and the pull up) ---------------
+
+def shifted(p, dx, dz):
+    """The pose moved as one piece, paws and all."""
+    q = dict(p)
+    q["hx"] += dx
+    q["hz"] += dz
+    for leg in LEGS_FRONT + LEGS_HIND:
+        q[leg + "_x"] += dx
+        q[leg + "_z"] += dz
+    return q
+
+
+def anim_paw(t):
+    """Something there? It leans back a little, lifts the near front paw and bats at it twice,
+    eyes wide and fixed on it, tail tip twitching; then puts the paw down."""
+    stand = anim_idle(0.0)[0]
+    up = hold(t, 0.16, 0.80, 0.12)
+    bat = bump(t, 0.38, 0.09) + bump(t, 0.60, 0.09)
+    p = P(stand, hx=-0.16 * up, hz=-0.10 * up, hp=-4 * up, cp=-3 * up, np=12 * up + 5 * bat,
+          kp=8 * up + 5 * bat, ky=-10, kr=-5 * up, en_p=12 * up, ef_p=12 * up,
+          tail=[30, 44, 52, 50, 40, 30])
+    p["te" + TIP] += 26 * up * wave(t, 5)
+    p["th" + TIP] += 18 * up * wave(t, 5, 0.25)
+    if DOG:
+        wag(p, t, 5, 0.7 * up)
+    if up > 0.01:
+        rest = np.array([p["fn_x"], LEG_Y["fn"] + p["fn_y"], p["fn_z"]])
+        high = np.array([2.05, -0.55, 1.75])       # drawn back, by the chest
+        out = np.array([2.85, -0.50, 0.55])        # out in front, nearly on the floor
+        at = high + (out - high) * min(1.0, bat)
+        reach(p, "fn", rest + (at - rest) * up, pp=-55 * up + 70 * min(1.0, bat) * up)
+    shape = "wide" if up > 0.4 else "open"
+    return p, face(shape, lx=1, ly=-1 if up > 0.4 else 0), lights(0.22 + 0.5 * up, 0.22 + 0.5 * up)
+
+
+RUN_STRIDE = 3.6 if DOG else 4.2    # world units the ground moves under the pet per gallop cycle
+RUN_DUTY = 0.34                     # how much of the cycle a paw is on the ground
+
+
+def anim_run(t):
+    """Flat out: a gallop. The hind paws land together and push, the body flies stretched long,
+    the front paws catch it and the back arches as the hind legs swing through. Ears back,
+    tail streaming, eyes wide."""
+    gather = 0.5 + 0.5 * wave(t, 1, 0.40)        # 1 = back arched, legs under; 0 = stretched out
+    p = P(hz=-0.50 + 0.26 * wave(t, 1, 0.12), hp=-5 + 9 * wave(t, 1, 0.30), wp=-7 + 13 * gather,
+          cp=-6 + 11 * gather, np=4 - 6 * gather, kp=-3 + 3 * gather, ky=-8,
+          en_p=-22, ef_p=-22, en_r=8, ef_r=8,
+          tail=[4 - 8 * gather, 0, -2, 2, 8, 14])
+    if DOG:
+        set_tail(p, [16 - 8 * gather, 20, 24, 28, 30, 30])
+    for i in range(TAIL_N):
+        p["te%d" % (i + 1)] += 7 * (i + 1) / TAIL_N * wave(t, 1, 0.55 - 0.5 * i / TAIL_N)
+    for leg, ph, x0 in (("hn", 0.00, -1.55), ("hf", 0.07, -1.40), ("fn", 0.50, 1.25), ("ff", 0.57, 1.40)):
+        x, z, pitch = _walk_foot(t + ph, x0, RUN_STRIDE * RUN_DUTY, duty=RUN_DUTY, lift=0.62)
+        cycle = (t + ph) % 1.0
+        swing = bump(cycle, RUN_DUTY + (1 - RUN_DUTY) / 2, (1 - RUN_DUTY) / 2)
+        if leg in LEGS_FRONT:      # in the air the front paws reach far ahead, then come down
+            x += 0.55 * bump(cycle, 0.92, 0.16)
+            p[leg + "_sh"] = 0.16 * bump(cycle, 0.17, 0.2) - 0.04
+        else:                       # the hind paws trail far behind, then swing up under the belly
+            x -= 0.55 * bump(cycle, 0.50, 0.16)
+            p[leg + "_mp"] = 26 * bump(cycle, 0.52, 0.16) - 10 * bump(cycle, 0.92, 0.12)
+        p[leg + "_x"], p[leg + "_z"], p[leg + "_pp"] = x, z + 0.10 * swing, pitch * 1.3
+    return p, face("wide", lx=1), lights(0.6, 0.6)
+
+
+def anim_skid(t):
+    """Too fast: the front paws brace out ahead, the rump drops and it slides to a stop leaning
+    back, tail up for balance; then it stands as if nothing happened."""
+    run = anim_run(0.55)[0]
+    brace = P(hx=-0.55, hz=-0.95, hp=-14, wp=4, cp=6, np=-6, kp=-10, ky=-8, en_p=-20, ef_p=-20,
+              en_r=10, ef_r=10, fn_x=2.05, ff_x=1.85, fn_pp=-22, ff_pp=-22,
+              hn_x=-1.30, hf_x=-1.10, hn_mp=-30, hf_mp=-30, tail=[58, 74, 80, 70, 44, 12])
+    settle = P(CROUCH, hz=-0.55, hx=-0.15, np=6, en_p=0, ef_p=0, tail=[44, 62, 72, 64, 42, 16])
+    p = keys(t, [(0.0, run), (0.20, brace), (0.55, P(brace, hx=-0.70, hz=-1.05)), (0.80, settle),
+                 (1.0, anim_idle(0.0)[0])])
+    shake = bump(t, 0.38, 0.18)
+    p["hp"] += 1.2 * shake * wave(t, 9)
+    p["te" + TIP2] += 10 * shake * wave(t, 9)
+    shape = "wide" if t < 0.62 else blink_shape(t, 0.74, span=0.06)
+    return p, face(shape, lx=1 if t < 0.6 else 0), lights(0.6 - 0.38 * smooth(t), 0.6 - 0.38 * smooth(t))
+
+
+def anim_wobble(t):
+    """The ground is moving! Legs spread and stiff, low, the body rocking fore and aft against
+    it, tail whipping about for balance, ears flat, eyes wide."""
+    rock = wave(t, 2)
+    late = wave(t, 2, -0.2)
+    p = P(hx=0.10 * rock, hz=-0.82 + 0.06 * late, hp=5 * rock, wp=-3 * late, cp=-4 * late, np=6 - 6 * rock,
+          kp=-2 - 4 * late, ky=-14, kr=5 * wave(t, 1), en_p=-24, ef_p=-24, en_r=16, ef_r=16,
+          fn_x=1.50, ff_x=1.20, hn_x=-2.30, hf_x=-2.00, fn_y=-0.16, ff_y=0.16, hn_y=-0.14, hf_y=0.14,
+          tail=[50, 66, 70, 60, 40, 20])
+    for i in range(TAIL_N):
+        w = (i + 1) / TAIL_N
+        p["te%d" % (i + 1)] += 22 * w * wave(t, 2, 0.3 - 0.5 * w)
+        p["th%d" % (i + 1)] += 30 * w * wave(t, 1, 0.1 - 0.4 * w)
+    lift = bump(t, 0.25, 0.10)          # one front paw comes off for a moment
+    p["fn_z"] = 0.22 * lift
+    p["fn_pp"] = 20 * lift
+    return p, face(blink_shape(t, 0.6, base="wide", span=0.05), ly=-1), lights(0.75, 0.75)
+
+
+def _tuck(rise=0.0, paws=1.0):
+    """The bread loaf: down on its belly, upright, every paw folded away underneath, head up,
+    tail laid along its side. `rise` lifts the body (a breath); `paws` under 1 leaves the front
+    paws part of the way out in front, on the floor."""
+    p = P(hx=0.10, hz=-2.02 + (0.12 if DOG else 0.0) + rise, hp=-3, wp=1, cp=-2, np=34, kp=2, ky=-18,
+          en_r=6, ef_r=6, tail=[-12, -4, 0, 0, 0, 3], tail_h=[30, 66, 100, 128, 150, 162])
+    # folded back under the chest (out in front the elbow has nowhere to go but through the floor)
+    hang_leg(p, "fn", lerp(1.30, -0.50, paws), lerp(-0.30, -0.45, paws), pp=lerp(60, -30, paws))
+    hang_leg(p, "ff", lerp(1.40, -0.40, paws), lerp(-0.30, -0.45, paws), pp=lerp(60, -30, paws))
+    hang_leg(p, "hn", 0.95, -0.50, mp=-74)
+    hang_leg(p, "hf", 0.90, -0.50, mp=-74)
+    for leg in LEGS_HIND:
+        p[leg + "_z"] = 0.0
+    return p
+
+
+TUCK = _tuck()
+
+
+def anim_loaf(t):
+    """A loaf of cat: tucked up and content. Slow breathing, a long slow blink, one ear turning
+    to a sound, the tail tip lifting once."""
+    b = 0.5 - 0.5 * math.cos(2 * math.pi * t)
+    p = _tuck(rise=0.04 * b)
+    p["cp"] -= 1.4 * b
+    p["np"] -= 1.0 * b
+    p["ky"] -= 10 * bump(t, 0.30, 0.16)
+    turn = bump(t, 0.72, 0.08)
+    p["ef_p"], p["ef_r"] = -12 * turn, 6 + 12 * turn
+    p["te" + TIP] -= 18 * bump(t, 0.55, 0.10)
+    slow = abs(t - 0.5)
+    shape = "blink" if slow < 0.05 else ("squint" if slow < 0.14 else "happy" if 0.80 < t < 0.95 else "open")
+    return p, face(shape), lights(0.18, 0.18)
+
+
+def anim_knead(t):
+    """Making biscuits: the front paws press down in turn, slow and steady, shoulders rolling,
+    head low over them, eyes in happy arches; then it folds down into a loaf."""
+    kn = hold(t, 0.10, 0.60, 0.10)
+    beat = t * 7.0
+    left, right_ = bump(beat % 1.0, 0.25, 0.25), bump((beat + 0.5) % 1.0, 0.25, 0.25)
+    low = P(hx=0.05, hz=-0.50, hp=7, wp=3, cp=5, np=26, kp=14, ky=-14, fn_x=1.30, ff_x=1.10,
+            en_r=10, ef_r=10, tail=[40, 58, 66, 60, 44, 26])
+    down = P(CROUCH, hx=0.10, hz=-1.35, hp=-3, np=30, ky=-16, fn_x=1.75, ff_x=1.60,
+             tail=[10, 16, 20, 18, 12, 8])
+    flat = _tuck(paws=0.0)
+    half = mix(down, flat, 0.5)
+    half["hz"] += 0.16       # (half way the knees are at their lowest: keep them off the floor)
+    p = keys(t, [(0.0, STAND), (0.12, low), (0.62, low), (0.74, down), (0.81, half), (0.88, flat), (1.0, TUCK)])
+    if t > 0.88:        # the paws fold in under the chest, one after the other
+        fold = (t - 0.88) / 0.12
+        q = _tuck(paws=smooth(fold))
+        for leg in LEGS_FRONT:
+            for key in ("_x", "_y", "_z", "_pp"):
+                p[leg + key] = q[leg + key]
+    p["fn_z"] += 0.26 * left * kn
+    p["ff_z"] += 0.26 * right_ * kn
+    p["fn_pp"] += 16 * left * kn
+    p["ff_pp"] += 16 * right_ * kn
+    p["fn_sh"] = 0.14 * left * kn
+    p["ff_sh"] = 0.14 * right_ * kn
+    p["hz"] += 0.03 * kn * wave(beat, 1)
+    p["kr"] = 3 * kn * wave(beat, 0.5)
+    p["te" + TIP] += 14 * kn * wave(t, 3)
+    shape = "happy" if 0.08 < t < 0.9 else "open"
+    return p, face(shape), lights(0.3, 0.3)
+
+
+def anim_scratch(t):
+    """The dog's own: sitting, an itch behind the ear. The head comes down and round, the near
+    hind leg comes up and thumps away at it, eyes squeezed shut; then a shake and it settles."""
+    sc = hold(t, 0.20, 0.72, 0.12)
+    p = _sit_idle(0.0)
+    p["np"] = SIT["np"] + 30 * sc
+    p["ny"] = -18 * sc
+    p["kp"] = SIT["kp"] + 20 * sc
+    p["ky"] = SIT["ky"] - 30 * sc
+    p["kr"] = 26 * sc
+    p["hr"] = -6 * sc
+    p["cp"] = SIT["cp"] + 8 * sc
+    p["en_p"], p["ef_p"] = 6 * sc, -8 * sc
+    if sc > 0.01:
+        rest = np.array([p["hn_x"], LEG_Y["hn"] + p["hn_y"], p["hn_z"]])
+        xf = solve(p)
+        ear = point_on(xf, "head", (2.30, -1.10, BZ + 1.20))      # below the near ear
+        kick = 0.22 * wave(t, 14)
+        at = ear + np.array([-0.55 + kick, -0.10, -0.35 + kick])
+        reach(p, "hn", rest + (at - rest) * sc, pp=40 * sc, mp=-74 + 110 * sc)
+        p["hn_z"] += 1.0 * sc * (1 - sc)       # (the toes point down on the way: clear the floor)
+    shake = bump(t, 0.88, 0.09)
+    p["kr"] += 12 * shake * wave(t, 12)
+    wag(p, t, 4, 0.5 * (1 - sc))
+    shape = "squeeze" if sc > 0.5 else ("squint" if sc > 0.15 or shake > 0.3 else "open")
+    return p, face(shape), lights(0.25, 0.25)
+
+
+def anim_roll_over(t):
+    """Down, over onto its back with its paws in the air (a wriggle there, belly up), on round
+    and up again: one whole roll towards the viewer."""
+    stand = anim_idle(0.0)[0]
+    down = smooth((t - 0.06) / 0.16) * (1 - smooth((t - 0.80) / 0.16))        # 1 while it is on the floor
+    turn = smooth((t - 0.16) / 0.26) * 0.5 + smooth((t - 0.58) / 0.26) * 0.5    # 0..1: once round
+    belly = hold(t, 0.42, 0.58, 0.06)                                         # on its back
+    theta = -360.0 * turn
+    floor = P(hx=-0.10, hz=-2.20, hp=0, wp=0, cp=0, np=12, kp=0, ky=-16, en_r=10, ef_r=10,
+              tail=[-6, -2, 0, 2, 4, 6])
+    p = mix(stand, floor, down)
+    wr = belly * wave(t, 7)
+    p["hr"] = theta + 9 * wr
+    p["hy"] = 5 * wr
+    # the head does not go all the way over with the body: it tips onto its side, towards the
+    # viewer, and looks out from there (its roll is its own, not the body's)
+    tip = math.sin(math.radians(theta / 2)) ** 2
+    p["kr"] = 58 * tip + 10 * belly * wave(t, 3.5)
+    p["ky"] = lerp(stand["ky"], -30, tip)
+    p["kp"] = -4 * tip
+    p["np"] = lerp(p["np"], -16, tip)        # (the neck is upside down with the chest: this lifts the head)
+    # (on its side it lies on a haunch, which is wider than the belly is deep)
+    p["hz"] += down * ((0.54 if DOG else 0.46) * abs(math.sin(math.radians(theta))) + (0.46 if DOG else 0.14) * tip)
+    set_tail(p, [lerp(p["te%d" % (i + 1)], 2 + 3 * i, down) for i in range(TAIL_N)],
+             [down * (24 * math.sin(math.radians(theta)) + 30 * belly * wave(t, 3)) * (i + 1) / TAIL_N for i in range(TAIL_N)])
+    if down > 0.02:
+        c, s_ = math.cos(math.radians(theta)), math.sin(math.radians(theta))
+        for leg, fwd, length, lag in (("fn", 0.55, 1.25, 0.0), ("ff", 0.70, 1.25, 0.3), ("hn", 0.60, 1.20, 0.5), ("hf", 0.45, 1.20, 0.8)):
+            paddle = belly * 0.30 * wave(t, 5, lag)
+            # the leg points out of the belly, wherever the belly now faces
+            dy, dz = length * s_, max(-length * c, -0.35)
+            q = dict(p)
+            hang_leg(q, leg, fwd + paddle, dz, pp=-20 * belly, mp=-30 * belly, dy=dy)
+            for key in ("_x", "_y", "_z", "_pp"):
+                p[leg + key] = lerp(p[leg + key], q[leg + key], down)
+            if leg in LEGS_HIND:
+                p[leg + "_mp"] = lerp(p[leg + "_mp"], q[leg + "_mp"], down)
+            p[leg + "_z"] = max(p[leg + "_z"], 0.0)
+    shape = "happy" if belly > 0.4 else ("squint" if 0.2 < down else "open")
+    return p, face(shape), lights(0.25 + 0.5 * belly, 0.25 + 0.5 * belly)
+
+
+# -- stage 38: up a wall and over its top. The pet faces right; the wall is on its right, a
+# -- plumb line at WALL_X, and its paws are on it. The app puts that line on a window's side.
+
+WALL_X = 2.45        # world x of the wall the pet climbs
+LEDGE_Z = 6.20       # how far over the frame's ground line the ledge is that the pet hangs from
+TOP_X = -2.75        # where the ledge's corner is when the pull up ends: just behind the pet
+CLIMB_STRIDE = 2.2   # world units the wall moves down past the pet in one climb cycle
+CLIMB_DUTY = 0.60    # how much of the cycle a paw holds on
+
+
+def on_wall(p, leg, x, z, pp=-90.0, mp=-130.0):
+    """Put a paw at (x, z) with its sole to the wall (toes up)."""
+    p[leg + "_x"], p[leg + "_z"], p[leg + "_pp"] = float(x), float(z), float(pp)
+    if leg in LEGS_HIND:
+        p[leg + "_mp"] = float(mp)
+    return p
+
+
+def _cling(chest_z=4.35, lean=-68.0, off=1.95, look=-28.0):
+    """Upright against the wall, belly to it, looking up it; the paws are still to place."""
+    p = P(hp=lean, wp=5, cp=7, np=look, kp=look + 4, ky=-22, en_p=-8, ef_p=-8,
+          tail=[-38, -14, 10, 30, 40, 40])
+    pin(p, "chest", SCRUFF, (WALL_X - off, chest_z))
+    return p
+
+
+def _climb_paw(ph, z0, lift=0.55):
+    """One paw through a climb cycle: (z, how far off the wall). It holds while the wall goes
+    down past the pet, then lets go and reaches up."""
+    ph %= 1.0
+    if ph < CLIMB_DUTY:
+        return z0 + CLIMB_STRIDE * (0.5 - ph / CLIMB_DUTY), 0.0
+    u = (ph - CLIMB_DUTY) / (1 - CLIMB_DUTY)
+    return z0 + CLIMB_STRIDE * (-0.5 + smooth(u)), lift * math.sin(math.pi * u)
+
+
+def anim_climb(t):
+    """Straight up the wall, claws in: one front paw reaches while the opposite hind leg pushes,
+    the body hitching up with each pull, tail hanging and swinging for balance, eyes on the top."""
+    p = _cling(chest_z=4.35 + 0.10 * wave(t, 2, 0.1), lean=-68 + 3 * wave(t, 2), off=1.95 + 0.06 * wave(t, 2, 0.3))
+    p["kr"] = 4 * wave(t, 1)
+    for i in range(TAIL_N):
+        p["th%d" % (i + 1)] = 16 * (i + 1) / TAIL_N * wave(t, 1, 0.2 - 0.3 * i / TAIL_N)
+    for leg, ph, z0 in (("fn", 0.00, 5.60), ("hf", 0.08, 1.55), ("ff", 0.50, 5.45), ("hn", 0.58, 1.75)):
+        z, away = _climb_paw(t + ph, z0)
+        on_wall(p, leg, WALL_X - away, z, pp=-90 + 40 * away)
+        if leg in LEGS_FRONT:
+            p[leg + "_sh"] = 0.10 * (z - z0)
+    return p, face("wide", lx=1, ly=-1), lights(0.5, 0.5)
+
+
+def _hang(sway=0.0, kick=0.0, peek=0.0):
+    """Hanging by its front paws from the ledge's corner (WALL_X, LEDGE_Z), chin just over it,
+    hind paws against the wall. `kick` lets the hind paws scrabble; `peek` lifts the head."""
+    p = _cling(chest_z=LEDGE_Z - 1.05 + 0.12 * peek, lean=-72 + 3 * sway, off=2.05, look=-26 - 8 * peek)
+    on_wall(p, "fn", WALL_X + 0.30, LEDGE_Z, pp=-12)       # hooked over the top
+    on_wall(p, "ff", WALL_X + 0.48, LEDGE_Z, pp=-12)
+    on_wall(p, "hn", WALL_X - 0.10 * abs(kick), LEDGE_Z - 4.20 + 0.45 * kick)
+    on_wall(p, "hf", WALL_X - 0.10 * abs(kick), LEDGE_Z - 4.75 - 0.45 * kick)
+    p["fn_sh"] = p["ff_sh"] = 0.16
+    return p
+
+
+def anim_hang(t):
+    """Hanging on: the body sways a little under its paws, the hind feet scrabble at the wall
+    for a hold, the tail swings, and it looks down once at the drop."""
+    p = _hang(sway=wave(t, 1), kick=wave(t, 3) * hold(t, 0.10, 0.55, 0.10), peek=bump(t, 0.2, 0.15))
+    down = bump(t, 0.75, 0.14)
+    p["kp"] += 30 * down
+    p["ky"] -= 14 * down
+    for i in range(TAIL_N):
+        w = (i + 1) / TAIL_N
+        p["te%d" % (i + 1)] += 10 * w * wave(t, 1, 0.3 - 0.4 * w)
+        p["th%d" % (i + 1)] = 22 * w * wave(t, 1, 0.1 - 0.4 * w)
+    return p, face(blink_shape(t, 0.5, base="wide"), ly=1 if down > 0.4 else -1), lights(0.6, 0.6)
+
+
+def pull_up_corner(t):
+    """Where the ledge's corner is in the frame through the pull up, world (x, z): the app moves
+    the pet by the same straight line, so the corner stays where it is on the screen."""
+    return lerp(WALL_X, TOP_X, t), lerp(LEDGE_Z, 0.0, t)
+
+
+def anim_pull_up(t):
+    """From hanging to standing on top: a heave gets the chest over, the hind feet run up the
+    wall after it, one comes over the edge, then the other, and it stands. (Played backwards
+    it is the pet letting itself down over an edge.)"""
+    def about_corner(p, corner):
+        return shifted(p, -corner[0], -corner[1])
+
+    start = (WALL_X, LEDGE_Z)
+    hang = about_corner(_hang(), start)
+    heave = _cling(chest_z=LEDGE_Z + 0.55, lean=-52, off=0.95, look=-6)
+    on_wall(heave, "fn", WALL_X + 0.95, LEDGE_Z, pp=0)
+    on_wall(heave, "ff", WALL_X + 1.15, LEDGE_Z, pp=0)
+    on_wall(heave, "hn", WALL_X, LEDGE_Z - 2.30)
+    on_wall(heave, "hf", WALL_X, LEDGE_Z - 3.00)
+    heave = about_corner(heave, start)
+    stand = about_corner(anim_idle(0.0)[0], (TOP_X, 0.0))
+    over = mix(heave, stand, 0.62)
+    over["hp"], over["hz"] = -20.0, stand["hz"] - 0.55
+    over["hn_x"], over["hn_z"], over["hn_pp"], over["hn_mp"] = 0.25, 0.0, 0.0, -10.0     # the first hind paw is up
+    over["hf_x"], over["hf_z"], over["hf_pp"], over["hf_mp"] = 0.0, -0.95, -90.0, -130.0
+    p = keys(t, [(0.0, hang), (0.10, hang), (0.42, heave), (0.72, over), (1.0, stand)])
+    # paws that change place are lifted on the way, not dragged
+    p["fn_z"] += 0.30 * (bump(t, 0.28, 0.12) + bump(t, 0.60, 0.10) + bump(t, 0.88, 0.10))
+    p["ff_z"] += 0.30 * (bump(t, 0.24, 0.12) + bump(t, 0.55, 0.10) + bump(t, 0.84, 0.10))
+    p["hf_x"] -= 0.30 * bump(t, 0.86, 0.13)
+    effort = hold(t, 0.12, 0.70, 0.08)
+    p["en_p"] -= 14 * effort
+    p["ef_p"] -= 14 * effort
+    for i in range(TAIL_N):
+        p["th%d" % (i + 1)] += 18 * effort * (i + 1) / TAIL_N * wave(t, 3)
+    p = shifted(p, *pull_up_corner(t))
+    shape = "squeeze" if 0.14 < t < 0.40 else ("wide" if t < 0.75 else blink_shape(t, 0.9))
+    return p, face(shape, lx=1 if t < 0.8 else 0), lights(0.6 - 0.38 * smooth(t), 0.6 - 0.38 * smooth(t))
+
+
 # What each animation shows besides the cat: the prop sets (build_props) it needs.
 ANIM_PROPS = {"coding": ("desk",), "designing": ("drafting",), "researching": ("book",)}
 
@@ -1774,6 +2134,17 @@ ANIMATIONS = {
     "dangle": (anim_dangle, 24, 12, True, None),
     "tail_chase": (anim_tail_chase, 40, 16, False, "idle"),
     "look_around": (anim_look_around, 36, 12, False, "sit"),
+    # stage 38
+    "paw": (anim_paw, 24, 12, False, "idle"),
+    "run": (anim_run, 8, 16, True, None),
+    "skid": (anim_skid, 14, 14, False, "idle"),
+    "wobble": (anim_wobble, 12, 14, True, None),
+    "knead": (anim_knead, 40, 12, False, "loaf"),
+    "loaf": (anim_loaf, 32, 8, True, None),
+    "roll_over": (anim_roll_over, 44, 14, False, "idle"),
+    "climb": (anim_climb, 12, 14, True, None),
+    "hang": (anim_hang, 32, 12, True, None),
+    "pull_up": (anim_pull_up, 26, 16, False, "idle"),
 }
 
 # What the app's poses (data-pet) play: an optional one-shot intro, then the animation.
@@ -1788,6 +2159,10 @@ POSES = {
     # stage 31
     "nap": ("curl_up", "nap"), "wake": ("wake", "idle"), "dangle": (None, "dangle"),
     "chase": ("tail_chase", "idle"), "look": ("look_around", "sit"),
+    # stage 38
+    "paw": ("paw", "idle"), "run": (None, "run"), "skid": ("skid", "idle"), "wobble": (None, "wobble"),
+    "loaf": ("knead", "loaf"), "roll": ("roll_over", "idle"),
+    "climb": (None, "climb"), "hang": (None, "hang"), "pull_up": ("pull_up", "idle"),
 }
 
 if DOG:
@@ -1799,6 +2174,10 @@ if DOG:
     ANIMATIONS["head_tilt"] = (anim_head_tilt, 30, 12, False, "sit")
     POSES["chase"] = ("play_bow", "idle")
     POSES["groom"] = ("head_tilt", "sit")
+    # stage 38: where the cat kneads and loafs, the dog scratches behind its ear and sits
+    del ANIMATIONS["knead"], ANIMATIONS["loaf"]
+    ANIMATIONS["scratch"] = (anim_scratch, 30, 12, False, "sit")
+    POSES["loaf"] = ("scratch", "sit")
 
 # The frame of each animation shown in the preview (0..1 through it).
 KEY_FRAME = {"idle": 0.0, "walk": 0.19, "sit_down": 0.5, "sit": 0.0, "lie_down": 0.5, "sleep": 0.5,
@@ -1806,7 +2185,9 @@ KEY_FRAME = {"idle": 0.0, "walk": 0.19, "sit_down": 0.5, "sit": 0.0, "lie_down":
              "drag": 0.25, "stretch": 0.5, "groom": 0.62, "yawn": 0.42, "wave": 0.45, "crouch": 0.0,
              "coding": 0.08, "designing": 0.30, "researching": 0.85,
              "curl_up": 0.6, "nap": 0.5, "wake": 0.45, "dangle": 0.25, "tail_chase": 0.4,
-             "look_around": 0.25, "play_bow": 0.45, "head_tilt": 0.25}
+             "look_around": 0.25, "play_bow": 0.45, "head_tilt": 0.25,
+             "paw": 0.38, "run": 0.0, "skid": 0.3, "wobble": 0.25, "knead": 0.3, "loaf": 0.0,
+             "roll_over": 0.5, "scratch": 0.45, "climb": 0.0, "hang": 0.0, "pull_up": 0.42}
 
 
 def frame_time(name, i):
@@ -2397,6 +2778,16 @@ def write_manifest(out_dir, anims, frame, scale, passes, engine):
         "drag_anchor_css": css_point((DRAG_ANCHOR[0], 0, DRAG_ANCHOR[1])),
         "walk": {"stride_css_px": round(WALK_STRIDE * ppu * abs(float(right[0])), 2),
                  "cycle_seconds": ANIMATIONS["walk"][1] / ANIMATIONS["walk"][2]},
+        "run": {"stride_css_px": round(RUN_STRIDE * ppu * abs(float(right[0])), 2),
+                "cycle_seconds": ANIMATIONS["run"][1] / ANIMATIONS["run"][2]},
+        # stage 38: the wall the pet climbs is a plumb line at wall_css_x; a cycle takes it up
+        # stride_css_px. It hangs from a ledge whose corner is at hang.corner_css, and through
+        # the pull up that corner goes in a straight line to pull_up.to_css
+        "climb": {"wall_css_x": css_point((WALL_X, 0, 0))[0],
+                  "stride_css_px": round(CLIMB_STRIDE * ppu, 2),
+                  "cycle_seconds": ANIMATIONS["climb"][1] / ANIMATIONS["climb"][2]},
+        "hang": {"corner_css": css_point((WALL_X, 0, LEDGE_Z))},
+        "pull_up": {"from_css": css_point((WALL_X, 0, LEDGE_Z)), "to_css": css_point((TOP_X, 0, 0))},
         "poses": {pose: {"intro": intro, "animation": anim} for pose, (intro, anim) in POSES.items()},
         "animations": anims,
         "blender": bpy.app.version_string,

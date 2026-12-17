@@ -1,1 +1,1 @@
-{"mode": "full", "only": ["tail_chase"]}
+{"mode": "full", "species": "dog", "only": ["paw", "run", "skid", "wobble", "scratch", "roll_over", "climb", "hang", "pull_up"]}

@@ -195,9 +195,35 @@ All in place; the window does the travelling. Frames are 192 x 160 (2x).
 | `dangle` | 24 | 12 | loop | Carried by the scruff: the whole cat swings under the hand, legs limp and a beat behind, tail streaming. The pet window also leans it behind the hand. |
 | `tail_chase` | 40 | 16 | once, then `idle` | Notices its tail and goes twice round on the spot after it (the pose key `spin` turns the whole cat), then a dizzy wobble. |
 | `look_around` | 36 | 12 | once, then `sit` | Sitting: a look round to the viewer, then away to the far side, eyes leading, each ear flicking once. |
+| `paw` | 24 | 12 | once, then `idle` | Stage 38. Leans back, lifts the near front paw and bats at something twice, eyes wide and on it. |
+| `run` | 8 | 16 | loop | Stage 38. A gallop: hind paws push together, the body flies stretched long, the front paws catch it and the back arches. Ears back, tail streaming. |
+| `skid` | 14 | 14 | once, then `idle` | Stage 38. Out of a run: front paws braced ahead, rump down, a slide, then up as if nothing happened. |
+| `wobble` | 12 | 14 | loop | Stage 38. The ground is moving: legs spread and stiff, the body rocking, tail whipping about for balance. |
+| `knead` | 40 | 12 | once, then `loaf` | Stage 38, cat only. Front paws press down in turn, then it folds down into a loaf. |
+| `loaf` | 32 | 8 | loop | Stage 38, cat only. Down on its belly with every paw folded away, head up; slow breathing, a long slow blink. |
+| `scratch` | 30 | 12 | once, then `sit` | Stage 38, dog only. Sitting: the head comes down and round and the near hind leg thumps away behind the ear. |
+| `roll_over` | 44 | 14 | once, then `idle` | Stage 38. Down, over onto its back with its paws in the air (the head tips onto its side to look out), a wriggle, on round and up. |
+| `climb` | 12 | 14 | loop | Stage 38. Upright against a wall on its right, belly to it: one front paw reaches while the opposite hind leg pushes. |
+| `hang` | 32 | 12 | loop | Stage 38. Hanging from a ledge by its front paws, hind feet scrabbling at the wall, a look down at the drop. |
+| `pull_up` | 26 | 16 | once, then `idle` | Stage 38. From hanging to standing on top. Played backwards, the pet lets itself down over an edge. |
 
 One-shots end exactly on the first frame's pose of what follows where that is `sit`, `sleep`
 or standing, so nothing snaps. `sit_down` and `lie_down` can be played backwards to get up.
+
+### On a wall (stage 38)
+
+`climb`, `hang` and `pull_up` are drawn against a wall that is not in the picture. The pet faces
+right and the wall is a plumb line on its right; the app mirrors the pet for a wall on the left.
+The manifest says where that line is:
+
+- `climb.wall_css_x`: the wall, in the frame. `climb.stride_css_px` is how far one cycle takes
+  the pet up it.
+- `hang.corner_css`: the ledge's corner (where the wall meets the top) while the pet hangs.
+- `pull_up.from_css` and `pull_up.to_css`: through the pull up the corner goes from the first to
+  the second in a straight line, at an even speed. The app moves the pet's window the other way
+  by the same line, so the corner stays where it is on the screen.
+
+`run.stride_css_px` is to the gallop what `walk.stride_css_px` is to the walk.
 
 ## Output format
 
