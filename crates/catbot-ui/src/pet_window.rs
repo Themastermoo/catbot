@@ -22,6 +22,10 @@
 //!   and swings behind the hand; standing about, now and then it chases its tail; sitting, it
 //!   looks around.
 //!
+//! - **Stage 38.1**: the right-click menu has a row of tricks (`TRICKS`): wave, stretch, yawn,
+//!   happy hop, chase its tail, wash, look around, sit, lie down, take a nap. Moo's choice
+//!   (2026-12-16): the pet does the one picked once, then carries on with its own life.
+//!
 //! One program holds every pet, each its own window; sending the last one home ends it.
 
 use std::path::PathBuf;
@@ -281,6 +285,47 @@ fn aside(now: Act, roll: f64) -> Option<&'static str> {
     }
 }
 
+/// A trick the person can ask for from the pet's menu (stage 38.1): what the menu calls it for a
+/// cat and for a dog (whose sheets differ: a play bow for the tail chase, a head tilt for the
+/// wash), what the pet does for it, and the one-shot pose it plays, if any.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Trick {
+    cat: &'static str,
+    dog: &'static str,
+    act: Act,
+    pose: Option<&'static str>,
+}
+
+impl Trick {
+    pub fn label(&self, dog: bool) -> &'static str {
+        if dog { self.dog } else { self.cat }
+    }
+}
+
+pub const TRICKS: [Trick; 10] = [
+    Trick { cat: "Wave", dog: "Wave", act: Act::Idle, pose: Some("wave") },
+    Trick { cat: "Stretch", dog: "Stretch", act: Act::Idle, pose: Some("stretch") },
+    Trick { cat: "Yawn", dog: "Yawn", act: Act::Idle, pose: Some("yawn") },
+    Trick { cat: "Happy hop", dog: "Happy hop", act: Act::Idle, pose: Some("happy") },
+    Trick { cat: "Chase its tail", dog: "Play bow", act: Act::Idle, pose: Some("chase") },
+    Trick { cat: "Wash", dog: "Tilt its head", act: Act::Sit, pose: Some("groom") },
+    Trick { cat: "Look around", dog: "Look around", act: Act::Sit, pose: Some("look") },
+    Trick { cat: "Sit", dog: "Sit", act: Act::Sit, pose: None },
+    Trick { cat: "Lie down", dog: "Lie down", act: Act::Sleep, pose: None },
+    Trick { cat: "Take a nap", dog: "Take a nap", act: Act::Nap, pose: None },
+];
+
+/// How long a pet stays at a trick before it carries on with its own life (seconds): the pose's
+/// length and a moment after it; a rest lasts a while, a nap as long as naps do (`roll`, 0..1).
+fn trick_seconds(trick: &Trick, played: f64, roll: f64) -> f64 {
+    match trick.act {
+        Act::Nap => NAP_FOR.0 + roll * (NAP_FOR.1 - NAP_FOR.0),
+        Act::Sleep => 20.0 + roll * 20.0,
+        Act::Sit => played + 6.0 + roll * 6.0,
+        _ => played + 1.5,
+    }
+}
+
 /// Which way a carried pet swings: -1 when the hand moves it left, 1 right, 0 when it has moved
 /// less than `least` pixels since the last look.
 fn swing(dx: i32, least: i32) -> i8 {
@@ -462,6 +507,8 @@ fn Pet(pet: PetInfo, index: usize) -> Element {
     let mut lined_up = use_signal(Vec::<&'static str>::new);
     // Which way it swings while carried (-1 left, 1 right), for the picture's lean.
     let mut swung = use_signal(|| 0i8);
+    // A trick picked from the menu (its place in `TRICKS`), for the pet to do next.
+    let mut asked = use_signal(|| None::<usize>);
 
     // Start on the ground, spread out along the screen.
     let start = desktop.clone();
@@ -597,6 +644,22 @@ fn Pet(pet: PetInfo, index: usize) -> Element {
                 if looked <= 0.0 {
                     looked = 0.5;
                     surfaces = crate::pet_tops::surfaces(span(&desktop));
+                }
+                // A trick asked for from the menu (stage 38.1): it does it now, where it stands.
+                let trick = *asked.peek();
+                if let Some(trick) = trick.and_then(|i| TRICKS.get(i))
+                    && matches!(now, Act::Walk | Act::Idle | Act::Sit | Act::Sleep | Act::Nap)
+                {
+                    asked.set(None);
+                    lined_up.set(Vec::new());
+                    let played = trick.pose.map(|p| play_seconds(dog, p)).unwrap_or(0.0);
+                    flourish.set(trick.pose.map(|p| (p, std::time::Instant::now() + Duration::from_secs_f64(played))));
+                    left_for = trick_seconds(trick, played, chance(&mut seed));
+                    quiet = 0.0;
+                    if now != trick.act {
+                        act.set(trick.act);
+                    }
+                    continue;
                 }
                 // A bot at work or waiting holds the pet where it stands.
                 let busy = *mood.peek() != "idle";
@@ -967,6 +1030,7 @@ fn Pet(pet: PetInfo, index: usize) -> Element {
         move || if *act.peek() == Act::Chat { close_chat() } else { open_chat() }
     };
     let mut close_for_menu = close_chat.clone();
+    let close_for_trick = close_chat.clone();
     let mut send_for_key = send.clone();
     rsx! {
         document::Stylesheet { href: STYLES }
@@ -992,6 +1056,28 @@ fn Pet(pet: PetInfo, index: usize) -> Element {
                             }
                         }
                         if menu() {
+                            // Tricks (stage 38.1): it does the one picked once, then carries on.
+                            div { class: "shrink-0 border-t border-hairline/50 px-2 pb-1 pt-1.5", "data-pet-tricks": true,
+                                p { class: "px-0.5 pb-1 text-[11px] font-medium text-ink-tertiary", "Do a trick" }
+                                div { class: "flex flex-wrap gap-1",
+                                    for (i, trick) in TRICKS.iter().enumerate() {
+                                        button {
+                                            key: "{i}",
+                                            r#type: "button",
+                                            "data-pet-trick": "{i}",
+                                            class: "rounded-full bg-ink/[0.05] px-2 py-0.5 text-[12px] text-ink hover:bg-ink/[0.1]",
+                                            onclick: {
+                                                let mut close = close_for_trick.clone();
+                                                move |_| {
+                                                    close();
+                                                    asked.set(Some(i));
+                                                }
+                                            },
+                                            "{trick.label(dog)}"
+                                        }
+                                    }
+                                }
+                            }
                             div { class: "shrink-0 border-t border-hairline/50 p-1",
                                 button { r#type: "button", class: "flex w-full rounded-lg px-2.5 py-1.5 text-left text-[13px] hover:bg-ink/[0.05]", onclick: move |_| open_catbot(), "Open Catbot" }
                                 button { r#type: "button", "data-pet-home": true, class: "flex w-full rounded-lg px-2.5 py-1.5 text-left text-[13px] hover:bg-ink/[0.05]", onclick: move |_| dioxus::desktop::window().close(), "Send {name} home" }
@@ -1167,6 +1253,27 @@ fn PetSprite(color: String, pose: String, name: String, #[props(default)] dog: b
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_trick_has_something_to_play_for_cat_and_dog() {
+        for dog in [false, true] {
+            for trick in TRICKS {
+                if let Some(pose) = trick.pose {
+                    assert!(play_seconds(dog, pose) > 0.3, "{} ({pose}) plays", trick.label(dog));
+                    assert!(manifest(dog)["poses"][pose].is_object(), "{pose} is a pose in the {} sheets", if dog { "dog's" } else { "cat's" });
+                }
+                assert!(!trick.label(dog).is_empty());
+                // What the pet is left doing is something the sheets can show.
+                assert!(anim(dog, &first_of(dog, pose(trick.act, "idle", None))).is_some());
+            }
+        }
+        // A dog's sheets differ: it bows and tilts its head where a cat chases its tail and washes.
+        assert_eq!((TRICKS[4].label(false), TRICKS[4].label(true)), ("Chase its tail", "Play bow"));
+        // A one-shot is held for its length and a moment; a rest longer; a nap as long as naps go.
+        assert_eq!(trick_seconds(&TRICKS[0], 1.5, 0.5), 3.0);
+        assert_eq!(trick_seconds(&TRICKS[7], 0.0, 0.0), 6.0);
+        assert!(trick_seconds(&TRICKS[9], 0.0, 0.0) >= NAP_FOR.0);
+    }
 
     #[test]
     fn pets_hear_when_their_bot_changes() {
