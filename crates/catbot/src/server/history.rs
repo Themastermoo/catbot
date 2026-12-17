@@ -6,7 +6,7 @@
 //!   (itself a change, so it can be undone too).
 //!
 //! Kept: name, instructions, AI and model, thinking, approval level, picture choice and colour,
-//! Codex access, read-only folders, role, description, skills, backup AIs and the picture's framing. A picture
+//! Codex access, extra folders, role, description, skills, backup AIs and the picture's framing. A picture
 //! replaced or removed isn't kept: its file goes.
 
 use std::sync::Arc;
@@ -27,7 +27,7 @@ const KEPT: [(&str, &str); 16] = [
     ("mark", "Picture"),
     ("color", "Colour"),
     ("codex", "Codex access"),
-    ("readFolders", "Read-only folders"),
+    ("extraFolders", "Extra folders"),
     ("title", "Role"),
     ("description", "Description"),
     ("skills", "Skills"),

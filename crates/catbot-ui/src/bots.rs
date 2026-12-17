@@ -82,6 +82,8 @@ pub struct Bot {
     pub codex: bool,
     /// Folders it may read but never change (Moo, 2026-12-16).
     pub read_folders: Vec<String>,
+    /// Every extra folder with whether it may change it: read-only or read and write (Moo, 2026-12-16).
+    pub extra_folders: Vec<(String, bool)>,
     /// Its answers get another look before they're done (stage 32.14).
     pub review_check: bool,
     /// Whether its computer has a Codex vault at all (stage 29.1): no switch without one.
@@ -232,6 +234,10 @@ impl Bot {
             approval_mode: wire["approvalMode"].as_str().unwrap_or("ask").to_string(),
             codex: wire["codex"].as_bool().unwrap_or(true),
             read_folders: wire["readFolders"].as_array().map(|l| l.iter().filter_map(Value::as_str).map(str::to_string).collect()).unwrap_or_default(),
+            extra_folders: wire["extraFolders"]
+                .as_array()
+                .map(|l| l.iter().filter_map(|f| Some((f["path"].as_str()?.to_string(), f["mode"] == "write"))).collect())
+                .unwrap_or_default(),
             review_check: wire["reviewCheck"] == true,
             codex_here: wire["codexHere"].as_bool().unwrap_or(true),
             allowed: wire["allowed"]

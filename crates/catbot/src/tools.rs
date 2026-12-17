@@ -266,6 +266,13 @@ fn show(path: &Path) -> String {
 }
 
 impl Workspace {
+    /// A bot's workspace for a turn: its own folder, the memory vault and the Codex (when it has
+    /// them) and its read-and-write extra folders to change; its read-only folders to read.
+    pub fn for_bot(bot: &crate::store::Bot, memory: Option<PathBuf>, codex: Option<PathBuf>, catbot: Option<(crate::catbot_tools::Access, Vec<Value>)>) -> Self {
+        let roots = std::iter::once(bot.folder.clone()).chain(memory).chain(codex).chain(bot.write_folders.iter().cloned()).collect();
+        Workspace { folder: bot.folder.clone(), roots, read_only: bot.read_folders.clone(), mode: bot.mode, catbot }
+    }
+
     /// A path the bot gave, made absolute and checked to be inside the folders it may change
     /// (links followed, including dangling symlinks whose target does not exist yet). A path in a
     /// read-only folder is refused here.
@@ -960,6 +967,93 @@ mod tests {
         // Without the setting, the folder is outside.
         ws.read_only.clear();
         assert!(plan(&ws, "read_file", &json!({ "path": path })).unwrap_err().contains("outside your folders"));
+    }
+
+    /// Lens's case (Moo, 2026-12-16): a bot with Generations as a read-and-write folder makes and
+    /// changes files there, still can't write anywhere else, and another bot's read-only folder
+    /// still refuses writes.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn read_and_write_folders_take_changes_and_nothing_else_does() {
+        let dir = tempfile::tempdir().unwrap();
+        let generations = dir.path().join("Generations");
+        let own = dir.path().join("bots/lens");
+        let memory = dir.path().join("memory");
+        for d in [&generations, &own, &memory, &dir.path().join("Projects")] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        std::fs::write(dir.path().join("Projects/notes.md"), "keep").unwrap();
+        let lens = crate::store::Bot {
+            id: "lens".into(),
+            name: "Lens".into(),
+            instructions: String::new(),
+            engine: "ollama".into(),
+            model: None,
+            mode: PermissionMode::AcceptEdits,
+            codex: false,
+            folder: own.clone(),
+            created_at: String::new(),
+            mark: crate::store::Mark::default(),
+            color: None,
+            effort: None,
+            read_folders: Vec::new(),
+            write_folders: vec![generations.clone()],
+        };
+        let ws = Workspace::for_bot(&lens, Some(memory.clone()), None, None);
+        let go = |name: &str, args: Value| {
+            let ws = ws.clone();
+            let planned = plan(&ws, name, &args);
+            async move {
+                let planned = planned?;
+                assert!(!planned.ask, "edits don't ask at this level");
+                run(&planned, &ws).await
+            }
+        };
+
+        // (1) It makes a project folder's file in Generations and changes it.
+        let prompt = generations.join("Fox Portrait/prompt.md");
+        let path = prompt.to_str().unwrap();
+        go("write_file", json!({ "path": path, "content": "a red fox" })).await.unwrap();
+        go("edit_file", json!({ "path": path, "old_text": "red", "new_text": "silver" })).await.unwrap();
+        assert_eq!(std::fs::read_to_string(&prompt).unwrap(), "a silver fox");
+        assert!(go("read_file", json!({ "path": path })).await.unwrap().contains("silver fox"));
+        // ...and in its own folder, as before.
+        go("write_file", json!({ "path": "draft.md", "content": "x" })).await.unwrap();
+        assert!(own.join("draft.md").exists());
+
+        // (2) Nowhere else: a neighbour of Generations, a look-alike name, a way out by .., a link out.
+        let lookalike = dir.path().join("Generations2/x.md");
+        std::fs::create_dir_all(lookalike.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(dir.path().join("Projects"), generations.join("out")).unwrap();
+        for outside in [
+            dir.path().join("Projects/notes.md"),
+            dir.path().join("Projects/new.md"),
+            lookalike.clone(),
+            generations.join("../Projects/notes.md"),
+            generations.join("out/notes.md"),
+        ] {
+            let refused = plan(&ws, "write_file", &json!({ "path": outside.to_str().unwrap(), "content": "changed" })).unwrap_err();
+            assert!(refused.contains("outside your folders"), "{}: {refused}", outside.display());
+        }
+        assert_eq!(std::fs::read_to_string(dir.path().join("Projects/notes.md")).unwrap(), "keep");
+        assert!(!lookalike.exists() && !dir.path().join("Projects/new.md").exists());
+
+        // The approval level still decides what asks there: at Ask, a write in Generations asks.
+        let asking = Workspace { mode: PermissionMode::Default, ..ws.clone() };
+        assert!(plan(&asking, "write_file", &json!({ "path": path, "content": "y" })).unwrap().ask);
+
+        // (3) Another bot with the same folder read-only still can't change it, even at full access.
+        let reader = crate::store::Bot { id: "other".into(), mode: PermissionMode::BypassPermissions, read_folders: vec![generations.clone()], write_folders: Vec::new(), ..lens.clone() };
+        let ro = Workspace::for_bot(&reader, Some(memory), None, None);
+        assert!(run(&plan(&ro, "read_file", &json!({ "path": path })).unwrap(), &ro).await.unwrap().contains("silver fox"));
+        for (tool, args) in [
+            ("write_file", json!({ "path": path, "content": "changed" })),
+            ("write_file", json!({ "path": generations.join("Other/new.md").to_str().unwrap(), "content": "new" })),
+            ("edit_file", json!({ "path": path, "old_text": "silver", "new_text": "blue" })),
+        ] {
+            assert!(plan(&ro, tool, &args).unwrap_err().contains("read-only"), "{tool}");
+        }
+        assert_eq!(std::fs::read_to_string(&prompt).unwrap(), "a silver fox");
     }
 
     #[cfg(unix)]

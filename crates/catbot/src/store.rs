@@ -130,6 +130,10 @@ pub struct Bot {
     pub effort: Option<String>,
     /// Folders it may read but never change, besides its own (Moo, 2026-12-16): absolute paths.
     pub read_folders: Vec<PathBuf>,
+    /// Folders it may read and change, besides its own (Moo, 2026-12-16): absolute paths. Kept in
+    /// the same column as `read_folders`, each with its mode. Its approval level still decides
+    /// whether a change there asks first.
+    pub write_folders: Vec<PathBuf>,
 }
 
 /// A bot's profile (stage 23): its role and description, its own picture (a file in `pictures/`)
@@ -1034,6 +1038,7 @@ impl Store {
             color: None,
             effort: None,
             read_folders: Vec::new(),
+            write_folders: Vec::new(),
         };
         self.conn.execute(
             "INSERT INTO bots (id, name, instructions, model, mode, codex, folder, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
@@ -1116,7 +1121,7 @@ impl Store {
         }
         self.conn.execute(
             "UPDATE bots SET name = ?2, instructions = ?3, model = ?4, mode = ?5, codex = ?6, mark = ?7, color = ?8, engine = ?9, effort = ?10, read_folders = ?11 WHERE id = ?1",
-            params![bot.id, name, bot.instructions, bot.model, bot.mode.as_str(), bot.codex, bot.mark.as_str(), bot.color, bot.engine, bot.effort, folders_text(&bot.read_folders)],
+            params![bot.id, name, bot.instructions, bot.model, bot.mode.as_str(), bot.codex, bot.mark.as_str(), bot.color, bot.engine, bot.effort, folders_text(&bot.read_folders, &bot.write_folders)],
         )?;
         Ok(())
     }
@@ -1724,6 +1729,7 @@ impl Store {
 
 fn bot_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Bot> {
     let mode: String = r.get(4)?;
+    let (read_folders, write_folders) = folders_from(r.get::<_, Option<String>>(12)?.as_deref());
     Ok(Bot {
         id: r.get(0)?,
         name: r.get(1)?,
@@ -1737,19 +1743,35 @@ fn bot_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Bot> {
         color: r.get::<_, Option<String>>(9)?.filter(|c| COLORS.contains(&c.as_str())),
         engine: r.get(10)?,
         effort: r.get::<_, Option<String>>(11)?.filter(|e| !e.is_empty()),
-        read_folders: r
-            .get::<_, Option<String>>(12)?
-            .and_then(|text| serde_json::from_str::<Vec<String>>(&text).ok())
-            .unwrap_or_default()
-            .into_iter()
-            .map(PathBuf::from)
-            .collect(),
+        read_folders,
+        write_folders,
     })
 }
 
-/// A bot's read-only folders as kept: a JSON list, or nothing for none.
-fn folders_text(folders: &[PathBuf]) -> Option<String> {
-    (!folders.is_empty()).then(|| serde_json::to_string(&folders.iter().map(|f| f.to_string_lossy()).collect::<Vec<_>>()).unwrap_or_default())
+/// A bot's extra folders as kept: a JSON list of `{"path", "mode": "read" | "write"}`. A bare
+/// path (how the first read-only folders were kept) is read-only.
+fn folders_from(text: Option<&str>) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    let (mut read, mut write) = (Vec::new(), Vec::new());
+    let items: Vec<serde_json::Value> = text.and_then(|t| serde_json::from_str(t).ok()).unwrap_or_default();
+    for item in items {
+        match (item.as_str(), item["path"].as_str()) {
+            (Some(path), _) => read.push(PathBuf::from(path)),
+            (None, Some(path)) if item["mode"] == "write" => write.push(PathBuf::from(path)),
+            (None, Some(path)) => read.push(PathBuf::from(path)),
+            _ => {}
+        }
+    }
+    (read, write)
+}
+
+/// A bot's extra folders as kept, or nothing for none.
+fn folders_text(read: &[PathBuf], write: &[PathBuf]) -> Option<String> {
+    let items: Vec<serde_json::Value> = read
+        .iter()
+        .map(|f| serde_json::json!({ "path": f.to_string_lossy(), "mode": "read" }))
+        .chain(write.iter().map(|f| serde_json::json!({ "path": f.to_string_lossy(), "mode": "write" })))
+        .collect();
+    (!items.is_empty()).then(|| serde_json::Value::from(items).to_string())
 }
 
 fn message_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Message> {
@@ -1823,6 +1845,19 @@ fn slug(name: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn extra_folders_are_kept_with_their_mode() {
+        // The first form kept bare paths: those stay read-only.
+        assert_eq!(folders_from(Some(r#"["/home/moo/Generations"]"#)), (vec![PathBuf::from("/home/moo/Generations")], Vec::new()));
+        assert_eq!(folders_from(None), (Vec::new(), Vec::new()));
+        assert_eq!(folders_from(Some("not json")), (Vec::new(), Vec::new()));
+        let read = vec![PathBuf::from("/srv/ref")];
+        let write = vec![PathBuf::from("/home/moo/Generations")];
+        let kept = folders_text(&read, &write).unwrap();
+        assert_eq!(folders_from(Some(&kept)), (read, write));
+        assert_eq!(folders_text(&[], &[]), None);
+    }
 
     fn store() -> (tempfile::TempDir, Store) {
         let dir = tempfile::tempdir().unwrap();

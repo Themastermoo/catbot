@@ -49,6 +49,13 @@ pub fn system_prompt(bot: &Bot, codex: Option<&Path>, memory: Option<&Path>, dep
             list.join(", ")
         ));
     }
+    if !bot.write_folders.is_empty() {
+        let list: Vec<String> = bot.write_folders.iter().map(|f| f.display().to_string()).collect();
+        prompt.push_str(&format!(
+            "\n\nYou may also read and change files in {}. Your approval level applies there as in your own folder.",
+            list.join(", ")
+        ));
+    }
     prompt.push_str("\n\nAnswer quick questions directly. For longer work in a conversation with the person, say briefly what \
         you are starting before the first slow step. While working, share a short update when you have a result, change \
         direction, or hit a blocker. If the person asks for quiet or a specific output format, follow that request.");
@@ -106,7 +113,7 @@ pub fn bot_turn(
         cli,
         isolated: true,
         approval_helper,
-        extra_dirs: memory.into_iter().chain(codex).collect(),
+        extra_dirs: memory.into_iter().chain(codex).chain(bot.write_folders.iter().cloned()).collect(),
         read_only_dirs: bot.read_folders.clone(),
         catbot_tools: None,
         effort: bot.effort.clone().filter(|e| crate::engines::find(&bot.engine).and_then(|engine| crate::engines::effort_levels(engine, "")).is_some_and(|l| l.contains(&e.as_str()))),
@@ -325,6 +332,24 @@ mod tests {
         let remembering = system_prompt(&bot, None, Some(Path::new("/home/moo/CatbotMemory")), Depth::Notes);
         assert!(remembering.contains("/home/moo/CatbotMemory") && remembering.contains("Bots/Scout.md"));
         assert!(!remembering.contains("Codex"));
+    }
+
+    #[test]
+    fn extra_folders_reach_claude_with_their_mode() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let mut bot = store.create_bot(NewBot { name: "Lens".into(), instructions: String::new(), model: None, mode: PermissionMode::AcceptEdits, codex: false }).unwrap();
+        bot.write_folders = vec!["/home/moo/Generations".into()];
+        bot.read_folders = vec!["/srv/reference".into()];
+        let turn = bot_turn(&bot, "hi".into(), crate::claude::Session::New("s".into()), vec!["claude".into()], None, None, None);
+        let args = crate::claude::args(&turn).join(" ");
+        // Read and write: added, with no rule against editing it.
+        assert!(args.contains("--add-dir /home/moo/Generations"), "{args}");
+        assert!(!args.contains("Edit(//home/moo/Generations"), "{args}");
+        // Read-only: added, editing denied.
+        assert!(args.contains("--add-dir /srv/reference") && args.contains("--disallowedTools Edit(//srv/reference/**)"), "{args}");
+        let prompt = system_prompt(&bot, None, None, Depth::Notes);
+        assert!(prompt.contains("read and change files in /home/moo/Generations") && prompt.contains("read /srv/reference"), "{prompt}");
     }
 
     #[test]

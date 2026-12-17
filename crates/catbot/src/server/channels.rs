@@ -408,6 +408,7 @@ mod tests {
             color: None,
             effort: None,
             read_folders: Vec::new(),
+            write_folders: Vec::new(),
         }
     }
 

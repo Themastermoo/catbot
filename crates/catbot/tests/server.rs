@@ -6526,13 +6526,59 @@ async fn a_bot_keeps_read_only_folders_in_its_settings() {
     let lens = listed["bots"].as_array().unwrap().iter().find(|b| b["id"] == bot.as_str()).unwrap().clone();
     assert_eq!(lens["readFolders"], json!(["/home/moo/Generations"]), "kept");
     let changes = s.call("GET", &format!("/api/bots/{bot}/history"), None).await.1;
-    assert!(changes["changes"].as_array().unwrap().iter().any(|c| c["what"] == "Read-only folders"), "{changes}");
+    assert!(changes["changes"].as_array().unwrap().iter().any(|c| c["what"] == "Extra folders"), "{changes}");
     // Only full paths, and never the whole disk.
     for wrong in [json!(["Generations"]), json!(["/"]), json!(["/home/../etc"]), json!("/home")] {
         assert_eq!(s.call("PATCH", &format!("/api/bots/{bot}"), Some(json!({ "readFolders": wrong }))).await.0, 400, "{wrong}");
     }
     let (_, cleared) = s.call("PATCH", &format!("/api/bots/{bot}"), Some(json!({ "readFolders": [] }))).await;
     assert_eq!(cleared["bot"]["readFolders"], json!([]));
+}
+
+#[tokio::test]
+async fn a_bots_extra_folders_are_read_only_or_read_and_write() {
+    let s = setup().await;
+    let (_, made) = s.call("POST", "/api/bots", Some(json!({ "name": "Lens" }))).await;
+    let bot = made["bot"]["id"].as_str().unwrap().to_string();
+    assert_eq!(made["bot"]["extraFolders"], json!([]), "none to start with");
+    let at = format!("/api/bots/{bot}");
+    let patch = |body: Value| s.call("PATCH", &at, Some(body));
+    let (status, set) = patch(json!({ "extraFolders": [
+        { "path": "/home/moo/Generations/", "mode": "write" },
+        { "path": "/srv/reference" },
+        { "path": "/home/moo/Generations", "mode": "read" },
+    ] })).await;
+    assert_eq!(status, 200, "{set}");
+    // Each once (the first wins), a missing mode is read-only.
+    assert_eq!(set["bot"]["extraFolders"], json!([{ "path": "/srv/reference", "mode": "read" }, { "path": "/home/moo/Generations", "mode": "write" }]));
+    assert_eq!(set["bot"]["readFolders"], json!(["/srv/reference"]), "only the read-only ones");
+    // Kept apart from the approval level, and kept.
+    let (_, ask) = patch(json!({ "approvalMode": "ask" })).await;
+    assert_eq!(ask["bot"]["extraFolders"], set["bot"]["extraFolders"]);
+    let listed = s.call("GET", "/api/bots", None).await.1;
+    let lens = listed["bots"].as_array().unwrap().iter().find(|b| b["id"] == bot.as_str()).unwrap().clone();
+    assert_eq!(lens["extraFolders"], set["bot"]["extraFolders"], "kept");
+    // In the settings history, and undone.
+    let changes = s.call("GET", &format!("/api/bots/{bot}/history"), None).await.1;
+    let change = changes["changes"].as_array().unwrap().iter().find(|c| c["what"] == "Extra folders").cloned().expect("a history line");
+    let (_, undone) = s.call("POST", &format!("/api/bots/{bot}/history/{}/undo", change["id"]), None).await;
+    assert_eq!(undone["bot"]["extraFolders"], json!([]), "{undone}");
+    // The first form still works: a list of paths, all read-only.
+    let (_, old) = patch(json!({ "readFolders": ["/home/moo/Generations"] })).await;
+    assert_eq!(old["bot"]["extraFolders"], json!([{ "path": "/home/moo/Generations", "mode": "read" }]));
+    // Refused: an unknown mode, a writable folder inside a read-only one, a relative path.
+    for wrong in [
+        json!([{ "path": "/home/moo/Generations", "mode": "admin" }]),
+        json!([{ "path": "/home/moo/Generations" }, { "path": "/home/moo/Generations/Lens", "mode": "write" }]),
+        json!([{ "path": "Generations", "mode": "write" }]),
+        json!([{ "path": "/", "mode": "write" }]),
+        json!([{ "mode": "write" }]),
+    ] {
+        assert_eq!(patch(json!({ "extraFolders": wrong })).await.0, 400, "{wrong}");
+    }
+    // A read-only folder inside a writable one is fine: it stays read-only.
+    let (status, nested) = patch(json!({ "extraFolders": [{ "path": "/home/moo/Generations", "mode": "write" }, { "path": "/home/moo/Generations/_Library" }] })).await;
+    assert_eq!(status, 200, "{nested}");
 }
 
 #[tokio::test]

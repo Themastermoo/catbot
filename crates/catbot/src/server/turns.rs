@@ -962,8 +962,7 @@ fn start_api(app: &Arc<App>, bot: &Bot, thread: &str, codex: Option<std::path::P
     // Its instructions go with every step, so it gets the folders, not every note (stage 37.9).
     let mut system = chat::system_prompt(bot, codex.as_deref(), app.memory.as_deref(), crate::map::Depth::Folders);
     system.push_str(&api::tool_guide(&bot.folder));
-    let roots = std::iter::once(bot.folder.clone()).chain(app.memory.clone()).chain(codex).collect();
-    let workspace = crate::tools::Workspace { folder: bot.folder.clone(), roots, read_only: bot.read_folders.clone(), mode: bot.mode, catbot: tools.map(|t| (t.access.clone(), t.tools.clone())) };
+    let workspace = crate::tools::Workspace::for_bot(bot, app.memory.clone(), codex, tools.map(|t| (t.access.clone(), t.tools.clone())));
     let effort = bot.effort.clone().filter(|e| engines::effort_levels(engine, &model).is_some_and(|l| l.contains(&e.as_str())));
     // An Ollama model goes as Catbot's copy with room for a longer chat (stage 37.1).
     let room = (engine.id == "ollama").then(|| Box::pin(super::local_ai::room(app.clone(), model.clone())) as api::Room);
@@ -990,8 +989,7 @@ fn start_agent(app: &Arc<App>, bot: &Bot, thread: &str, session: &Session, codex
         _ => String::new(),
     };
     let instructions = chat::system_prompt(bot, codex.as_deref(), app.memory.as_deref(), crate::map::Depth::Notes);
-    let roots = std::iter::once(bot.folder.clone()).chain(app.memory.clone()).chain(codex).collect();
-    let workspace = crate::tools::Workspace { folder: bot.folder.clone(), roots, read_only: bot.read_folders.clone(), mode: bot.mode, catbot: tools.map(|t| (t.access.clone(), t.tools.clone())) };
+    let workspace = crate::tools::Workspace::for_bot(bot, app.memory.clone(), codex, tools.map(|t| (t.access.clone(), t.tools.clone())));
     let session = match session {
         Session::Resume(id) => Some(id.clone()),
         Session::New(_) => None,
@@ -1024,8 +1022,7 @@ fn start_codex(
         _ => String::new(),
     };
     let instructions = chat::system_prompt(bot, codex.as_deref(), app.memory.as_deref(), crate::map::Depth::Notes);
-    let roots = std::iter::once(bot.folder.clone()).chain(app.memory.clone()).chain(codex).collect();
-    let workspace = crate::tools::Workspace { folder: bot.folder.clone(), roots, read_only: bot.read_folders.clone(), mode: bot.mode, catbot: tools.map(|t| (t.access.clone(), t.tools.clone())) };
+    let workspace = crate::tools::Workspace::for_bot(bot, app.memory.clone(), codex, tools.map(|t| (t.access.clone(), t.tools.clone())));
     let session = match session {
         Session::Resume(id) => Some(id.clone()),
         Session::New(_) => None,
@@ -1053,8 +1050,7 @@ fn start_pi(app: &Arc<App>, bot: &Bot, thread: &str, session: &Session, codex: O
         _ => String::new(),
     };
     let instructions = chat::system_prompt(bot, codex.as_deref(), app.memory.as_deref(), crate::map::Depth::Notes);
-    let roots = std::iter::once(bot.folder.clone()).chain(app.memory.clone()).chain(codex).collect();
-    let workspace = crate::tools::Workspace { folder: bot.folder.clone(), roots, read_only: bot.read_folders.clone(), mode: bot.mode, catbot: tools.map(|t| (t.access.clone(), t.tools.clone())) };
+    let workspace = crate::tools::Workspace::for_bot(bot, app.memory.clone(), codex, tools.map(|t| (t.access.clone(), t.tools.clone())));
     let (session, new) = match session {
         Session::Resume(id) => (id.clone(), false),
         Session::New(id) => (id.clone(), true),

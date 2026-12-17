@@ -1229,42 +1229,69 @@ fn apply_changes(bot: &mut Bot, body: &Value) -> Result<(), (StatusCode, String)
     if let Some(codex) = body["codex"].as_bool() {
         bot.codex = codex;
     }
-    if let Some(list) = body.get("readFolders").filter(|l| !l.is_null()) {
-        bot.read_folders = read_folders(list)?;
+    if let Some(list) = body.get("extraFolders").filter(|l| !l.is_null()) {
+        (bot.read_folders, bot.write_folders) = extra_folders(list)?;
+    } else if let Some(list) = body.get("readFolders").filter(|l| !l.is_null()) {
+        // The first form (a list of paths, all read-only), as older history entries keep it.
+        (bot.read_folders, bot.write_folders) = extra_folders(list)?;
     }
     Ok(())
 }
 
-/// A bot's read-only folders as a change gives them: a list of absolute paths, tidied, each once.
-fn read_folders(list: &Value) -> Result<Vec<std::path::PathBuf>, (StatusCode, String)> {
+/// A bot's extra folders as a change gives them: a list of `{"path", "mode": "read" | "write"}`
+/// (a bare path is read-only), tidied, each once. Gives the read-only ones, then the writable.
+fn extra_folders(list: &Value) -> Result<(Vec<std::path::PathBuf>, Vec<std::path::PathBuf>), (StatusCode, String)> {
+    use std::path::{Component, PathBuf};
     const MOST: usize = 20;
-    let items = list.as_array().ok_or_else(|| bad("readFolders must be a list of folders".to_string()))?;
-    let mut folders: Vec<std::path::PathBuf> = Vec::new();
+    let items = list.as_array().ok_or_else(|| bad("extraFolders must be a list of folders".to_string()))?;
+    let mut folders: Vec<(PathBuf, bool)> = Vec::new();
     for item in items {
-        let given = item.as_str().map(str::trim).ok_or_else(|| bad("each read-only folder must be a path".to_string()))?;
+        let (given, write) = match item {
+            Value::String(path) => (path.as_str(), false),
+            Value::Object(_) => {
+                let path = item["path"].as_str().ok_or_else(|| bad("each extra folder needs a path".to_string()))?;
+                let write = match item["mode"].as_str().unwrap_or("read") {
+                    "read" => false,
+                    "write" => true,
+                    other => return Err(bad(format!("unknown folder mode {other}: use read or write"))),
+                };
+                (path, write)
+            }
+            _ => return Err(bad("each extra folder must be a path".to_string())),
+        };
+        let given = given.trim();
         if given.is_empty() {
             continue;
         }
         let expanded = match given.strip_prefix("~/") {
-            Some(rest) => std::env::var_os("HOME").map(|home| std::path::PathBuf::from(home).join(rest)),
-            None => Some(std::path::PathBuf::from(given)),
+            Some(rest) => std::env::var_os("HOME").map(|home| PathBuf::from(home).join(rest)),
+            None => Some(PathBuf::from(given)),
         };
         let path = expanded.filter(|p| p.is_absolute()).ok_or_else(|| bad(format!("{given} isn't a full path: start it with / or ~/")))?;
-        let tidy: std::path::PathBuf = path.components().filter(|c| !matches!(c, std::path::Component::CurDir)).collect();
-        if tidy.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
+        let tidy: PathBuf = path.components().filter(|c| !matches!(c, Component::CurDir)).collect();
+        if tidy.components().any(|c| matches!(c, Component::ParentDir)) {
             return Err(bad(format!("{given} mustn't use ..")));
         }
         if tidy.parent().is_none() {
-            return Err(bad("the whole disk can't be a read-only folder".to_string()));
+            return Err(bad("the whole disk can't be an extra folder".to_string()));
         }
-        if !folders.contains(&tidy) {
-            folders.push(tidy);
+        if !folders.iter().any(|(f, _)| *f == tidy) {
+            folders.push((tidy, write));
         }
     }
     if folders.len() > MOST {
-        return Err(bad(format!("at most {MOST} read-only folders")));
+        return Err(bad(format!("at most {MOST} extra folders")));
     }
-    Ok(folders)
+    // A read-only folder always wins over a writable one around it, so a writable folder inside
+    // a read-only one would never be writable: refused, rather than kept and silently ignored.
+    for (inner, write) in &folders {
+        if let Some((outer, _)) = folders.iter().find(|(outer, w)| *write && !w && inner.starts_with(outer)) {
+            return Err(bad(format!("{} is inside the read-only folder {}, so it can't be changed", inner.display(), outer.display())));
+        }
+    }
+    let read = folders.iter().filter(|(_, w)| !w).map(|(f, _)| f.clone()).collect();
+    let write = folders.into_iter().filter(|(_, w)| *w).map(|(f, _)| f).collect();
+    Ok((read, write))
 }
 
 /// Once (stage 29.11): a chat where another bot answered may have kept that guest's AI session as
