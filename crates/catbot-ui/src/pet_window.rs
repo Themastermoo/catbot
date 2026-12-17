@@ -307,6 +307,8 @@ const CLIMB: f64 = 46.0;
 const CLIMB_MOST: f64 = 560.0;
 const CLIMB_LEAST: f64 = 70.0;
 const WALL_REACH: f64 = 520.0;
+/// How far over its feet a window's side may end for a pet to hop up onto it (CSS pixels).
+const WALL_HOP: f64 = 240.0;
 /// The gaps a pet jumps from one window top to the next, and how much higher or lower the far
 /// side may be (CSS pixels).
 const GAP: (f64, f64) = (12.0, 300.0);
@@ -340,6 +342,8 @@ struct Wall {
     id: String,
     edge: i32,
     top: i32,
+    /// Where the side ends, down the screen: a pet under it hops up to it first.
+    bottom: i32,
     left_side: bool,
 }
 
@@ -381,21 +385,21 @@ fn along(from: (i32, i32), to: (i32, i32), t: f64) -> (i32, i32) {
 fn side_of(surfaces: &[crate::pet_tops::Surface], p: &Perch, going_left: bool, drop: i32) -> Option<Wall> {
     let s = surfaces.iter().find(|s| s.id == p.id && s.left == p.left && s.right == p.right)?;
     let own = if going_left { s.left == s.whole.0 } else { s.right == s.whole.1 };
-    (own && s.bottom - s.y >= drop).then(|| Wall { id: s.id.clone(), edge: if going_left { s.left } else { s.right }, top: s.y, left_side: going_left })
+    (own && s.bottom - s.y >= drop).then(|| Wall { id: s.id.clone(), edge: if going_left { s.left } else { s.right }, top: s.y, bottom: s.bottom, left_side: going_left })
 }
 
 /// A window's side to climb, for a pet whose middle is at `x` with its feet at `feet`: the top
-/// `least` to `most` over its feet, the side coming down to its feet, within `reach` across.
-/// Picked by `roll` (0..1).
-fn wall_near(surfaces: &[crate::pet_tops::Surface], x: i32, feet: i32, reach: i32, (least, most): (i32, i32), roll: f64) -> Option<Wall> {
+/// `least` to `most` over its feet, the side coming down to its feet or to within a `hop` over
+/// them, within `reach` across. Picked by `roll` (0..1).
+fn wall_near(surfaces: &[crate::pet_tops::Surface], x: i32, feet: i32, reach: i32, (least, most): (i32, i32), hop: i32, roll: f64) -> Option<Wall> {
     let mut walls = Vec::new();
     for s in surfaces {
-        if feet - s.y < least || feet - s.y > most || s.bottom < feet - 12 {
+        if feet - s.y < least || feet - s.y > most || s.bottom < feet - hop {
             continue;
         }
         for (edge, own, left_side) in [(s.left, s.left == s.whole.0, true), (s.right, s.right == s.whole.1, false)] {
             if own && (edge - x).abs() <= reach {
-                walls.push(Wall { id: s.id.clone(), edge, top: s.y, left_side });
+                walls.push(Wall { id: s.id.clone(), edge, top: s.y, bottom: s.bottom, left_side });
             }
         }
     }
@@ -836,7 +840,7 @@ fn Pet(pet: PetInfo, index: usize) -> Element {
                     looked = if perch.is_some() || wall.is_some() { 0.1 } else { 0.5 };
                     surfaces = crate::pet_tops::surfaces(span(&desktop));
                 }
-                if !matches!(now, Act::Run | Act::Climb | Act::Hang | Act::PullUp | Act::LetDown) {
+                if !matches!(now, Act::Run | Act::Leap | Act::Climb | Act::Hang | Act::PullUp | Act::LetDown) {
                     wall = None;
                 }
                 if !matches!(now, Act::Run | Act::Leap) {
@@ -941,7 +945,7 @@ fn Pet(pet: PetInfo, index: usize) -> Element {
                                     Some(Motion::LetDown(a, b, t)) => Some(Motion::LetDown((a.0 + dx, a.1 + dy), (b.0 + dx, b.1 + dy), t)),
                                     other => other,
                                 };
-                                wall = Some(Wall { edge, top: s.y, ..wl });
+                                wall = Some(Wall { edge, top: s.y, bottom: s.bottom, ..wl });
                                 continue;
                             }
                         }
@@ -1026,7 +1030,11 @@ fn Pet(pet: PetInfo, index: usize) -> Element {
                         let t = t + dt / LEAP;
                         let (x, y) = arc(from, to, t, 70.0 * scale);
                         window.set_outer_position(PhysicalPosition::new(x, y));
-                        if t >= 1.0 {
+                        if t >= 1.0 && wall.is_some() {
+                            // A hop onto a window's side (stage 38.4): it holds on and climbs.
+                            motion = Some(Motion::Climb);
+                            act.set(Act::Climb);
+                        } else if t >= 1.0 {
                             motion = Some(Motion::Land(LANDING));
                             act.set(Act::Land);
                         } else {
@@ -1115,8 +1123,14 @@ fn Pet(pet: PetInfo, index: usize) -> Element {
                             (After::Climb, Some(wl), Some(_)) => {
                                 facing_left.set(wl.facing_left());
                                 perch = None;
-                                motion = Some(Motion::Climb);
-                                act.set(Act::Climb);
+                                if wl.bottom < at.y + h - (12.0 * scale) as i32 {
+                                    // The side ends over its head: a hop up onto it first.
+                                    motion = Some(Motion::Leap((x, at.y), (x, wl.bottom - h), 0.0));
+                                    act.set(Act::Leap);
+                                } else {
+                                    motion = Some(Motion::Climb);
+                                    act.set(Act::Climb);
+                                }
                             }
                             (After::LetDown, Some(wl), Some(g)) => {
                                 // Round to face the window, and backwards over the edge.
@@ -1351,7 +1365,7 @@ fn Pet(pet: PetInfo, index: usize) -> Element {
                     if (0.15..0.27).contains(&roll)
                         && now != Act::Sleep
                         && let Some(g) = grips
-                        && let Some(wl) = wall_near(&surfaces, at.x + w / 2, at.y + h, (WALL_REACH * scale) as i32, ((CLIMB_LEAST * scale) as i32, (CLIMB_MOST * scale) as i32), chance(&mut seed))
+                        && let Some(wl) = wall_near(&surfaces, at.x + w / 2, at.y + h, (WALL_REACH * scale) as i32, ((CLIMB_LEAST * scale) as i32, (CLIMB_MOST * scale) as i32), (WALL_HOP * scale) as i32, chance(&mut seed))
                     {
                         let to = wl.climbing(&g, scale);
                         if to >= lo - w / 2 && to + w <= hi + w / 2 {
@@ -1775,7 +1789,7 @@ mod tests {
         assert_eq!(window_x(1000, 74.0, true, 1.0), 1000 - 26);
         assert_eq!(window_x(1000, 74.0, false, 2.0), 1000 - 156);
         let g = Holds { wall: 74.0, hang: (74.0, 22.0), top: (30.0, 77.0), ground: 77.0 };
-        let left = Wall { id: "w".into(), edge: 500, top: 300, left_side: true };
+        let left = Wall { id: "w".into(), edge: 500, top: 300, bottom: 700, left_side: true };
         let right = Wall { edge: 900, left_side: false, ..left.clone() };
         assert!(!left.facing_left() && right.facing_left(), "it faces the window");
         assert_eq!(left.climbing(&g, 1.0), 422);
@@ -1792,11 +1806,14 @@ mod tests {
             Surface::of("high", 2000, 2400, 100, 1000),
         ];
         // From the ground (feet at 1000): the near side of "a", whose side comes down to it.
-        let wall = wall_near(&tops, 200, 1000, 520, (70, 560), 0.9).unwrap();
-        assert_eq!((wall.id.as_str(), wall.edge, wall.top, wall.left_side), ("a", 400, 500, true));
-        assert!(!wall_near(&tops, 1000, 1000, 520, (70, 560), 0.0).unwrap().left_side, "its right side from the right");
-        assert_eq!(wall_near(&tops, 200, 560, 520, (70, 560), 0.0), None, "the top is not far enough over it");
-        assert_eq!(wall_near(&tops, 2200, 1000, 520, (70, 560), 0.0), None, "too high to climb");
+        let wall = wall_near(&tops, 200, 1000, 520, (70, 560), 12, 0.9).unwrap();
+        assert_eq!((wall.id.as_str(), wall.edge, wall.top, wall.bottom, wall.left_side), ("a", 400, 500, 1000, true));
+        assert!(!wall_near(&tops, 1000, 1000, 520, (70, 560), 12, 0.0).unwrap().left_side, "its right side from the right");
+        assert_eq!(wall_near(&tops, 200, 560, 520, (70, 560), 12, 0.0), None, "the top is not far enough over it");
+        assert_eq!(wall_near(&tops, 2200, 1000, 520, (70, 560), 12, 0.0), None, "too high to climb");
+        // "b" ends 200 over the ground: only a pet that can hop that high gets onto its side.
+        assert_eq!(wall_near(&tops, 1600, 1000, 520, (70, 560), 12, 0.0), None);
+        assert_eq!(wall_near(&tops, 1600, 1000, 520, (70, 560), 240, 0.0).unwrap().id, "b");
         // On "b", only its right end is its own side.
         let on_b = Perch { id: "b".into(), left: 1200, right: 1500, feet: 480 };
         assert_eq!(side_of(&tops, &on_b, true, 70), None);
