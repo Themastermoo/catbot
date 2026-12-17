@@ -919,7 +919,7 @@ mod tests {
             earlier: vec![(true, "Plant carrots?".into()), (false, "Yes, in spring.".into())],
             text: "And beans?".into(),
             pictures: Vec::new(),
-            workspace: Workspace { folder: PathBuf::from("/tmp/b"), roots: vec![PathBuf::from("/tmp/b"), PathBuf::from("/tmp/vault")], mode: PermissionMode::Default, catbot: None },
+            workspace: Workspace { folder: PathBuf::from("/tmp/b"), roots: vec![PathBuf::from("/tmp/b"), PathBuf::from("/tmp/vault")], read_only: Vec::new(), mode: PermissionMode::Default, catbot: None },
             mcp: Some(json!({ "name": "catbot", "command": "/bin/catbot", "args": ["approval-mcp", "-"], "env": [{ "name": "K", "value": "v" }] })),
             effort: None,
             plan: None,

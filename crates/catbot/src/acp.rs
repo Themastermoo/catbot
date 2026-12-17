@@ -612,7 +612,7 @@ pub async fn ask_models(engine: &'static Engine, program: PathBuf, env: Vec<(Str
     let link = Link { stdin: Arc::new(tokio::sync::Mutex::new(stdin)), waiting: Arc::default(), next: Arc::default() };
     // Nothing listens for what it says along the way: there's no chat.
     let (tx, _) = mpsc::channel(1);
-    let workspace = Workspace { folder: folder.clone(), roots: vec![folder.clone()], mode: PermissionMode::Default, catbot: None };
+    let workspace = Workspace { folder: folder.clone(), roots: vec![folder.clone()], read_only: Vec::new(), mode: PermissionMode::Default, catbot: None };
     let reader = AbortOnDrop(tokio::spawn(read(stdout, link.clone(), tx, Answerer::local(), Arc::default(), workspace)));
     let asked = async {
         let init = link
@@ -861,7 +861,11 @@ async fn serve(method: &str, id: &Value, params: &Value, link: &Link, tx: &mpsc:
             // In AcceptEdits/Auto, only auto-allow file edits/deletes/moves when every referenced
             // target path resolves inside the bot's workspace roots.
             let edit_inside = !target_paths.is_empty() && target_paths.iter().all(|p| workspace.resolve(p).is_ok());
+            // A change to a read-only folder is refused at every approval level.
+            let into_read_only = matches!(kind, Some("edit" | "delete" | "move"))
+                && target_paths.iter().any(|p| workspace.resolve_read(p).is_ok() && workspace.resolve(p).is_err());
             let decision = match workspace.mode {
+                _ if into_read_only => Decision::Deny("That folder is read-only for this bot.".into()),
                 PermissionMode::BypassPermissions => Decision::Allow,
                 PermissionMode::Plan if mutating => Decision::Deny("Plan mode refuses changes.".into()),
                 PermissionMode::AcceptEdits | PermissionMode::Auto if matches!(kind, Some("edit" | "delete" | "move")) && edit_inside => Decision::Allow,
@@ -891,7 +895,7 @@ async fn serve(method: &str, id: &Value, params: &Value, link: &Link, tx: &mpsc:
             };
             link.reply(id, json!({ "outcome": outcome })).await;
         }
-        "fs/read_text_file" => match file_of(params, workspace) {
+        "fs/read_text_file" => match file_of(params, workspace, false) {
             Ok(path) => {
                 const MAX_ACP_READ_BYTES: u64 = 10 * 1024 * 1024;
                 match tokio::fs::metadata(&path).await {
@@ -921,7 +925,7 @@ async fn serve(method: &str, id: &Value, params: &Value, link: &Link, tx: &mpsc:
             }
             Err(problem) => link.refuse(id, -32602, &problem).await,
         },
-        "fs/write_text_file" => match (file_of(params, workspace), params["content"].as_str()) {
+        "fs/write_text_file" => match (file_of(params, workspace, true), params["content"].as_str()) {
             (Ok(path), Some(content)) => {
                 if workspace.mode == PermissionMode::Plan {
                     link.refuse(id, -32602, "Plan mode: writing files is not allowed.").await;
@@ -946,7 +950,7 @@ async fn serve(method: &str, id: &Value, params: &Value, link: &Link, tx: &mpsc:
                     }
                 }
                 // Re-verify confinement right before writing (guards against symlink swaps during approval).
-                let Ok(path) = file_of(params, workspace) else {
+                let Ok(path) = file_of(params, workspace, true) else {
                     link.refuse(id, -32602, "path is outside the bot's folders").await;
                     return;
                 };
@@ -965,13 +969,13 @@ async fn serve(method: &str, id: &Value, params: &Value, link: &Link, tx: &mpsc:
     }
 }
 
-/// A file the agent named: absolute, and inside the bot's folders.
-fn file_of(params: &Value, workspace: &Workspace) -> Result<PathBuf, String> {
+/// A file the agent named: absolute, and inside the bot's folders (for `writing`, those it may change).
+fn file_of(params: &Value, workspace: &Workspace, writing: bool) -> Result<PathBuf, String> {
     let path = params["path"].as_str().ok_or("no path given")?;
     if !std::path::Path::new(path).is_absolute() {
         return Err("file paths must be absolute".into());
     }
-    workspace.resolve(path)
+    if writing { workspace.resolve(path) } else { workspace.resolve_read(path) }
 }
 
 /// The line an agent prints with its sign-in link (Antigravity's words).
@@ -1250,7 +1254,7 @@ mod tests {
             instructions: "You are Scout.".into(),
             earlier: vec![(true, "Plant carrots?".into()), (false, "Yes, in spring.".into())],
             text: "And beans?".into(),
-            workspace: Workspace { folder: PathBuf::from("/tmp"), roots: vec![PathBuf::from("/tmp")], mode: PermissionMode::Default, catbot: None },
+            workspace: Workspace { folder: PathBuf::from("/tmp"), roots: vec![PathBuf::from("/tmp")], read_only: Vec::new(), mode: PermissionMode::Default, catbot: None },
             mcp: Vec::new(),
             effort: None,
             env: Vec::new(),

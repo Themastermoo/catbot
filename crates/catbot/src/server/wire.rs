@@ -157,6 +157,8 @@ pub fn bot(store: &Store, bot: &Bot, activity: Activity<'_>, messages: Option<us
         // Catbot's own: which mascot it wears, and whether it may use the Codex vault.
         "mark": bot.mark.as_str(),
         "codex": bot.codex,
+        // Catbot's own: folders it may read but never change (Moo, 2026-12-16).
+        "readFolders": bot.read_folders.iter().map(|f| f.display().to_string()).collect::<Vec<_>>(),
         // Catbot's own: its answers get another look before they're done (stage 32.14).
         "reviewCheck": super::review::is_on(store, &bot.id),
         // Catbot's own: the Chief of Staff wears a star.

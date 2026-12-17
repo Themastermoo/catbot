@@ -346,6 +346,7 @@ async fn ask_claude(app: &App, bot: &Bot, system: &str, prompt: &str) -> Result<
         isolated: true,
         approval_helper: None,
         extra_dirs: Vec::new(),
+        read_only_dirs: Vec::new(),
         catbot_tools: None,
         effort: None,
     };

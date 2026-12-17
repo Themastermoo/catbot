@@ -37,6 +37,9 @@ pub struct Workspace {
     pub folder: PathBuf,
     /// Every folder it may read and write (its own first).
     pub roots: Vec<PathBuf>,
+    /// Folders it may read but never change, at any approval level (Moo, 2026-12-16). One inside
+    /// a writable root stays read-only.
+    pub read_only: Vec<PathBuf>,
     pub mode: PermissionMode,
     /// Catbot's own tools for this turn (`catbot_tools.rs`), if it has any: where, and which.
     pub catbot: Option<(crate::catbot_tools::Access, Vec<Value>)>,
@@ -170,7 +173,7 @@ pub fn plan(ws: &Workspace, name: &str, args: &Value) -> Result<Planned, String>
     let refuse_in_plan = || Err("This bot is in plan mode: it may look, but change nothing. Describe the change instead.".to_string());
     Ok(match name {
         "read_file" => {
-            let file = ws.resolve(&text("path")?)?;
+            let file = ws.resolve_read(&text("path")?)?;
             let section = args["section"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(|s| s.trim_start_matches('#').trim().to_string());
             let part = match (section, args["offset"].as_u64(), args["limit"].as_u64()) {
                 (Some(section), _, _) => Part::Section(section),
@@ -183,11 +186,11 @@ pub fn plan(ws: &Workspace, name: &str, args: &Value) -> Result<Planned, String>
             Planned { shown: "Read", input: json!({ "file_path": show(&file) }), ask: false, work: Work::Read { file, part } }
         }
         "list_files" => {
-            let dir = ws.resolve(args["path"].as_str().unwrap_or("."))?;
+            let dir = ws.resolve_read(args["path"].as_str().unwrap_or("."))?;
             Planned { shown: "List", input: json!({ "path": show(&dir) }), ask: false, work: Work::List { dir } }
         }
         "search_files" => {
-            let dir = ws.resolve(args["path"].as_str().unwrap_or("."))?;
+            let dir = ws.resolve_read(args["path"].as_str().unwrap_or("."))?;
             let text = text("text")?;
             if text.trim().is_empty() {
                 return Err("search_files needs some text to look for".into());
@@ -218,7 +221,9 @@ pub fn plan(ws: &Workspace, name: &str, args: &Value) -> Result<Planned, String>
                 return refuse_in_plan();
             }
             let command = text("command")?;
-            let ask = ws.mode != PermissionMode::BypassPermissions;
+            // A command that names a read-only folder always asks: Catbot can't tell from the
+            // words whether it would change something there.
+            let ask = ws.mode != PermissionMode::BypassPermissions || ws.names_read_only(&command);
             Planned { shown: "Bash", input: json!({ "command": command }), ask, work: Work::Run { command } }
         }
         CATBOT_TOOL | CATBOT_TOOL_DETAILS => {
@@ -261,9 +266,42 @@ fn show(path: &Path) -> String {
 }
 
 impl Workspace {
-    /// A path the bot gave, made absolute and checked to be inside its folders (links followed,
-    /// including dangling symlinks whose target does not exist yet).
+    /// A path the bot gave, made absolute and checked to be inside the folders it may change
+    /// (links followed, including dangling symlinks whose target does not exist yet). A path in a
+    /// read-only folder is refused here.
     pub fn resolve(&self, given: &str) -> Result<PathBuf, String> {
+        let (path, real) = self.locate(given)?;
+        if inside(&real, &self.read_only) {
+            return Err(format!("{} is in a read-only folder: you can read it but not change it.", given.trim()));
+        }
+        if inside(&real, &self.roots) {
+            Ok(path)
+        } else {
+            Err(self.outside(given))
+        }
+    }
+
+    /// Like [`resolve`](Self::resolve), for reading: the read-only folders count too.
+    pub fn resolve_read(&self, given: &str) -> Result<PathBuf, String> {
+        let (path, real) = self.locate(given)?;
+        if inside(&real, &self.roots) || inside(&real, &self.read_only) {
+            Ok(path)
+        } else {
+            Err(self.outside(given))
+        }
+    }
+
+    /// Whether a command's words name one of the read-only folders (as given, or with links followed).
+    pub fn names_read_only(&self, command: &str) -> bool {
+        self.read_only.iter().any(|root| {
+            let given = root.to_string_lossy();
+            let real = root.canonicalize().map(|r| r.to_string_lossy().into_owned()).unwrap_or_default();
+            (!given.is_empty() && command.contains(given.trim_end_matches('/'))) || (!real.is_empty() && command.contains(&real))
+        })
+    }
+
+    /// The path made absolute and tidied, and where it really leads.
+    fn locate(&self, given: &str) -> Result<(PathBuf, PathBuf), String> {
         let given = given.trim();
         if given.is_empty() {
             return Err("give a path".into());
@@ -272,13 +310,22 @@ impl Workspace {
         let joined = if raw.is_absolute() { raw.to_path_buf() } else { self.folder.join(raw) };
         let path = tidy(&joined);
         let real = real_path(&path)?;
-        let inside = self.roots.iter().filter_map(|root| root.canonicalize().ok()).any(|root| real.starts_with(&root));
-        if inside {
-            Ok(path)
-        } else {
-            Err(format!("{given} is outside your folders; you can only use {}.", self.roots.iter().map(|r| r.display().to_string()).collect::<Vec<_>>().join(", ")))
-        }
+        Ok((path, real))
     }
+
+    fn outside(&self, given: &str) -> String {
+        let mut words = format!("{} is outside your folders; you can only use {}", given.trim(), self.roots.iter().map(|r| r.display().to_string()).collect::<Vec<_>>().join(", "));
+        if !self.read_only.is_empty() {
+            words.push_str(&format!(", and read {}", self.read_only.iter().map(|r| r.display().to_string()).collect::<Vec<_>>().join(", ")));
+        }
+        words.push('.');
+        words
+    }
+}
+
+/// Whether `real` (links already followed) is in one of `roots`.
+fn inside(real: &Path, roots: &[PathBuf]) -> bool {
+    roots.iter().filter_map(|root| root.canonicalize().ok()).any(|root| real.starts_with(&root))
 }
 
 /// `a/./b/../c` → `a/c`, without touching the disk.
@@ -354,7 +401,7 @@ pub async fn run(planned: &Planned, ws: &Workspace) -> Result<String, String> {
             None => Err("Catbot's tools aren't open to this turn".into()),
         },
         Work::Read { file, part } => {
-            let file = ws.resolve(&file.to_string_lossy())?;
+            let file = ws.resolve_read(&file.to_string_lossy())?;
             let meta = tokio::fs::metadata(&file).await.map_err(|e| format!("couldn't read {}: {e}", file.display()))?;
             if meta.len() > MAX_FILE_BYTES {
                 return Err(format!("{} is too large to read as text ({} bytes)", file.display(), meta.len()));
@@ -368,7 +415,7 @@ pub async fn run(planned: &Planned, ws: &Workspace) -> Result<String, String> {
             read_part(&lines, part)
         }
         Work::List { dir } => {
-            let dir = ws.resolve(&dir.to_string_lossy())?;
+            let dir = ws.resolve_read(&dir.to_string_lossy())?;
             let mut read = tokio::fs::read_dir(&dir).await.map_err(|e| format!("couldn't list {}: {e}", dir.display()))?;
             let mut names = Vec::new();
             while let Ok(Some(entry)) = read.next_entry().await {
@@ -390,7 +437,7 @@ pub async fn run(planned: &Planned, ws: &Workspace) -> Result<String, String> {
             Ok(if out.is_empty() { "(empty folder)".into() } else { out })
         }
         Work::Search { dir, text } => {
-            let dir = ws.resolve(&dir.to_string_lossy())?;
+            let dir = ws.resolve_read(&dir.to_string_lossy())?;
             let text = text.to_lowercase();
             tokio::task::spawn_blocking(move || search(&dir, &text)).await.map_err(|e| e.to_string())
         }
@@ -842,7 +889,7 @@ mod tests {
         std::fs::create_dir_all(&folder).unwrap();
         std::fs::create_dir_all(&memory).unwrap();
         std::fs::write(dir.path().join("secret.txt"), "no").unwrap();
-        let ws = Workspace { folder: folder.clone(), roots: vec![folder, memory], mode, catbot: None };
+        let ws = Workspace { folder: folder.clone(), roots: vec![folder, memory], read_only: Vec::new(), mode, catbot: None };
         (dir, ws)
     }
 
@@ -866,6 +913,69 @@ mod tests {
             std::os::unix::fs::symlink(dir.path().join("bot"), dir.path().join("bot/loop")).unwrap();
             assert_eq!(search(&dir.path().join("bot"), "no"), "No matches.");
         }
+    }
+
+    #[tokio::test]
+    async fn read_only_folders_are_read_but_never_written() {
+        let (dir, mut ws) = workspace(PermissionMode::BypassPermissions);
+        let pictures = dir.path().join("pictures");
+        std::fs::create_dir_all(pictures.join("set")).unwrap();
+        std::fs::write(pictures.join("set/prompt.md"), "a red fox").unwrap();
+        // One inside a writable root stays read-only too.
+        std::fs::create_dir_all(dir.path().join("bot/shelf")).unwrap();
+        ws.read_only = vec![pictures.clone(), dir.path().join("bot/shelf")];
+        let file = pictures.join("set/prompt.md");
+        let path = file.to_str().unwrap();
+
+        // Reading, listing and searching there work.
+        let read = plan(&ws, "read_file", &json!({ "path": path })).unwrap();
+        assert!(!read.ask);
+        assert!(run(&read, &ws).await.unwrap().contains("a red fox"));
+        let listed = run(&plan(&ws, "list_files", &json!({ "path": pictures.to_str().unwrap() })).unwrap(), &ws).await.unwrap();
+        assert_eq!(listed, "set/");
+        let found = run(&plan(&ws, "search_files", &json!({ "path": pictures.to_str().unwrap(), "text": "fox" })).unwrap(), &ws).await.unwrap();
+        assert!(found.contains("prompt.md"), "{found}");
+
+        // Writing and editing there are refused, even with nothing asked first.
+        for (tool, args) in [
+            ("write_file", json!({ "path": path, "content": "changed" })),
+            ("write_file", json!({ "path": pictures.join("new.md").to_str().unwrap(), "content": "new" })),
+            ("edit_file", json!({ "path": path, "old_text": "red", "new_text": "blue" })),
+            ("write_file", json!({ "path": "shelf/x.md", "content": "x" })),
+        ] {
+            let refused = plan(&ws, tool, &args).unwrap_err();
+            assert!(refused.contains("read-only"), "{tool}: {refused}");
+        }
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "a red fox");
+        assert!(!pictures.join("new.md").exists());
+        // A planned write is checked again when it runs.
+        let sneaky = Planned { shown: "Write", input: json!({}), ask: false, work: Work::Write { file: file.clone(), content: "changed".into() } };
+        assert!(run(&sneaky, &ws).await.unwrap_err().contains("read-only"));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "a red fox");
+
+        // A command naming a read-only folder asks, at any approval level.
+        assert!(plan(&ws, "run_command", &json!({ "command": format!("rm -r {}", pictures.display()) })).unwrap().ask);
+        assert!(!plan(&ws, "run_command", &json!({ "command": "ls" })).unwrap().ask);
+
+        // Without the setting, the folder is outside.
+        ws.read_only.clear();
+        assert!(plan(&ws, "read_file", &json!({ "path": path })).unwrap_err().contains("outside your folders"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn links_out_of_read_only_folders_are_refused() {
+        let (dir, mut ws) = workspace(PermissionMode::Default);
+        let pictures = dir.path().join("pictures");
+        std::fs::create_dir_all(&pictures).unwrap();
+        ws.read_only = vec![pictures.clone()];
+        // A link in the read-only folder that leads outside every folder is outside.
+        std::os::unix::fs::symlink(dir.path().join("secret.txt"), pictures.join("leak")).unwrap();
+        assert!(ws.resolve_read(pictures.join("leak").to_str().unwrap()).unwrap_err().contains("outside"));
+        // A link in the bot's own folder into the read-only folder reads, but doesn't write.
+        std::os::unix::fs::symlink(&pictures, dir.path().join("bot/pics")).unwrap();
+        assert!(ws.resolve_read("pics/a.md").is_ok());
+        assert!(ws.resolve("pics/a.md").unwrap_err().contains("read-only"));
     }
 
     #[test]

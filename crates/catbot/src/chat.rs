@@ -42,6 +42,13 @@ pub fn system_prompt(bot: &Bot, codex: Option<&Path>, memory: Option<&Path>, dep
         "\n\nYour own working folder is {}. Keep your files there; other bots have their own folders.",
         bot.folder.display()
     ));
+    if !bot.read_folders.is_empty() {
+        let list: Vec<String> = bot.read_folders.iter().map(|f| f.display().to_string()).collect();
+        prompt.push_str(&format!(
+            "\n\nYou may also read {}, but never change anything there: Catbot refuses writes, edits and deletes in those folders.",
+            list.join(", ")
+        ));
+    }
     prompt.push_str("\n\nAnswer quick questions directly. For longer work in a conversation with the person, say briefly what \
         you are starting before the first slow step. While working, share a short update when you have a result, change \
         direction, or hit a blocker. If the person asks for quiet or a specific output format, follow that request.");
@@ -100,6 +107,7 @@ pub fn bot_turn(
         isolated: true,
         approval_helper,
         extra_dirs: memory.into_iter().chain(codex).collect(),
+        read_only_dirs: bot.read_folders.clone(),
         catbot_tools: None,
         effort: bot.effort.clone().filter(|e| crate::engines::find(&bot.engine).and_then(|engine| crate::engines::effort_levels(engine, "")).is_some_and(|l| l.contains(&e.as_str()))),
     }

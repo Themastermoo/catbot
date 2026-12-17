@@ -407,6 +407,7 @@ mod tests {
             mark: crate::store::Mark::CatHead,
             color: None,
             effort: None,
+            read_folders: Vec::new(),
         }
     }
 

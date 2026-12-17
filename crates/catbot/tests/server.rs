@@ -6511,6 +6511,31 @@ async fn a_bots_settings_are_kept_in_its_history_and_undone() {
 }
 
 #[tokio::test]
+async fn a_bot_keeps_read_only_folders_in_its_settings() {
+    let s = setup().await;
+    let (_, made) = s.call("POST", "/api/bots", Some(json!({ "name": "Lens" }))).await;
+    let bot = made["bot"]["id"].as_str().unwrap().to_string();
+    assert_eq!(made["bot"]["readFolders"], json!([]), "none to start with");
+    let (status, set) = s.call("PATCH", &format!("/api/bots/{bot}"), Some(json!({ "readFolders": ["/home/moo/Generations/", " /home/moo/Generations ", ""] }))).await;
+    assert_eq!(status, 200, "{set}");
+    assert_eq!(set["bot"]["readFolders"], json!(["/home/moo/Generations"]), "tidied, each once");
+    // Kept apart from the approval level: changing one leaves the other.
+    let (_, full) = s.call("PATCH", &format!("/api/bots/{bot}"), Some(json!({ "approvalMode": "full" }))).await;
+    assert_eq!(full["bot"]["readFolders"], json!(["/home/moo/Generations"]));
+    let listed = s.call("GET", "/api/bots", None).await.1;
+    let lens = listed["bots"].as_array().unwrap().iter().find(|b| b["id"] == bot.as_str()).unwrap().clone();
+    assert_eq!(lens["readFolders"], json!(["/home/moo/Generations"]), "kept");
+    let changes = s.call("GET", &format!("/api/bots/{bot}/history"), None).await.1;
+    assert!(changes["changes"].as_array().unwrap().iter().any(|c| c["what"] == "Read-only folders"), "{changes}");
+    // Only full paths, and never the whole disk.
+    for wrong in [json!(["Generations"]), json!(["/"]), json!(["/home/../etc"]), json!("/home")] {
+        assert_eq!(s.call("PATCH", &format!("/api/bots/{bot}"), Some(json!({ "readFolders": wrong }))).await.0, 400, "{wrong}");
+    }
+    let (_, cleared) = s.call("PATCH", &format!("/api/bots/{bot}"), Some(json!({ "readFolders": [] }))).await;
+    assert_eq!(cleared["bot"]["readFolders"], json!([]));
+}
+
+#[tokio::test]
 async fn a_bot_is_put_away_and_brought_back() {
     let s = setup().await;
     let mut events = s.events().await;

@@ -102,6 +102,11 @@ pub fn args(turn: &PiTurn) -> Vec<String> {
     args
 }
 
+/// Folders as Pi's extension compares them: links followed.
+fn real_paths(folders: &[PathBuf]) -> Vec<String> {
+    folders.iter().map(|r| r.canonicalize().unwrap_or_else(|_| r.clone()).display().to_string()).collect()
+}
+
 /// Starts Pi and the turn; its events arrive on the returned `Running`.
 pub fn start(turn: PiTurn) -> Result<Running, String> {
     std::fs::create_dir_all(turn.folder.join("sessions")).map_err(|e| format!("couldn't make Pi's folder: {e}"))?;
@@ -112,16 +117,12 @@ pub fn start(turn: PiTurn) -> Result<Running, String> {
         let env: serde_json::Map<String, Value> = s["env"].as_array().into_iter().flatten().filter_map(|e| Some((e["name"].as_str()?.to_string(), e["value"].clone()))).collect();
         json!({ "command": s["command"], "args": s["args"], "env": env }).to_string()
     });
-    let roots: Vec<String> = turn
-        .workspace
-        .roots
-        .iter()
-        .map(|r| r.canonicalize().unwrap_or_else(|_| r.clone()).display().to_string())
-        .collect();
+    let roots = real_paths(&turn.workspace.roots);
     command
         .args(args(&turn))
         .env("CATBOT_PI_MODE", mode_word(turn.workspace.mode))
         .env("CATBOT_PI_ROOTS", json!(roots).to_string())
+        .env("CATBOT_PI_READ_ONLY", json!(real_paths(&turn.workspace.read_only)).to_string())
         .env("CATBOT_PI_MCP", server.unwrap_or_default())
         .env("PI_SKIP_VERSION_CHECK", "1")
         .current_dir(&turn.workspace.folder)
@@ -429,7 +430,7 @@ mod tests {
             earlier: vec![(true, "Plant carrots?".into())],
             text: "And beans?".into(),
             pictures: Vec::new(),
-            workspace: Workspace { folder: PathBuf::from("/b"), roots: vec![PathBuf::from("/b")], mode: PermissionMode::Default, catbot: None },
+            workspace: Workspace { folder: PathBuf::from("/b"), roots: vec![PathBuf::from("/b")], read_only: Vec::new(), mode: PermissionMode::Default, catbot: None },
             mcp: None,
             effort: Some("high".into()),
         };

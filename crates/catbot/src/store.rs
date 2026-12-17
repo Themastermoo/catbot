@@ -128,6 +128,8 @@ pub struct Bot {
     /// How hard it thinks before answering, in its engine's words ("low", "high", an agent's own
     /// value). None: the engine's (or model's) own default.
     pub effort: Option<String>,
+    /// Folders it may read but never change, besides its own (Moo, 2026-12-16): absolute paths.
+    pub read_folders: Vec<PathBuf>,
 }
 
 /// A bot's profile (stage 23): its role and description, its own picture (a file in `pictures/`)
@@ -643,6 +645,11 @@ impl Store {
         if !has_started_by {
             conn.execute_batch("ALTER TABLE runs ADD COLUMN started_by TEXT;")?;
         }
+        // A bot's read-only folders (Moo, 2026-12-16), also without a new storage format.
+        let has_read_folders: bool = conn.query_row("SELECT COUNT(*) > 0 FROM pragma_table_info('bots') WHERE name = 'read_folders'", [], |r| r.get(0))?;
+        if !has_read_folders {
+            conn.execute_batch("ALTER TABLE bots ADD COLUMN read_folders TEXT;")?;
+        }
         // The audit log (stage 36.5): kept for good (Moo's choice), never trimmed.
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS audit (
@@ -1026,6 +1033,7 @@ impl Store {
             mark: Mark::default(),
             color: None,
             effort: None,
+            read_folders: Vec::new(),
         };
         self.conn.execute(
             "INSERT INTO bots (id, name, instructions, model, mode, codex, folder, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
@@ -1049,7 +1057,7 @@ impl Store {
     /// The bots, but those put away in the archive (stage 23.5).
     pub fn bots(&self) -> Result<Vec<Bot>, BoxError> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, name, instructions, model, mode, codex, folder, created_at, mark, color, engine, effort FROM bots
+            "SELECT id, name, instructions, model, mode, codex, folder, created_at, mark, color, engine, effort, read_folders FROM bots
              WHERE id NOT IN (SELECT bot_id FROM bot_profiles WHERE archived_at IS NOT NULL) ORDER BY name",
         )?;
         let bots = stmt.query_map([], bot_from_row)?.collect::<Result<_, _>>()?;
@@ -1066,7 +1074,7 @@ impl Store {
 
     /// Every bot, those in the archive too.
     pub fn all_bots(&self) -> Result<Vec<Bot>, BoxError> {
-        let mut stmt = self.conn.prepare("SELECT id, name, instructions, model, mode, codex, folder, created_at, mark, color, engine, effort FROM bots ORDER BY name")?;
+        let mut stmt = self.conn.prepare("SELECT id, name, instructions, model, mode, codex, folder, created_at, mark, color, engine, effort, read_folders FROM bots ORDER BY name")?;
         let bots = stmt.query_map([], bot_from_row)?.collect::<Result<_, _>>()?;
         Ok(bots)
     }
@@ -1081,7 +1089,7 @@ impl Store {
         Ok(self
             .conn
             .query_row(
-                "SELECT id, name, instructions, model, mode, codex, folder, created_at, mark, color, engine, effort FROM bots WHERE name = ?1",
+                "SELECT id, name, instructions, model, mode, codex, folder, created_at, mark, color, engine, effort, read_folders FROM bots WHERE name = ?1",
                 [name.trim()],
                 bot_from_row,
             )
@@ -1092,7 +1100,7 @@ impl Store {
         Ok(self
             .conn
             .query_row(
-                "SELECT id, name, instructions, model, mode, codex, folder, created_at, mark, color, engine, effort FROM bots WHERE id = ?1",
+                "SELECT id, name, instructions, model, mode, codex, folder, created_at, mark, color, engine, effort, read_folders FROM bots WHERE id = ?1",
                 [id],
                 bot_from_row,
             )
@@ -1107,8 +1115,8 @@ impl Store {
             return Err(format!("a bot named {} already exists", other.name).into());
         }
         self.conn.execute(
-            "UPDATE bots SET name = ?2, instructions = ?3, model = ?4, mode = ?5, codex = ?6, mark = ?7, color = ?8, engine = ?9, effort = ?10 WHERE id = ?1",
-            params![bot.id, name, bot.instructions, bot.model, bot.mode.as_str(), bot.codex, bot.mark.as_str(), bot.color, bot.engine, bot.effort],
+            "UPDATE bots SET name = ?2, instructions = ?3, model = ?4, mode = ?5, codex = ?6, mark = ?7, color = ?8, engine = ?9, effort = ?10, read_folders = ?11 WHERE id = ?1",
+            params![bot.id, name, bot.instructions, bot.model, bot.mode.as_str(), bot.codex, bot.mark.as_str(), bot.color, bot.engine, bot.effort, folders_text(&bot.read_folders)],
         )?;
         Ok(())
     }
@@ -1729,7 +1737,19 @@ fn bot_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Bot> {
         color: r.get::<_, Option<String>>(9)?.filter(|c| COLORS.contains(&c.as_str())),
         engine: r.get(10)?,
         effort: r.get::<_, Option<String>>(11)?.filter(|e| !e.is_empty()),
+        read_folders: r
+            .get::<_, Option<String>>(12)?
+            .and_then(|text| serde_json::from_str::<Vec<String>>(&text).ok())
+            .unwrap_or_default()
+            .into_iter()
+            .map(PathBuf::from)
+            .collect(),
     })
+}
+
+/// A bot's read-only folders as kept: a JSON list, or nothing for none.
+fn folders_text(folders: &[PathBuf]) -> Option<String> {
+    (!folders.is_empty()).then(|| serde_json::to_string(&folders.iter().map(|f| f.to_string_lossy()).collect::<Vec<_>>()).unwrap_or_default())
 }
 
 fn message_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Message> {

@@ -6,7 +6,7 @@
 //!   (itself a change, so it can be undone too).
 //!
 //! Kept: name, instructions, AI and model, thinking, approval level, picture choice and colour,
-//! Codex access, role, description, skills, backup AIs and the picture's framing. A picture
+//! Codex access, read-only folders, role, description, skills, backup AIs and the picture's framing. A picture
 //! replaced or removed isn't kept: its file goes.
 
 use std::sync::Arc;
@@ -18,7 +18,7 @@ use super::{Answer, App, fail};
 use crate::store::Bot;
 
 /// The settings kept, and what each is called in a change's line.
-const KEPT: [(&str, &str); 15] = [
+const KEPT: [(&str, &str); 16] = [
     ("name", "Name"),
     ("soul", "Instructions"),
     ("modelSelection", "AI and model"),
@@ -27,6 +27,7 @@ const KEPT: [(&str, &str); 15] = [
     ("mark", "Picture"),
     ("color", "Colour"),
     ("codex", "Codex access"),
+    ("readFolders", "Read-only folders"),
     ("title", "Role"),
     ("description", "Description"),
     ("skills", "Skills"),

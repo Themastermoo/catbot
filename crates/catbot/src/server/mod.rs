@@ -1229,7 +1229,42 @@ fn apply_changes(bot: &mut Bot, body: &Value) -> Result<(), (StatusCode, String)
     if let Some(codex) = body["codex"].as_bool() {
         bot.codex = codex;
     }
+    if let Some(list) = body.get("readFolders").filter(|l| !l.is_null()) {
+        bot.read_folders = read_folders(list)?;
+    }
     Ok(())
+}
+
+/// A bot's read-only folders as a change gives them: a list of absolute paths, tidied, each once.
+fn read_folders(list: &Value) -> Result<Vec<std::path::PathBuf>, (StatusCode, String)> {
+    const MOST: usize = 20;
+    let items = list.as_array().ok_or_else(|| bad("readFolders must be a list of folders".to_string()))?;
+    let mut folders: Vec<std::path::PathBuf> = Vec::new();
+    for item in items {
+        let given = item.as_str().map(str::trim).ok_or_else(|| bad("each read-only folder must be a path".to_string()))?;
+        if given.is_empty() {
+            continue;
+        }
+        let expanded = match given.strip_prefix("~/") {
+            Some(rest) => std::env::var_os("HOME").map(|home| std::path::PathBuf::from(home).join(rest)),
+            None => Some(std::path::PathBuf::from(given)),
+        };
+        let path = expanded.filter(|p| p.is_absolute()).ok_or_else(|| bad(format!("{given} isn't a full path: start it with / or ~/")))?;
+        let tidy: std::path::PathBuf = path.components().filter(|c| !matches!(c, std::path::Component::CurDir)).collect();
+        if tidy.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
+            return Err(bad(format!("{given} mustn't use ..")));
+        }
+        if tidy.parent().is_none() {
+            return Err(bad("the whole disk can't be a read-only folder".to_string()));
+        }
+        if !folders.contains(&tidy) {
+            folders.push(tidy);
+        }
+    }
+    if folders.len() > MOST {
+        return Err(bad(format!("at most {MOST} read-only folders")));
+    }
+    Ok(folders)
 }
 
 /// Once (stage 29.11): a chat where another bot answered may have kept that guest's AI session as

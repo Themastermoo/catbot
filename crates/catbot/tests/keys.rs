@@ -15,6 +15,7 @@ fn turn() -> Turn {
         isolated: true,
         approval_helper: None,
         extra_dirs: Vec::new(),
+        read_only_dirs: Vec::new(),
         catbot_tools: None,
         effort: None,
     }

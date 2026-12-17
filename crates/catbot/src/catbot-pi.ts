@@ -37,6 +37,12 @@ export default function (pi: any) {
 		const raw = JSON.parse(process.env.CATBOT_PI_ROOTS ?? "[]");
 		if (Array.isArray(raw)) roots = raw.filter((r): r is string => typeof r === "string" && r.length > 0);
 	} catch {}
+	// Folders the bot may read but never change, at any approval level.
+	let readOnly: string[] = [];
+	try {
+		const raw = JSON.parse(process.env.CATBOT_PI_READ_ONLY ?? "[]");
+		if (Array.isArray(raw)) readOnly = raw.filter((r): r is string => typeof r === "string" && r.length > 0);
+	} catch {}
 	const server = process.env.CATBOT_PI_MCP;
 	if (server) {
 		try {
@@ -50,6 +56,9 @@ export default function (pi: any) {
 	pi.on("tool_call", async (event: any, ctx: any) => {
 		const name: string = event.toolName;
 		if (free.has(name) || name.startsWith("mcp__catbot__")) return;
+		if (edits.has(name) && insideRoots(event.input?.path ?? event.input?.file_path, readOnly)) {
+			return { block: true, reason: "That folder is read-only for this bot: it may read it, not change it." };
+		}
 		if (mode === "full") return;
 		if (mode === "plan") return { block: true, reason: "Catbot's plan mode: nothing is changed, only planned." };
 		if (mode === "edits" && edits.has(name) && insideRoots(event.input?.path ?? event.input?.file_path, roots)) return;

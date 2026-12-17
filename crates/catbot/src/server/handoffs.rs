@@ -686,6 +686,7 @@ mod tests {
             mark: crate::store::Mark::CatHead,
             color: None,
             effort: None,
+            read_folders: Vec::new(),
         };
         let team = vec![bot("g", "Gamewright"), bot("c", "Codemonkey"), bot("k", "Consultant")];
         let names = |reply: &str| named(reply, &team, "g").into_iter().map(|b| b.name).collect::<Vec<_>>();

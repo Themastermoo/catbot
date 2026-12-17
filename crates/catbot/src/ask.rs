@@ -44,6 +44,7 @@ pub async fn run(options: Options) -> Result<bool, BoxError> {
         isolated: !options.inherit_user_config,
         approval_helper: approvals_on.then(helper).transpose()?,
         extra_dirs: Vec::new(),
+        read_only_dirs: Vec::new(),
         catbot_tools: None,
         effort: None,
     };

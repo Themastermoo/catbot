@@ -2,7 +2,7 @@
 //! MIT): round buttons at the top (its settings, close), the bot large with its name and what it's
 //! doing, then five tabs (Approvals and Look were made tabs of their own, Moo, 2026-11-27).
 //!
-//! - **Details**: its model and thinking level, its chats, things to ask (the Chief only), the
+//! - **Details**: its model and thinking level, its read-only folders, its chats, things to ask (the Chief only), the
 //!   conversation's tools (find, start fresh, spending) and its routines.
 //! - **Library**: what it keeps: its memory notes, skills, folder and published pages.
 //! - **Approvals**: how much it does without asking, and what it was always allowed.
@@ -236,6 +236,9 @@ fn Details(bot: Bot, on_page: EventHandler<Page>) -> Element {
                 }
             }
             crate::voice::BotVoice { bot_id: bot.id.clone() }
+            if bot.channel.is_none() {
+                ReadFolders { bot: bot.clone(), saving: saving(), change }
+            }
             section { "data-panel-card": "chats",
                 div { class: LABEL,
                     span { "Chats" }
@@ -318,6 +321,72 @@ fn Details(bot: Bot, on_page: EventHandler<Page>) -> Element {
         }
         if showing_triggers() {
             crate::triggers::TriggersDialog { on_close: move |_| showing_triggers.set(false) }
+        }
+    }
+}
+
+/// The folders a bot may read but never change (Moo, 2026-12-16): listed with a remove button,
+/// and a field to add one. Kept apart from its approval level: no level lets it write there.
+#[component]
+fn ReadFolders(bot: Bot, saving: bool, change: Callback<Value>) -> Element {
+    let mut adding = use_signal(String::new);
+    let folders = bot.read_folders.clone();
+    let add = {
+        let folders = folders.clone();
+        move || {
+            let given = adding().trim().to_string();
+            if given.is_empty() {
+                return;
+            }
+            let mut list = folders.clone();
+            list.push(given);
+            change.call(json!({ "readFolders": list }));
+            adding.set(String::new());
+        }
+    };
+    let mut add_on_enter = add.clone();
+    let mut add_on_click = add;
+    rsx! {
+        section { "data-panel-card": "read-folders",
+            div { class: LABEL, span { "Read-only folders" } }
+            for folder in folders.clone() {
+                {
+                    let rest: Vec<String> = folders.iter().filter(|f| **f != folder).cloned().collect();
+                    rsx! {
+                        div { key: "{folder}", class: "{MENU_ROW} hover:bg-transparent", "data-read-folder": "{folder}",
+                            span { class: "flex size-4 shrink-0 items-center justify-center text-ink-secondary", Icon { name: "book", size: 14 } }
+                            span { class: "min-w-0 flex-1 truncate", title: "{folder}", "{short_path(&folder)}" }
+                            button { r#type: "button", disabled: saving, "aria-label": "Stop {bot.name} reading {folder}",
+                                class: "rounded-md px-1.5 text-[12px] text-ink-secondary hover:bg-ink/[0.04] hover:text-ink disabled:opacity-50",
+                                onclick: move |_| change.call(json!({ "readFolders": rest.clone() })),
+                                "Remove"
+                            }
+                        }
+                    }
+                }
+            }
+            div { class: "flex items-center gap-2 px-2 pt-1",
+                input {
+                    class: "min-w-0 flex-1 rounded-lg bg-composer px-2.5 py-1.5 text-[13px] text-ink ring-1 ring-inset ring-ink/[0.07] placeholder:text-ink-tertiary",
+                    "aria-label": "A folder {bot.name} may read",
+                    placeholder: "/home/moo/Folder or ~/Folder",
+                    value: "{adding}",
+                    oninput: move |e: FormEvent| adding.set(e.value()),
+                    onkeydown: move |e: KeyboardEvent| {
+                        if e.key() == Key::Enter {
+                            add_on_enter();
+                        }
+                    },
+                }
+                button { r#type: "button", disabled: saving || adding().trim().is_empty(),
+                    class: "rounded-full bg-composer px-3 py-1.5 text-[13px] font-medium text-ink ring-1 ring-inset ring-ink/[0.07] disabled:opacity-50",
+                    onclick: move |_| add_on_click(),
+                    "Add"
+                }
+            }
+            p { class: "{NOTE} pt-1",
+                if folders.is_empty() { "{bot.name} reads only its own folders. Add a folder it may read but never change." } else { "{bot.name} may read these but never change them, at any approval level." }
+            }
         }
     }
 }

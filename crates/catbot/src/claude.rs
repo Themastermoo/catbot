@@ -78,6 +78,9 @@ pub struct Turn {
     pub approval_helper: Option<Vec<String>>,
     /// More folders the bot may use besides `cwd` (the Codex vault). Writes there still ask.
     pub extra_dirs: Vec<PathBuf>,
+    /// Folders the bot may read but never change (Moo, 2026-12-16): added like `extra_dirs`, with
+    /// a deny rule for editing that holds at every approval level, bypass too.
+    pub read_only_dirs: Vec<PathBuf>,
     /// Catbot's own tools for this turn, served through the approval helper (`catbot_tools.rs`).
     pub catbot_tools: Option<crate::catbot_tools::Access>,
     /// How hard to think (`--effort`): None leaves it to Claude Code and the model.
@@ -201,6 +204,12 @@ fn args_with(turn: &Turn, prompt_file: Option<&Path>) -> Vec<String> {
     for dir in &turn.extra_dirs {
         args.extend(["--add-dir".into(), dir.to_string_lossy().into_owned()]);
     }
+    for dir in &turn.read_only_dirs {
+        args.extend(["--add-dir".into(), dir.to_string_lossy().into_owned()]);
+    }
+    for rule in read_only_rules(&turn.read_only_dirs) {
+        args.extend(["--disallowedTools".into(), rule]);
+    }
     match (prompt_file, &turn.system_prompt) {
         (Some(file), Some(_)) => args.extend(["--append-system-prompt-file".into(), file.to_string_lossy().into_owned()]),
         (None, Some(system)) => args.extend(["--append-system-prompt".into(), system.clone()]),
@@ -211,6 +220,24 @@ fn args_with(turn: &Turn, prompt_file: Option<&Path>) -> Vec<String> {
         Session::Resume(id) => args.extend(["--resume".into(), id.clone()]),
     }
     args
+}
+
+/// Claude Code's deny rules for read-only folders: `Edit(//path/**)` covers every tool that edits
+/// files (Write and Edit rules on their own aren't checked against paths). A folder reached by a
+/// link gets a rule for where it leads too.
+pub fn read_only_rules(dirs: &[PathBuf]) -> Vec<String> {
+    let mut rules = Vec::new();
+    for dir in dirs {
+        let real = dir.canonicalize().ok();
+        for path in std::iter::once(dir.clone()).chain(real.filter(|r| r != dir)) {
+            let path = path.to_string_lossy().trim_end_matches('/').to_string();
+            let rule = format!("Edit(/{path}/**)");
+            if !rules.contains(&rule) {
+                rules.push(rule);
+            }
+        }
+    }
+    rules
 }
 
 /// The one stdin line that carries the person's message.
@@ -715,6 +742,7 @@ mod tests {
             isolated: true,
             approval_helper: None,
             extra_dirs: vec!["/home/moo/VaultCodex".into()],
+            read_only_dirs: vec!["/home/moo/Generations".into()],
             catbot_tools: None,
             effort: None,
         }
@@ -730,6 +758,9 @@ mod tests {
         assert!(!a.contains("--effort"), "no level: Claude Code's own");
         assert!(args(&Turn { effort: Some("high".into()), ..turn() }).join(" ").contains("--effort high"));
         assert!(a.contains("--add-dir /home/moo/VaultCodex"));
+        // A read-only folder is added, and editing in it denied.
+        assert!(a.contains("--add-dir /home/moo/Generations"));
+        assert!(a.contains("--disallowedTools Edit(//home/moo/Generations/**)"), "{a}");
         assert!(a.contains("--append-system-prompt You are Assistant."));
         let filed = args_with(&turn(), Some(Path::new("/tmp/catbot-x/instructions.md"))).join(" ");
         assert!(filed.contains("--append-system-prompt-file /tmp/catbot-x/instructions.md") && !filed.contains("You are Assistant."));
