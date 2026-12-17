@@ -368,8 +368,9 @@ struct Fitting {
     retried: bool,
 }
 
-/// Fits the request into the model's memory (`fit.rs`): older tool results give way, then older
-/// messages are summarised by the model itself, then the newest tool result loses its middle.
+/// Fits the request into the model's memory (`fit.rs`): the task's own older steps are folded into
+/// a short list (stage 37.13), then the chat's older messages are summarised by the model itself,
+/// then all but the task's last step is folded, then the newest tool result loses its middle.
 /// Each says so in the chat. An error when even that doesn't fit.
 async fn make_room(client: &reqwest::Client, turn: &ApiTurn, messages: &mut Vec<Value>, fitting: &mut Fitting, use_tools: bool, tx: &mpsc::Sender<Event>) -> Result<(), String> {
     use crate::fit;
@@ -380,9 +381,12 @@ async fn make_room(client: &reqwest::Client, turn: &ApiTurn, messages: &mut Vec<
         return Ok(());
     }
     let memory = format!("{}'s memory ({} tokens)", turn.model.strip_prefix(crate::engines::ROOMY).unwrap_or(&turn.model), f.window);
-    let left = fit::leave_out_old_results(messages, &tools, &f);
-    if left > 0 {
-        let _ = tx.send(Event::Notice { text: format!("Left out {left} of this turn's older tool result{} to fit {memory}.", if left == 1 { "" } else { "s" }) }).await;
+    // The task's own older steps become a short list: a line or two each for what took whole
+    // scripts and their output. Cut well back, so it is many steps before it's needed again.
+    let folded = |n: usize| format!("Folded {n} of this task's earlier step{} into a short list to fit {memory}.", if n == 1 { "" } else { "s" });
+    let n = fit::fold_old_steps(messages, &tools, &f, fitting.history_end, 3);
+    if n > 0 {
+        let _ = tx.send(Event::Notice { text: folded(n) }).await;
     }
     if fits(messages) {
         return Ok(());
@@ -413,6 +417,14 @@ async fn make_room(client: &reqwest::Client, turn: &ApiTurn, messages: &mut Vec<
     if fits(messages) {
         return Ok(());
     }
+    // Still too long: all but the task's last step goes into the list.
+    let n = fit::fold_old_steps(messages, &tools, &f, fitting.history_end, 1);
+    if n > 0 {
+        let _ = tx.send(Event::Notice { text: folded(n) }).await;
+        if fits(messages) {
+            return Ok(());
+        }
+    }
     if fit::cut_newest_result(messages, &tools, &f) {
         let _ = tx.send(Event::Notice { text: format!("Left out the middle of the last tool result to fit {memory}.") }).await;
         if fits(messages) {
@@ -421,9 +433,9 @@ async fn make_room(client: &reqwest::Client, turn: &ApiTurn, messages: &mut Vec<
     }
     let need = f.tokens(fit::request_bytes(messages, &tools));
     Err(format!(
-        "This doesn't fit in {memory}, even shortened: its instructions, its tools and the latest message take about {need} tokens, and a \
-         request may take {} (a quarter is kept for the answer). Give the model more memory per chat (Settings › AI › Ollama › Models), \
-         pick a smaller model, or send a shorter message.",
+        "This doesn't fit in {memory}, even shortened: its instructions, its tools, your last message and the step it is on take about \
+         {need} tokens, and a request may take {} (a quarter is kept for the answer). Give the model more memory per chat (Settings › AI › \
+         On this computer, or the bot's side panel), pick a smaller model, or send a shorter message.",
         f.budget()
     ))
 }

@@ -6988,6 +6988,62 @@ async fn studio_bot(s: &Setup, studio: std::net::SocketAddr) -> (String, String)
     (path, bot["bot"]["threadId"].as_str().unwrap().to_string())
 }
 
+/// Stage 37.13 (Moo, 2026-12-17: four turns of qwen each ran an hour or more and died on "doesn't
+/// fit"): a long task's own older steps fold into a short list, so it goes on fitting.
+#[tokio::test]
+async fn a_long_tasks_older_steps_fold_into_a_list_so_it_keeps_fitting() {
+    use axum::{Json, extract::State};
+    let s = setup().await;
+    let bodies: std::sync::Arc<std::sync::Mutex<Vec<Value>>> = Default::default();
+    // It holds 8,192 tokens and says so when a request is too long; it calls a tool 120 times,
+    // then finishes.
+    let chat = |State(seen): State<std::sync::Arc<std::sync::Mutex<Vec<Value>>>>, Json(b): Json<Value>| async move {
+        let n = { let mut seen = seen.lock().unwrap(); seen.push(b.clone()); seen.iter().filter(|b| b["refused"].is_null()).count() };
+        if serde_json::to_vec(&b).unwrap().len() > 20_000 {
+            seen.lock().unwrap().last_mut().unwrap()["refused"] = json!(true);
+            let said = json!({ "error": { "message": "the model is loaded with context length of only 8192 tokens" } });
+            return Response::builder().status(400).header("content-type", "application/json").body(Body::from(said.to_string())).unwrap();
+        }
+        let chunk = if n <= 120 {
+            json!({ "choices": [{ "delta": { "content": format!("Step {n}: looking again."), "tool_calls": [{ "index": 0, "id": format!("call-{n}"), "function": { "name": "list_files", "arguments": "{\"path\":\".\"}" } }] } }] })
+        } else {
+            json!({ "choices": [{ "delta": { "content": "All done." }, "finish_reason": "stop" }] })
+        };
+        Response::builder().header("content-type", "text/event-stream").body(Body::from(format!("data: {chunk}\n\ndata: [DONE]\n\n"))).unwrap()
+    };
+    let studio = listen(Router::new()
+        .route("/v1/models", get(|| async { Json(json!({ "data": [{ "id": "m" }] })) }))
+        .route("/v1/chat/completions", post(chat))
+        .with_state(bodies.clone())).await;
+    let mut events = s.events().await;
+    until(&mut events, "hello", |f| f["kind"] == "hello").await;
+    let (path, thread) = studio_bot(&s, studio).await;
+    s.call("POST", &format!("{path}/messages"), Some(json!({ "text": "Do the long job." }))).await;
+    let done = until(&mut events, "turn.completed", |f| runtime(f, "turn.completed")).await;
+    assert_eq!(done["event"]["ok"], true, "{done}");
+
+    let bodies = bodies.lock().unwrap().clone();
+    // Told once how much it holds; after that every request fits, however long the task.
+    assert_eq!(bodies.iter().filter(|b| b["refused"] == true).count(), 1);
+    assert_eq!(bodies.len(), 1 + 120 + 1);
+    let last = bodies.last().unwrap();
+    let messages = last["messages"].as_array().unwrap();
+    let lists: Vec<&str> = messages.iter().filter_map(|m| m["content"].as_str()).filter(|c| c.starts_with("[Your earlier steps in this task, as a short list.")).collect();
+    assert_eq!(lists.len(), 1, "one list, added to each time");
+    // (in so small a memory the list has lost its oldest lines, and says how many)
+    assert!(lists[0].contains("- You wrote: Step 100: looking again.") && lists[0].contains("- list_files: . → (empty folder)") && lists[0].contains(" lines before these.)"), "{}", lists[0]);
+    // The person's ask is still there, whole, before the list; the newest steps are whole after it.
+    assert!(messages.iter().any(|m| m["role"] == "user" && m["content"].as_str().is_some_and(|c| c.contains("Do the long job."))));
+    let whole = messages.iter().filter(|m| m["role"] == "tool").count();
+    assert!((3..120).contains(&whole), "{whole}");
+    assert_eq!(messages[messages.len() - 2]["tool_calls"][0]["id"], "call-120");
+    // Cut well back each time, so it isn't cut at every step: far fewer folds than steps.
+    let (_, chat) = s.call("GET", &format!("/api/threads/{thread}/messages?limit=400"), None).await;
+    let notes: Vec<String> = chat["messages"].as_array().unwrap().iter().filter_map(|m| m["tool"]["name"].as_str()?.strip_prefix("notice: ").map(str::to_string)).collect();
+    let folds = notes.iter().filter(|n| n.starts_with("Folded ") && n.ends_with("into a short list to fit m's memory (8192 tokens).")).count();
+    assert!((1..=12).contains(&folds), "{folds}: {notes:?}");
+}
+
 #[tokio::test]
 async fn ollamas_cards_are_a_setting_that_starts_with_ollama_choosing() {
     let s = setup().await;

@@ -18,8 +18,8 @@
 
 use serde_json::{Value, json};
 
-/// What stands where a tool result was left out.
-pub const LEFT_OUT: &str = "(This tool result was left out to fit the model's memory. Run the tool again if you still need it.)";
+/// How the list of a task's folded steps starts (stage 37.13).
+pub const FOLDED: &str = "[Your earlier steps in this task, as a short list.";
 
 /// How a request is fitted: the model's memory and how many bytes a token takes.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -62,6 +62,13 @@ impl Fit {
     pub fn fits(&self, bytes: usize) -> bool {
         self.tokens(bytes) <= self.budget()
     }
+
+    /// How far a request is cut back once it no longer fits (stage 37.13): to six tenths of
+    /// what it may take. Cutting changes the start of what the model has read, so it reads it
+    /// all again; cut well back, that happens once in many steps, not at every other one.
+    pub fn settled(&self) -> u64 {
+        self.budget() * 6 / 10
+    }
 }
 
 /// The bytes a request takes: its messages and its tools, as sent.
@@ -69,22 +76,117 @@ pub fn request_bytes(messages: &[Value], tools: &Value) -> usize {
     serde_json::to_vec(messages).map_or(0, |v| v.len()) + serde_json::to_vec(tools).map_or(0, |v| v.len())
 }
 
-/// Step 1: older tool results give way, oldest first, until the request fits. Those after the
-/// latest step's call stay. Returns how many gave way.
-pub fn leave_out_old_results(messages: &mut [Value], tools: &Value, fit: &Fit) -> usize {
-    let last_call = messages.iter().rposition(|m| m["role"] == "assistant" && m.get("tool_calls").is_some());
-    let Some(last_call) = last_call else { return 0 };
-    let mut left = 0;
-    for i in 0..last_call {
-        if fit.fits(request_bytes(messages, tools)) {
-            break;
+/// One line of text, at most `most` characters, with an ellipsis where it was cut.
+fn gist(text: &str, most: usize) -> String {
+    let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    match line.char_indices().nth(most) {
+        Some((at, _)) => format!("{}…", &line[..at]),
+        None => line,
+    }
+}
+
+/// What a tool call was, in a line: its command or its file where it has one, else its arguments.
+fn call_gist(call: &Value) -> String {
+    let name = call["function"]["name"].as_str().unwrap_or("tool");
+    let raw = call["function"]["arguments"].as_str().unwrap_or_default();
+    let parsed: Value = serde_json::from_str(raw).unwrap_or(Value::Null);
+    let what = ["command", "file_path", "path", "pattern", "query", "url"].iter().find_map(|key| parsed[*key].as_str()).unwrap_or(raw);
+    format!("{name}: {}", gist(what, 160))
+}
+
+/// The lines for some of a task's steps: what the bot wrote, and each tool call with how its
+/// result began. Catbot's own asks to carry on aren't steps.
+fn step_lines(steps: &[Value]) -> (Vec<String>, usize) {
+    let mut lines = Vec::new();
+    let mut calls = 0;
+    for (i, message) in steps.iter().enumerate() {
+        if message["role"] != "assistant" {
+            continue;
         }
-        if messages[i]["role"] == "tool" && messages[i]["content"] != LEFT_OUT {
-            messages[i]["content"] = json!(LEFT_OUT);
-            left += 1;
+        let wrote = message["content"].as_str().unwrap_or_default().trim();
+        if !wrote.is_empty() {
+            lines.push(format!("- You wrote: {}", gist(wrote, 240)));
+        }
+        for call in message["tool_calls"].as_array().into_iter().flatten() {
+            calls += 1;
+            let result = steps[i + 1..].iter().take_while(|m| m["role"] == "tool").find(|m| m["tool_call_id"] == call["id"]).and_then(|m| m["content"].as_str());
+            lines.push(match result.map(|r| gist(r, 120)).filter(|r| !r.is_empty()) {
+                Some(result) => format!("- {} → {result}", call_gist(call)),
+                None => format!("- {}", call_gist(call)),
+            });
         }
     }
-    left
+    (lines, calls)
+}
+
+/// The message that stands in for a task's folded steps: the list, oldest first, and how many
+/// older ones aren't in it any more.
+fn folded_message(dropped: usize, lines: &[String]) -> Value {
+    let before = if dropped > 0 { format!("(… and {dropped} lines before these.)\n") } else { String::new() };
+    json!({ "role": "user", "content": format!(
+        "{FOLDED} Catbot folded them to fit the model's memory; the steps after this list follow in full. \
+         Don't repeat a step that is listed here unless you need its whole result again. What you have found out is only in this list \
+         and in the files you wrote, so write findings you'll need to a file.]\n{before}{}",
+        lines.join("\n")
+    ) })
+}
+
+/// What a folded message holds: how many lines were dropped from it before, and its lines.
+fn unfold(message: &Value) -> Option<(usize, Vec<String>)> {
+    let text = message["content"].as_str().filter(|t| message["role"] == "user" && t.starts_with(FOLDED))?;
+    let mut lines = text.lines().skip(1).map(str::to_string).peekable();
+    let dropped = lines.peek().and_then(|l| l.strip_prefix("(… and ")?.strip_suffix(" lines before these.)")?.parse().ok());
+    if dropped.is_some() {
+        lines.next();
+    }
+    Some((dropped.unwrap_or(0), lines.collect()))
+}
+
+/// Step 1 (stage 37.13): the task's own older steps are folded into a short list, oldest first,
+/// until the request is down to [`Fit::settled`], or as far as it goes. A step is what the bot
+/// wrote, its tool calls and their results; in the list it is a line or two. The task's steps
+/// are the messages from `from` on (after the chat's own); the last `keep` steps stay whole, and
+/// so does anything after them. A list from an earlier fold is added to; past a fifth of what a
+/// request may take, its oldest lines are dropped. Returns how many tool calls were folded.
+pub fn fold_old_steps(messages: &mut Vec<Value>, tools: &Value, fit: &Fit, from: usize, keep: usize) -> usize {
+    if from >= messages.len() {
+        return 0;
+    }
+    let (dropped, old_lines) = unfold(&messages[from]).unwrap_or_default();
+    let start = if unfold(&messages[from]).is_some() { from + 1 } else { from };
+    // Where each step starts: the bot's message that calls a tool.
+    let steps: Vec<usize> = (start..messages.len()).filter(|&i| messages[i]["role"] == "assistant" && messages[i]["tool_calls"].as_array().is_some_and(|c| !c.is_empty())).collect();
+    if steps.len() <= keep {
+        return 0;
+    }
+    let most_list = (fit.budget() as f64 / 5.0 * fit.per_token) as usize;
+    let build = |cut: usize| {
+        let (new_lines, calls) = step_lines(&messages[start..cut]);
+        let mut lines = old_lines.clone();
+        lines.extend(new_lines);
+        let mut gone = dropped;
+        while lines.len() > 1 && lines.iter().map(|l| l.len() + 1).sum::<usize>() > most_list {
+            lines.remove(0);
+            gone += 1;
+        }
+        (folded_message(gone, &lines), calls)
+    };
+    let total = request_bytes(messages, tools);
+    let size_of = |m: &[Value]| m.iter().map(|m| serde_json::to_vec(m).map_or(0, |v| v.len()) + 1).sum::<usize>();
+    // The fewest steps that bring it down far enough; all that may go, where none does.
+    let cuts = &steps[1..steps.len() - keep + 1];
+    let mut chosen = None;
+    for &cut in cuts {
+        let (message, calls) = build(cut);
+        let after = total.saturating_sub(size_of(&messages[from..cut])) + size_of(std::slice::from_ref(&message));
+        chosen = Some((cut, message, calls));
+        if fit.tokens(after) <= fit.settled() {
+            break;
+        }
+    }
+    let Some((cut, message, calls)) = chosen else { return 0 };
+    messages.splice(from..cut, [message]);
+    calls
 }
 
 /// Step 2: which of the chat's earlier messages to summarise so the rest fits with a summary of
@@ -254,19 +356,88 @@ mod tests {
         assert_eq!(fit.per_token, 6.0, "one odd count can't throw it far");
     }
 
+    /// A step of a task: what the bot wrote, a tool call with so many bytes of command, and its
+    /// result of so many bytes.
+    fn step(n: usize, command: usize, result: usize) -> [Value; 2] {
+        [
+            json!({ "role": "assistant", "content": format!("Step {n}: found value {n}."), "tool_calls": [{ "id": format!("c{n}"), "type": "function", "function": { "name": "Bash", "arguments": json!({ "command": format!("echo {n} {}", "x".repeat(command)) }).to_string() } }] }),
+            json!({ "role": "tool", "tool_call_id": format!("c{n}"), "content": format!("result {n}\n{}", "y".repeat(result)) }),
+        ]
+    }
+
     #[test]
-    fn older_tool_results_give_way_first_and_the_newest_stay() {
-        let fit = Fit::new(8192); // 6,144 tokens of room: 18,432 bytes
+    fn a_tasks_older_steps_fold_into_a_short_list_and_the_newest_stay_whole() {
+        let fit = Fit::new(8192); // 6,144 tokens may go: 18,432 bytes; cut back to 3,686: 11,058 bytes
         let tools = json!([]);
-        let mut messages = chat(&[("system", 1000), ("user", 500), ("assistant", 10), ("tool", 8000), ("tool", 8000), ("assistant", 10), ("tool", 6000)]);
-        messages[2]["tool_calls"] = json!([]);
-        messages[5]["tool_calls"] = json!([]);
+        let mut messages = chat(&[("system", 1000), ("user", 500)]);
+        for n in 1..=8 {
+            messages.extend(step(n, 1000, 1000));
+        }
         assert!(!fit.fits(request_bytes(&messages, &tools)));
-        assert_eq!(leave_out_old_results(&mut messages, &tools, &fit), 1);
-        assert_eq!(messages[3]["content"], LEFT_OUT);
-        assert_ne!(messages[4]["content"], LEFT_OUT, "only as many as it takes");
-        assert_eq!(messages[6]["content"].as_str().unwrap().len(), 6000, "the newest step's result stays");
+        // The oldest steps go, as few as bring it down to the settled size; the last three stay.
+        let folded = fold_old_steps(&mut messages, &tools, &fit, 2, 3);
+        assert!((4..=5).contains(&folded), "{folded}");
+        assert!(fit.tokens(request_bytes(&messages, &tools)) <= fit.settled());
+        let list = messages[2]["content"].as_str().unwrap();
+        assert!(messages[2]["role"] == "user" && list.starts_with(FOLDED), "{list}");
+        // A step is two lines: what the bot wrote, and its call with how the result began.
+        assert!(list.contains("- You wrote: Step 1: found value 1.") && list.contains("- Bash: echo 1 xxx") && list.contains("… → result 1 yyy"), "{list}");
+        assert!(!list.contains("Step 8"), "{list}");
+        let whole = messages.iter().filter(|m| m["role"] == "tool").count();
+        assert_eq!(whole, 8 - folded);
+        assert!(messages.last().unwrap()["content"].as_str().unwrap().starts_with("result 8"), "the newest stay whole");
+        // What follows the list is a step from its start: a call, then its result.
+        assert!(messages[3]["tool_calls"].is_array() && messages[4]["tool_call_id"] == messages[3]["tool_calls"][0]["id"]);
+
+        // More steps, and it is over again: the list is added to, not started again.
+        for n in 9..=16 {
+            messages.extend(step(n, 1000, 1000));
+        }
+        assert!(!fit.fits(request_bytes(&messages, &tools)));
+        let more = fold_old_steps(&mut messages, &tools, &fit, 2, 3);
+        assert!(more >= 4, "{more}");
+        let list = messages[2]["content"].as_str().unwrap();
+        assert!(list.contains(&format!("Step {}: found", folded + more)), "{list}");
+        let (gone, lines) = unfold(&messages[2]).unwrap();
+        assert_eq!(gone + lines.len(), (folded + more) * 2, "every step is in the list or counted as gone from it");
+        assert_eq!(messages.iter().filter(|m| m["content"].as_str().is_some_and(|c| c.starts_with(FOLDED))).count(), 1);
         assert!(fit.fits(request_bytes(&messages, &tools)));
+
+        // Fewer steps than it keeps: nothing to fold. And Catbot's asks to carry on aren't steps.
+        let mut short = chat(&[("system", 30_000), ("user", 500)]);
+        short.extend(step(1, 10, 10));
+        assert_eq!(fold_old_steps(&mut short, &tools, &fit, 2, 3), 0);
+        let mut nudged = chat(&[("system", 1000), ("user", 500), ("assistant", 9000), ("user", 20)]);
+        for n in 1..=4 {
+            nudged.extend(step(n, 3000, 3000));
+        }
+        assert_eq!(fold_old_steps(&mut nudged, &tools, &fit, 2, 1), 3);
+        let list = nudged[2]["content"].as_str().unwrap();
+        assert!(list.contains("- You wrote: xxx") && list.lines().filter(|l| l.starts_with("- ")).count() == 1 + 3 * 2, "{list}");
+    }
+
+    #[test]
+    fn a_long_list_of_folded_steps_loses_its_oldest_lines() {
+        let fit = Fit::new(8192); // a fifth of 6,144 tokens for the list: 3,686 bytes
+        let tools = json!([]);
+        let mut messages = chat(&[("system", 1000), ("user", 500)]);
+        let mut folded = 0;
+        for round in 0..12 {
+            for n in 1..=6 {
+                messages.extend(step(round * 6 + n, 1500, 1500));
+            }
+            folded += fold_old_steps(&mut messages, &tools, &fit, 2, 2);
+            assert!(fit.fits(request_bytes(&messages, &tools)), "round {round}");
+        }
+        assert!(folded >= 60, "{folded}");
+        let list = messages[2]["content"].as_str().unwrap();
+        assert!(list.len() < 3_686 + 700, "{}", list.len());
+        let said = list.lines().nth(1).unwrap();
+        assert!(said.starts_with("(… and ") && said.ends_with(" lines before these.)"), "{said}");
+        assert!(!list.contains("Step 1: found") && list.contains(&format!("Step {folded}: found")), "{list}");
+        // It says how many are gone, and counts on from that the next time.
+        let (gone, lines) = unfold(&messages[2]).unwrap();
+        assert_eq!(gone + lines.len(), folded * 2);
     }
 
     #[test]
