@@ -896,6 +896,15 @@ fn KeyBox(engine: Value) -> Element {
                     }
                     span { class: "text-[12px] text-ink-tertiary", "Opens {name}'s key page in your browser. Make a key there, then paste it below." }
                 }
+                // Gemini with a Google account and no key is another AI in the list (Moo, 2026-12-17:
+                // "I also see antigravity login but not regular gemini login").
+                if id == "google" {
+                    p { class: "mb-2 text-[12px] text-ink-tertiary", "data-google-sign-in-hint": true,
+                        "To use Gemini with your Google account and no key, pick "
+                        span { class: "font-medium text-ink-secondary", "Gemini CLI" }
+                        " as the AI instead: it signs in with Google, the way Antigravity does."
+                    }
+                }
             }
             if asking && !(logs_in && logging_in) {
                 if needs_key {
@@ -982,6 +991,26 @@ pub fn Backups(bot: Bot, saving: bool, change: Callback<Value>) -> Element {
     let rev = use_context::<crate::live::Revisions>();
     let mut engines = use_signal(Vec::<Value>::new);
     let mut adding = use_signal(|| None::<(String, String)>);
+    // The models the AI being added has now, as its picker lists them (Moo, 2026-12-17: "chat gpt
+    // doesnt have a model list"): (the AI, its models as id and name). Asked for when it's picked.
+    let mut listed = use_signal(|| (String::new(), Vec::<(String, String)>::new()));
+    let pick_engine = use_callback(move |id: String| {
+        adding.set(Some((id.clone(), String::new())));
+        listed.set((id.clone(), Vec::new()));
+        if id.is_empty() {
+            return;
+        }
+        spawn(async move {
+            let Ok(answer) = api::get(&format!("/api/engines/{id}/models")).await else { return };
+            let named: Vec<(String, String)> = answer["labels"].as_array().into_iter().flatten().filter_map(|l| Some((l["id"].as_str()?.to_string(), l["label"].as_str()?.to_string()))).collect();
+            let plain = || answer["models"].as_array().into_iter().flatten().filter_map(|m| m.as_str().map(|m| (m.to_string(), m.to_string()))).collect();
+            let models: Vec<(String, String)> = if named.is_empty() { plain() } else { named };
+            // Still the AI being added? (Another may have been picked while this one answered.)
+            if adding.peek().as_ref().is_some_and(|a| a.0 == id) {
+                listed.set((id, models.into_iter().filter(|(id, _)| !id.is_empty()).collect()));
+            }
+        });
+    });
     use_effect(move || {
         let _ = (rev.engines)();
         spawn(async move {
@@ -1037,21 +1066,33 @@ pub fn Backups(bot: Bot, saving: bool, change: Callback<Value>) -> Element {
                     let presets: Vec<String> = engines.read().iter().find(|e| e["id"] == engine.as_str())
                         .and_then(|e| e["models"].as_array().cloned()).unwrap_or_default().iter()
                         .filter_map(|m| m["id"].as_str().filter(|id| !id.is_empty()).map(str::to_string)).collect();
+                    let models: Vec<(String, String)> = if listed.read().0 == engine { listed.read().1.clone() } else { Vec::new() };
                     let current = list.clone();
                     let save_new = save;
                     let (chosen_engine, chosen_model) = (engine.clone(), model.clone());
                     rsx! {
                         div { class: "flex flex-wrap items-center gap-1.5", "data-backup-form": true,
                             select { class: SMALL_FIELD, "aria-label": "Fallback AI", value: "{engine}",
-                                onchange: move |e| adding.set(Some((e.value(), String::new()))),
+                                onchange: move |e| pick_engine.call(e.value()),
                                 option { value: "", "Pick an AI…" }
                                 for (id, name, ready) in options {
                                     option { key: "{id}", value: "{id}", if ready { "{name}" } else { "{name} (not set up)" } }
                                 }
                             }
-                            input { class: "{SMALL_FIELD} w-[150px]", "aria-label": "Fallback model", list: "backup-models", placeholder: "its default model", value: "{model}",
-                                oninput: move |e| { let engine = adding.peek().as_ref().map(|a| a.0.clone()).unwrap_or_default(); adding.set(Some((engine, e.value()))); } }
-                            datalist { id: "backup-models", for m in presets { option { key: "{m}", value: "{m}" } } }
+                            if models.is_empty() {
+                                // No list to pick from (the AI gave none, or hasn't answered yet): typed.
+                                input { class: "{SMALL_FIELD} w-[150px]", "aria-label": "Fallback model", list: "backup-models", placeholder: "its default model", value: "{model}",
+                                    oninput: move |e| { let engine = adding.peek().as_ref().map(|a| a.0.clone()).unwrap_or_default(); adding.set(Some((engine, e.value()))); } }
+                                datalist { id: "backup-models", for m in presets { option { key: "{m}", value: "{m}" } } }
+                            } else {
+                                select { class: "{SMALL_FIELD} max-w-[190px]", "aria-label": "Fallback model", "data-backup-models": true, value: "{model}",
+                                    onchange: move |e| { let engine = adding.peek().as_ref().map(|a| a.0.clone()).unwrap_or_default(); adding.set(Some((engine, e.value()))); },
+                                    option { value: "", "Its default model" }
+                                    for (id, name) in models {
+                                        option { key: "{id}", value: "{id}", selected: id == model, "{name}" }
+                                    }
+                                }
+                            }
                             button { r#type: "button", "data-save-backup": true, disabled: saving || chosen_engine.is_empty(), class: "rounded-lg bg-accent px-2.5 py-1 text-[13px] font-semibold text-white disabled:opacity-40",
                                 onclick: move |_| {
                                     let mut l = current.clone();
