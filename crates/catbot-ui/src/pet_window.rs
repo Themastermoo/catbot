@@ -25,6 +25,14 @@
 //! - **Stage 38.1**: the right-click menu has a row of tricks (`TRICKS`): wave, stretch, yawn,
 //!   happy hop, chase its tail, wash, look around, sit, lie down, take a nap. Moo's choice
 //!   (2026-12-16): the pet does the one picked once, then carries on with its own life.
+//! - **Stage 38.3**: four more tricks (paw at it, roll over, make biscuits or scratch an itch,
+//!   zoomies); and unasked, now and then it paws at nothing, rolls over, tucks up as a loaf,
+//!   or gets the zoomies: a couple of runs along its floor and a skid to a stop.
+//! - **Stage 38.4**: windows are more than a floor. A pet runs to a window's side and climbs it,
+//!   hangs from the top corner a moment and pulls itself up (`Wall`, `holds`); at the end of a
+//!   window top it may turn round and let itself down over the side to hang, then drop or come
+//!   back up; or run and jump to the next window top across a gap (`across`). When the window it
+//!   stands on moves it rides along, legs wide and wobbling (`Act::Ride`).
 //!
 //! One program holds every pet, each its own window; sending the last one home ends it.
 
@@ -246,6 +254,32 @@ enum Act {
     Chat,
     Crouch,
     Pounce,
+    /// Stage 38: flat out along its floor (zoomies, or up to an edge or a wall).
+    Run,
+    /// Up a window's side.
+    Climb,
+    /// By its front paws from a window's top corner.
+    Hang,
+    /// From hanging to standing on top; and the same backwards, down over the edge.
+    PullUp,
+    LetDown,
+    /// The window it stands on is moving under it.
+    Ride,
+    /// The cat tucked into a loaf (it kneads first); the dog scratches an itch and sits.
+    Loaf,
+}
+
+/// What a run leads to (stage 38).
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum After {
+    /// Zoomies: round and back again, this many more times, then a skid to a stop.
+    Zoom(u8),
+    /// Up the wall it ran to.
+    Climb,
+    /// Round, and down over the edge it ran to.
+    LetDown,
+    /// A leap from the edge to where the pet's window goes on the far side of a gap.
+    Jump((i32, i32)),
 }
 
 /// Continuous physics parameters kept locally inside the animation loop.
@@ -257,6 +291,136 @@ enum Motion {
     Land(f64),
     Crouch(f64, i32),
     Pounce((i32, i32), (i32, i32), f64),
+    /// Running to where the window's left goes, and what then.
+    Run(i32, After),
+    Climb,
+    /// Seconds left hanging, and whether it then pulls itself up (or lets go).
+    Hang(f64, bool),
+    PullUp((i32, i32), (i32, i32), f64),
+    LetDown((i32, i32), (i32, i32), f64),
+}
+
+/// How fast a pet runs and climbs (CSS pixels a second); the strips play to match.
+const RUN: f64 = 110.0;
+const CLIMB: f64 = 46.0;
+/// The most a pet climbs, the least, and how far it goes for a wall (CSS pixels).
+const CLIMB_MOST: f64 = 560.0;
+const CLIMB_LEAST: f64 = 70.0;
+const WALL_REACH: f64 = 520.0;
+/// The gaps a pet jumps from one window top to the next, and how much higher or lower the far
+/// side may be (CSS pixels).
+const GAP: (f64, f64) = (12.0, 300.0);
+const GAP_RISE: f64 = 130.0;
+/// How long a run of the zoomies is at most (CSS pixels), and how long a pet wobbles on after
+/// the window under it stops (seconds).
+const ZOOM: f64 = 420.0;
+const RIDE: f64 = 0.7;
+
+/// Where the wall and the ledge are in the pet's picture (the sheets' list says; CSS pixels in
+/// the 96 by 80 frame): the wall's line while it climbs, the ledge's corner while it hangs, where
+/// that corner is once it has pulled itself up, and the ground line.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Holds {
+    wall: f64,
+    hang: (f64, f64),
+    top: (f64, f64),
+    ground: f64,
+}
+
+fn holds(dog: bool) -> Option<Holds> {
+    let m = manifest(dog);
+    let pair = |v: &Value| Some((v[0].as_f64()?, v[1].as_f64()?));
+    Some(Holds { wall: m["climb"]["wall_css_x"].as_f64()?, hang: pair(&m["hang"]["corner_css"])?, top: pair(&m["pull_up"]["to_css"])?, ground: m["ground_css_y"].as_f64()? })
+}
+
+/// A window's side a pet is on or making for: the window, where the side is across the screen,
+/// where the window's top is, and which side. On the left side the pet faces right.
+#[derive(Clone, Debug, PartialEq)]
+struct Wall {
+    id: String,
+    edge: i32,
+    top: i32,
+    left_side: bool,
+}
+
+impl Wall {
+    fn facing_left(&self) -> bool {
+        !self.left_side
+    }
+
+    /// Where the pet's window goes to climb it, to hang from its top, and once stood on top.
+    fn climbing(&self, holds: &Holds, scale: f64) -> i32 {
+        window_x(self.edge, holds.wall, self.facing_left(), scale)
+    }
+
+    fn hanging(&self, holds: &Holds, h: i32, scale: f64) -> (i32, i32) {
+        (window_x(self.edge, holds.hang.0, self.facing_left(), scale), self.top - h + ((holds.ground - holds.hang.1) * scale).round() as i32)
+    }
+
+    fn on_top(&self, holds: &Holds, h: i32, scale: f64) -> (i32, i32) {
+        (window_x(self.edge, holds.top.0, self.facing_left(), scale), self.top - h)
+    }
+}
+
+/// Where the pet's window goes (its left) for the point `css_x` of its picture to be at `x` on
+/// the screen. The picture is 96 wide in the middle of the window, and mirrored facing left.
+fn window_x(x: i32, css_x: f64, facing_left: bool, scale: f64) -> i32 {
+    let side = (PET.0 - 96.0) / 2.0;
+    let inset = if facing_left { PET.0 - side - css_x } else { side + css_x };
+    x - (inset * scale).round() as i32
+}
+
+/// A point `t` of the way along a straight line.
+fn along(from: (i32, i32), to: (i32, i32), t: f64) -> (i32, i32) {
+    let t = t.clamp(0.0, 1.0);
+    ((from.0 as f64 + (to.0 - from.0) as f64 * t).round() as i32, (from.1 as f64 + (to.1 - from.1) as f64 * t).round() as i32)
+}
+
+/// The side of a window a pet on `p` meets when it walks off that way: the window's own side
+/// (not where another window covers its top), with a drop under it.
+fn side_of(surfaces: &[crate::pet_tops::Surface], p: &Perch, going_left: bool, drop: i32) -> Option<Wall> {
+    let s = surfaces.iter().find(|s| s.id == p.id && s.left == p.left && s.right == p.right)?;
+    let own = if going_left { s.left == s.whole.0 } else { s.right == s.whole.1 };
+    (own && s.bottom - s.y >= drop).then(|| Wall { id: s.id.clone(), edge: if going_left { s.left } else { s.right }, top: s.y, left_side: going_left })
+}
+
+/// A window's side to climb, for a pet whose middle is at `x` with its feet at `feet`: the top
+/// `least` to `most` over its feet, the side coming down to its feet, within `reach` across.
+/// Picked by `roll` (0..1).
+fn wall_near(surfaces: &[crate::pet_tops::Surface], x: i32, feet: i32, reach: i32, (least, most): (i32, i32), roll: f64) -> Option<Wall> {
+    let mut walls = Vec::new();
+    for s in surfaces {
+        if feet - s.y < least || feet - s.y > most || s.bottom < feet - 12 {
+            continue;
+        }
+        for (edge, own, left_side) in [(s.left, s.left == s.whole.0, true), (s.right, s.right == s.whole.1, false)] {
+            if own && (edge - x).abs() <= reach {
+                walls.push(Wall { id: s.id.clone(), edge, top: s.y, left_side });
+            }
+        }
+    }
+    let n = walls.len();
+    (n > 0).then(|| walls.swap_remove(((n as f64 * roll) as usize).min(n - 1)))
+}
+
+/// The window top across a gap from the edge of the one the pet is on, the way it is going: the
+/// nearest whose gap is within `gap` and whose height is within `rise` of this one, with room
+/// for the pet (`half` its width).
+fn across(surfaces: &[crate::pet_tops::Surface], p: &Perch, going_left: bool, gap: (i32, i32), rise: i32, half: i32) -> Option<Perch> {
+    surfaces
+        .iter()
+        .filter(|s| (s.y - p.feet).abs() <= rise && s.right - s.left >= half * 2 + 10)
+        .map(|s| (if going_left { p.left - s.right } else { s.left - p.right }, s))
+        .filter(|(g, _)| *g >= gap.0 && *g <= gap.1)
+        .min_by_key(|(g, _)| *g)
+        .map(|(_, s)| Perch { id: s.id.clone(), left: s.left, right: s.right, feet: s.y })
+}
+
+/// Where a run of the zoomies ends: `far` on from `x` the way it faces, or the end of its floor
+/// (`lo` to `hi`, for the window's left). None with no room to run that way.
+fn zoom_to(x: i32, lo: i32, hi: i32, going_left: bool, far: i32) -> Option<i32> {
+    let to = if going_left { (x - far).max(lo) } else { (x + far).min(hi) };
+    ((to - x).abs() >= far / 4).then_some(to)
 }
 
 /// How long a pounce takes, and how often a pet may pounce (seconds).
@@ -271,7 +435,7 @@ const NAP_FOR: (f64, f64) = (240.0, 480.0);
 /// Whether the long nap is due: its bot idle, nothing playing, on its feet or resting, and
 /// `quiet` seconds gone by since anything last happened.
 fn nap_due(quiet: f64, now: Act, busy: bool, playing: bool) -> bool {
-    !busy && !playing && quiet >= NAP_AFTER && matches!(now, Act::Walk | Act::Idle | Act::Sit | Act::Sleep)
+    !busy && !playing && quiet >= NAP_AFTER && matches!(now, Act::Walk | Act::Idle | Act::Sit | Act::Sleep | Act::Loaf)
 }
 
 /// The little extra a pet does instead of its next move, by `roll` (0..1): sitting, it washes
@@ -281,6 +445,9 @@ fn aside(now: Act, roll: f64) -> Option<&'static str> {
         Act::Sit if roll < 0.3 => Some("groom"),
         Act::Sit if roll < 0.6 => Some("look"),
         Act::Idle | Act::Walk if roll < 0.12 => Some("chase"),
+        // Stage 38: a paw at something only it can see; a roll on its back.
+        Act::Idle | Act::Walk if roll < 0.19 => Some("paw"),
+        Act::Idle | Act::Walk if roll < 0.23 => Some("roll"),
         _ => None,
     }
 }
@@ -302,7 +469,7 @@ impl Trick {
     }
 }
 
-pub const TRICKS: [Trick; 10] = [
+pub const TRICKS: [Trick; 14] = [
     Trick { cat: "Wave", dog: "Wave", act: Act::Idle, pose: Some("wave") },
     Trick { cat: "Stretch", dog: "Stretch", act: Act::Idle, pose: Some("stretch") },
     Trick { cat: "Yawn", dog: "Yawn", act: Act::Idle, pose: Some("yawn") },
@@ -313,6 +480,11 @@ pub const TRICKS: [Trick; 10] = [
     Trick { cat: "Sit", dog: "Sit", act: Act::Sit, pose: None },
     Trick { cat: "Lie down", dog: "Lie down", act: Act::Sleep, pose: None },
     Trick { cat: "Take a nap", dog: "Take a nap", act: Act::Nap, pose: None },
+    // Stage 38.3.
+    Trick { cat: "Paw at it", dog: "Paw at it", act: Act::Idle, pose: Some("paw") },
+    Trick { cat: "Roll over", dog: "Roll over", act: Act::Idle, pose: Some("roll") },
+    Trick { cat: "Make biscuits", dog: "Scratch an itch", act: Act::Loaf, pose: None },
+    Trick { cat: "Zoomies", dog: "Zoomies", act: Act::Run, pose: None },
 ];
 
 /// How long a pet stays at a trick before it carries on with its own life (seconds): the pose's
@@ -322,6 +494,8 @@ fn trick_seconds(trick: &Trick, played: f64, roll: f64) -> f64 {
         Act::Nap => NAP_FOR.0 + roll * (NAP_FOR.1 - NAP_FOR.0),
         Act::Sleep => 20.0 + roll * 20.0,
         Act::Sit => played + 6.0 + roll * 6.0,
+        // Kneading, then a while as a loaf (the dog: its scratch, and a sit after it).
+        Act::Loaf => played + 6.0 + roll * 8.0,
         _ => played + 1.5,
     }
 }
@@ -412,6 +586,14 @@ fn pose(act: Act, mood: &str, doing: Option<&str>) -> &'static str {
         Act::Land => "land",
         // Carried by the scruff, swinging (stage 31; `drag` was the quieter hang before it).
         Act::Carried => "dangle",
+        Act::Run => "run",
+        Act::Climb => "climb",
+        Act::Hang => "hang",
+        Act::PullUp => "pull_up",
+        // The pull up, played backwards (`PetSprite` knows).
+        Act::LetDown => "let_down",
+        Act::Ride => "wobble",
+        Act::Loaf => "loaf",
         Act::Chat | Act::Idle => match mood {
             "working" => match doing {
                 Some("coding") => "coding",
@@ -622,8 +804,16 @@ fn Pet(pet: PetInfo, index: usize) -> Element {
             let mut swing_left = 0.0f64;
             let mut cursor_check = 0.0f64;
             let mut motion: Option<Motion> = None;
+            // Stage 38: the window side it is making for or is on; the window top it is about to
+            // jump to; runs of the zoomies still to start; and how much longer it wobbles after
+            // the window under it last moved.
+            let mut wall: Option<Wall> = None;
+            let mut jump: Option<Perch> = None;
+            let mut zoomies = 0u8;
+            let mut rode = 0.0f64;
+            let grips = holds(dog);
             loop {
-                let is_quiet_act = matches!(*act.peek(), Act::Idle | Act::Sit | Act::Sleep | Act::Nap | Act::Chat);
+                let is_quiet_act = matches!(*act.peek(), Act::Idle | Act::Sit | Act::Sleep | Act::Nap | Act::Chat | Act::Loaf);
                 let sleep_ms = if is_quiet_act { 250u32 } else { TICK.as_millis() as u32 };
                 crate::events::pause(sleep_ms).await;
                 let dt = ticked.elapsed().as_secs_f64().min(0.35);
@@ -642,17 +832,34 @@ fn Pet(pet: PetInfo, index: usize) -> Element {
                 // Where the windows are, twice a second.
                 looked -= dt;
                 if looked <= 0.0 {
-                    looked = 0.5;
+                    // (more often on a window or its side, to keep up with it when it moves)
+                    looked = if perch.is_some() || wall.is_some() { 0.1 } else { 0.5 };
                     surfaces = crate::pet_tops::surfaces(span(&desktop));
+                }
+                if !matches!(now, Act::Run | Act::Climb | Act::Hang | Act::PullUp | Act::LetDown) {
+                    wall = None;
+                }
+                if !matches!(now, Act::Run | Act::Leap) {
+                    jump = None;
                 }
                 // A trick asked for from the menu (stage 38.1): it does it now, where it stands.
                 let trick = *asked.peek();
                 if let Some(trick) = trick.and_then(|i| TRICKS.get(i))
-                    && matches!(now, Act::Walk | Act::Idle | Act::Sit | Act::Sleep | Act::Nap)
+                    && matches!(now, Act::Walk | Act::Idle | Act::Sit | Act::Sleep | Act::Nap | Act::Loaf)
                 {
                     asked.set(None);
                     lined_up.set(Vec::new());
-                    let played = trick.pose.map(|p| play_seconds(dog, p)).unwrap_or(0.0);
+                    if trick.act == Act::Run {
+                        // Zoomies: there and back and there again, from where it stands.
+                        flourish.set(None);
+                        zoomies = 3;
+                        quiet = 0.0;
+                        if now != Act::Idle {
+                            act.set(Act::Idle);
+                        }
+                        continue;
+                    }
+                    let played = trick.pose.map(|p| play_seconds(dog, p)).unwrap_or(if trick.act == Act::Loaf { play_seconds(dog, "loaf") } else { 0.0 });
                     flourish.set(trick.pose.map(|p| (p, std::time::Instant::now() + Duration::from_secs_f64(played))));
                     left_for = trick_seconds(trick, played, chance(&mut seed));
                     quiet = 0.0;
@@ -690,6 +897,15 @@ fn Pet(pet: PetInfo, index: usize) -> Element {
                             let (dx, dy) = (s.left - p.left, s.y - p.feet);
                             if (dx, dy) != (0, 0) && s.right - s.left == p.right - p.left {
                                 window.set_outer_position(PhysicalPosition::new(at.x + dx, at.y + dy));
+                                // It rides along (stage 38.4): legs wide, wobbling, till the
+                                // window has been still a moment. A run just carries on.
+                                rode = RIDE;
+                                if let Some(Motion::Run(to, after)) = motion {
+                                    motion = Some(Motion::Run(to + dx, after));
+                                }
+                                if matches!(now, Act::Walk | Act::Idle | Act::Sit | Act::Sleep | Act::Loaf) && !playing {
+                                    act.set(Act::Ride);
+                                }
                             } else if middle < s.left || middle > s.right {
                                 perch = None;
                                 motion = Some(Motion::Fall(0.0));
@@ -709,14 +925,59 @@ fn Pet(pet: PetInfo, index: usize) -> Element {
                         }
                     }
                 }
+                // The window whose side it is on moved or went (stage 38.4): with it, or down.
+                if let Some(wl) = wall.clone()
+                    && matches!(now, Act::Climb | Act::Hang | Act::PullUp | Act::LetDown)
+                {
+                    let same = surfaces.iter().filter(|s| s.id == wl.id).min_by_key(|s| (s.y - wl.top).abs() + ((if wl.left_side { s.whole.0 } else { s.whole.1 }) - wl.edge).abs());
+                    match same {
+                        Some(s) => {
+                            let edge = if wl.left_side { s.whole.0 } else { s.whole.1 };
+                            let (dx, dy) = (edge - wl.edge, s.y - wl.top);
+                            if (dx, dy) != (0, 0) {
+                                window.set_outer_position(PhysicalPosition::new(at.x + dx, at.y + dy));
+                                motion = match motion {
+                                    Some(Motion::PullUp(a, b, t)) => Some(Motion::PullUp((a.0 + dx, a.1 + dy), (b.0 + dx, b.1 + dy), t)),
+                                    Some(Motion::LetDown(a, b, t)) => Some(Motion::LetDown((a.0 + dx, a.1 + dy), (b.0 + dx, b.1 + dy), t)),
+                                    other => other,
+                                };
+                                wall = Some(Wall { edge, top: s.y, ..wl });
+                                continue;
+                            }
+                        }
+                        None => {
+                            wall = None;
+                            motion = Some(Motion::Fall(0.0));
+                            act.set(Act::Fall);
+                            continue;
+                        }
+                    }
+                }
                 let (lo, hi, top) = match &perch {
                     Some(p) => (p.left, p.right, p.feet - h),
                     None => (left, right, ground),
                 };
+                // Zoomies asked for (or come over it): off it goes, the way it faces if there is
+                // room that way.
+                if zoomies > 0 && matches!(now, Act::Walk | Act::Idle | Act::Sit | Act::Sleep | Act::Loaf) {
+                    let far = (ZOOM * scale) as i32;
+                    let ahead = *facing_left.peek();
+                    let run = zoom_to(at.x, lo, hi - w, ahead, far).map(|to| (to, ahead)).or_else(|| zoom_to(at.x, lo, hi - w, !ahead, far).map(|to| (to, !ahead)));
+                    let runs = std::mem::take(&mut zoomies);
+                    if let Some((to, going_left)) = run {
+                        facing_left.set(going_left);
+                        flourish.set(None);
+                        motion = Some(Motion::Run(to, After::Zoom(runs - 1)));
+                        act.set(Act::Run);
+                        continue;
+                    }
+                }
                 match now {
                     Act::Chat => continue,
                     Act::Carried => {
                         perch = None;
+                        wall = None;
+                        jump = None;
                         let (x, y, still) = match motion {
                             Some(Motion::Carried(x, y, still)) => (x, y, still),
                             _ => (at.x, at.y, 0.0),
@@ -817,6 +1078,151 @@ fn Pet(pet: PetInfo, index: usize) -> Element {
                         }
                         continue;
                     }
+                    Act::Run => {
+                        let Some(Motion::Run(to, after)) = motion else {
+                            act.set(Act::Idle);
+                            continue;
+                        };
+                        walked += RUN * scale * dt;
+                        let step = walked.floor() as i32;
+                        walked -= step as f64;
+                        let x = if (to - at.x).abs() <= step { to } else { at.x + (to - at.x).signum() * step };
+                        window.set_outer_position(PhysicalPosition::new(x, at.y));
+                        if x != to {
+                            continue;
+                        }
+                        // There: what the run was for.
+                        let stop = |flourish: &mut Signal<Option<(&'static str, std::time::Instant)>>| {
+                            flourish.set(Some(("skid", std::time::Instant::now() + Duration::from_secs_f64(play_seconds(dog, "skid")))));
+                        };
+                        match (after, wall.clone(), grips) {
+                            (After::Zoom(more), _, _) if more > 0 => {
+                                // Round and back again.
+                                let back = !*facing_left.peek();
+                                match zoom_to(x, lo, hi - w, back, (ZOOM * scale) as i32) {
+                                    Some(to) => {
+                                        facing_left.set(back);
+                                        motion = Some(Motion::Run(to, After::Zoom(more - 1)));
+                                    }
+                                    None => {
+                                        motion = None;
+                                        stop(&mut flourish);
+                                        left_for = play_seconds(dog, "skid") + 1.0;
+                                        act.set(Act::Idle);
+                                    }
+                                }
+                            }
+                            (After::Climb, Some(wl), Some(_)) => {
+                                facing_left.set(wl.facing_left());
+                                perch = None;
+                                motion = Some(Motion::Climb);
+                                act.set(Act::Climb);
+                            }
+                            (After::LetDown, Some(wl), Some(g)) => {
+                                // Round to face the window, and backwards over the edge.
+                                facing_left.set(wl.facing_left());
+                                perch = None;
+                                motion = Some(Motion::LetDown(wl.on_top(&g, h, scale), wl.hanging(&g, h, scale), 0.0));
+                                act.set(Act::LetDown);
+                            }
+                            (After::Jump(land), _, _) if jump.is_some() => {
+                                perch = jump.take();
+                                motion = Some(Motion::Leap((x, at.y), land, 0.0));
+                                act.set(Act::Leap);
+                                left_for = 2.0 + chance(&mut seed) * 3.0;
+                            }
+                            _ => {
+                                motion = None;
+                                wall = None;
+                                stop(&mut flourish);
+                                left_for = play_seconds(dog, "skid") + 1.0 + chance(&mut seed) * 2.0;
+                                act.set(Act::Idle);
+                            }
+                        }
+                        continue;
+                    }
+                    Act::Climb => {
+                        let (Some(wl), Some(g)) = (wall.clone(), grips) else {
+                            motion = Some(Motion::Fall(0.0));
+                            act.set(Act::Fall);
+                            continue;
+                        };
+                        let (_, hang_y) = wl.hanging(&g, h, scale);
+                        walked += CLIMB * scale * dt;
+                        let step = walked.floor() as i32;
+                        walked -= step as f64;
+                        let y = (at.y - step).max(hang_y);
+                        window.set_outer_position(PhysicalPosition::new(wl.climbing(&g, scale), y));
+                        if y <= hang_y {
+                            // At the top: a moment hanging there, and up and over.
+                            motion = Some(Motion::Hang(0.5 + chance(&mut seed) * 1.2, true));
+                            act.set(Act::Hang);
+                        }
+                        continue;
+                    }
+                    Act::Hang => {
+                        let (Some(Motion::Hang(left, up)), Some(wl), Some(g)) = (motion, wall.clone(), grips) else {
+                            motion = Some(Motion::Fall(0.0));
+                            act.set(Act::Fall);
+                            continue;
+                        };
+                        let hung = wl.hanging(&g, h, scale);
+                        if (at.x, at.y) != hung {
+                            window.set_outer_position(PhysicalPosition::new(hung.0, hung.1));
+                        }
+                        if left - dt > 0.0 {
+                            motion = Some(Motion::Hang(left - dt, up));
+                        } else if up {
+                            motion = Some(Motion::PullUp(hung, wl.on_top(&g, h, scale), 0.0));
+                            act.set(Act::PullUp);
+                        } else {
+                            // It lets go.
+                            wall = None;
+                            motion = Some(Motion::Fall(0.0));
+                            act.set(Act::Fall);
+                        }
+                        continue;
+                    }
+                    Act::PullUp | Act::LetDown => {
+                        let (from, to, t) = match motion {
+                            Some(Motion::PullUp(from, to, t)) if now == Act::PullUp => (from, to, t),
+                            Some(Motion::LetDown(from, to, t)) if now == Act::LetDown => (from, to, t),
+                            _ => {
+                                motion = Some(Motion::Fall(0.0));
+                                act.set(Act::Fall);
+                                continue;
+                            }
+                        };
+                        // The window goes the way the ledge's corner goes in the picture, so
+                        // the corner stays put on the screen.
+                        let t = t + dt / anim(dog, "pull_up").map(|a| a.seconds).unwrap_or(1.6);
+                        let (x, y) = along(from, to, t);
+                        window.set_outer_position(PhysicalPosition::new(x, y));
+                        if t < 1.0 {
+                            motion = Some(if now == Act::PullUp { Motion::PullUp(from, to, t) } else { Motion::LetDown(from, to, t) });
+                        } else if now == Act::PullUp {
+                            // Up: it stands on the window's top.
+                            let middle = x + w / 2;
+                            perch = wall.take().and_then(|wl| surfaces.iter().find(|s| s.id == wl.id && s.left <= middle && middle <= s.right)).map(|s| Perch { id: s.id.clone(), left: s.left, right: s.right, feet: s.y });
+                            placed = None;
+                            motion = None;
+                            left_for = 1.5 + chance(&mut seed) * 2.5;
+                            act.set(Act::Idle);
+                        } else {
+                            // Down: hanging by its paws, then mostly it drops; sometimes back up.
+                            motion = Some(Motion::Hang(1.0 + chance(&mut seed) * 1.5, chance(&mut seed) < 0.35));
+                            act.set(Act::Hang);
+                        }
+                        continue;
+                    }
+                    Act::Ride => {
+                        rode -= dt;
+                        if rode <= 0.0 {
+                            left_for = 1.0 + chance(&mut seed) * 2.0;
+                            act.set(Act::Idle);
+                        }
+                        continue;
+                    }
                     _ => {}
                 }
                 if playing {
@@ -868,12 +1274,34 @@ fn Pet(pet: PetInfo, index: usize) -> Element {
                     walked -= step as f64;
                     let mut x = if *facing_left.peek() { at.x - step } else { at.x + step };
                     let edge = x <= lo || x + w >= hi;
-                    if edge && perch.is_some() && chance(&mut seed) < 0.35 {
-                        // Off the edge of a window: down it hops.
-                        perch = None;
-                        motion = Some(Motion::Fall(0.0));
-                        act.set(Act::Fall);
-                        continue;
+                    if edge && let Some(p) = perch.clone() {
+                        // The edge of a window (stage 38.4): it lets itself down over the side to
+                        // hang, or runs and jumps to the next window, or just hops off; else it
+                        // turns round.
+                        let going_left = x <= lo;
+                        let roll = chance(&mut seed);
+                        let side = side_of(&surfaces, &p, going_left, (CLIMB_LEAST * scale) as i32);
+                        let over = across(&surfaces, &p, going_left, ((GAP.0 * scale) as i32, (GAP.1 * scale) as i32), (GAP_RISE * scale) as i32, w / 2);
+                        if roll < 0.28 && let (Some(side), Some(g)) = (side, grips) {
+                            motion = Some(Motion::Run(side.on_top(&g, h, scale).0, After::LetDown));
+                            wall = Some(side);
+                            act.set(Act::Run);
+                            continue;
+                        }
+                        if roll < 0.56 && let Some(over) = over {
+                            let land = if going_left { over.right - w - (6.0 * scale) as i32 } else { over.left + (6.0 * scale) as i32 };
+                            let brink = if going_left { p.left - w / 4 } else { p.right - w + w / 4 };
+                            motion = Some(Motion::Run(brink, After::Jump((land, over.feet - h))));
+                            jump = Some(over);
+                            act.set(Act::Run);
+                            continue;
+                        }
+                        if roll < 0.68 {
+                            perch = None;
+                            motion = Some(Motion::Fall(0.0));
+                            act.set(Act::Fall);
+                            continue;
+                        }
                     }
                     if x <= lo {
                         x = lo;
@@ -918,6 +1346,27 @@ fn Pet(pet: PetInfo, index: usize) -> Element {
                             continue;
                         }
                     }
+                    // Up a window's side (stage 38.4): a run to it, the climb, a moment hanging
+                    // from the top, and over.
+                    if (0.15..0.27).contains(&roll)
+                        && now != Act::Sleep
+                        && let Some(g) = grips
+                        && let Some(wl) = wall_near(&surfaces, at.x + w / 2, at.y + h, (WALL_REACH * scale) as i32, ((CLIMB_LEAST * scale) as i32, (CLIMB_MOST * scale) as i32), chance(&mut seed))
+                    {
+                        let to = wl.climbing(&g, scale);
+                        if to >= lo - w / 2 && to + w <= hi + w / 2 {
+                            facing_left.set(to < at.x);
+                            motion = Some(Motion::Run(to, After::Climb));
+                            wall = Some(wl);
+                            act.set(Act::Run);
+                            continue;
+                        }
+                    }
+                    // The zoomies come over it, now and then.
+                    if (0.27..0.30).contains(&roll) && now != Act::Sleep {
+                        zoomies = 2;
+                        continue;
+                    }
                     // Sitting, now and then it washes its face instead (stage 29.8) or looks around;
                     // standing about, it may chase its tail (stage 31).
                     if let Some(extra) = aside(now, chance(&mut seed)) {
@@ -932,6 +1381,9 @@ fn Pet(pet: PetInfo, index: usize) -> Element {
                         Act::Sleep if roll < 0.7 => Act::Sleep,
                         _ if roll < 0.6 => Act::Walk,
                         _ if roll < 0.82 => Act::Idle,
+                        // (a rest: sitting, or tucked up as a loaf)
+                        _ if roll < 0.90 => Act::Sit,
+                        _ if roll < 0.95 && now != Act::Loaf => Act::Loaf,
                         _ if roll < 0.95 => Act::Sit,
                         _ => Act::Sleep,
                     };
@@ -949,6 +1401,7 @@ fn Pet(pet: PetInfo, index: usize) -> Element {
                     left_for = match next {
                         Act::Walk => 3.0 + chance(&mut seed) * 7.0,
                         Act::Sleep => 20.0 + chance(&mut seed) * 40.0,
+                        Act::Loaf => play_seconds(dog, "loaf") + 6.0 + chance(&mut seed) * 10.0,
                         _ => 2.0 + chance(&mut seed) * 5.0,
                     };
                     act.set(next);
@@ -1017,7 +1470,7 @@ fn Pet(pet: PetInfo, index: usize) -> Element {
     let current = act();
     let chatting = current == Act::Chat;
     let shown_pose = match flourish() {
-        Some((p, until)) if std::time::Instant::now() < until && !matches!(current, Act::Carried | Act::Fall | Act::Leap | Act::Pounce) => p,
+        Some((p, until)) if std::time::Instant::now() < until && !matches!(current, Act::Carried | Act::Fall | Act::Leap | Act::Pounce | Act::Run | Act::Climb | Act::Hang | Act::PullUp | Act::LetDown | Act::Ride) => p,
         _ => pose(current, &mood(), doing().as_deref()),
     };
     let flip = if facing_left() { "transform: scaleX(-1)" } else { "" };
@@ -1186,9 +1639,16 @@ fn anim(dog: bool, name: &str) -> Option<Anim> {
     let a = &manifest(dog)["animations"][name];
     let frames = a["frames"].as_u64()? as u32;
     let fps = a["fps"].as_f64().filter(|f| *f > 0.0)?;
-    // Walking: the strip plays at the speed the window moves, so the paws don't slide.
-    let seconds = match (name, manifest(dog)["walk"]["stride_css_px"].as_f64()) {
-        ("walk", Some(stride)) if stride > 0.0 => stride / WALK,
+    // Walking, running and climbing: the strip plays at the speed the window moves, so the
+    // paws don't slide.
+    let pace = match name {
+        "walk" => Some(WALK),
+        "run" => Some(RUN),
+        "climb" => Some(CLIMB),
+        _ => None,
+    };
+    let seconds = match pace.zip(manifest(dog)[name]["stride_css_px"].as_f64()) {
+        Some((pace, stride)) if stride > 0.0 => stride / pace,
         _ => frames as f64 / fps,
     };
     Some(Anim { frames, seconds, looped: a["loop"] != false, next: a["next"].as_str().map(str::to_string) })
@@ -1203,6 +1663,8 @@ fn start_of(dog: bool, pose: &str, now: &str) -> String {
 
 /// What a pose plays first: its one-shot way in, if it has one, else its loop.
 fn first_of(dog: bool, pose: &str) -> String {
+    // Letting itself down over an edge is the pull up, played backwards.
+    let pose = if pose == "let_down" { "pull_up" } else { pose };
     let p = &manifest(dog)["poses"][pose];
     p["intro"].as_str().or(p["animation"].as_str()).filter(|n| anim(dog, n).is_some()).unwrap_or(if anim(dog, pose).is_some() { pose } else { "idle" }).to_string()
 }
@@ -1221,8 +1683,14 @@ fn PetSprite(color: String, pose: String, name: String, #[props(default)] dog: b
         "--frames: {}; --dur: {:.3}s; --tint: var(--identity-{color}); --base: url({folder}/base_{now}.png); --mask: url({folder}/mask_{now}.png); --gloss: url({folder}/gloss_{now}.png)",
         a.frames, a.seconds
     );
-    let strip = if a.looped { "pet3d-strip pet3d-loop" } else { "pet3d-strip pet3d-once" };
-    let next = a.next.clone();
+    // Backwards for letting itself down (stage 38.4): the pull up from its end, then hanging.
+    let back = pose == "let_down";
+    let strip = match (a.looped, back) {
+        (true, _) => "pet3d-strip pet3d-loop",
+        (false, false) => "pet3d-strip pet3d-once",
+        (false, true) => "pet3d-strip pet3d-once pet3d-back",
+    };
+    let next = if back { Some("hang".to_string()) } else { a.next.clone() };
     let ground = manifest(dog)["ground_css_y"].as_f64().map(|y| 80.0 - y).unwrap_or(0.0);
     rsx! {
         div {
@@ -1233,7 +1701,7 @@ fn PetSprite(color: String, pose: String, name: String, #[props(default)] dog: b
             "data-playing": "{now}",
             "aria-label": "{name}",
             // Keyed, so a new animation starts from its first frame.
-            for shown in [now.clone()] {
+            for shown in [if back { format!("{now}-back") } else { now.clone() }] {
                 div {
                     key: "{shown}",
                     class: strip,
@@ -1273,6 +1741,87 @@ mod tests {
         assert_eq!(trick_seconds(&TRICKS[0], 1.5, 0.5), 3.0);
         assert_eq!(trick_seconds(&TRICKS[7], 0.0, 0.0), 6.0);
         assert!(trick_seconds(&TRICKS[9], 0.0, 0.0) >= NAP_FOR.0);
+    }
+
+    /// Stage 38: the wall and the ledge, the runs, and what a pet finds at a window's edge.
+    #[test]
+    fn a_pet_climbs_hangs_pulls_up_and_jumps_the_gap() {
+        use crate::pet_tops::Surface;
+        for dog in [false, true] {
+            // The sheets say where the wall and the ledge are in the picture.
+            let g = holds(dog).expect("the sheets place the wall and the ledge");
+            assert!(g.wall > 48.0 && g.wall < 96.0, "the wall is on the pet's right");
+            assert_eq!(g.hang.0, g.wall, "it hangs from the top of the wall it climbed");
+            assert!(g.hang.1 < 40.0, "the ledge is high in the picture while it hangs");
+            assert!(g.top.0 < 48.0 && (g.top.1 - g.ground).abs() < 2.0, "pulled up, the corner is at its heels");
+            for name in ["paw", "run", "skid", "wobble", "roll_over", "climb", "hang", "pull_up"] {
+                assert!(anim(dog, name).is_some(), "{name}");
+            }
+            // Running and climbing strips play at the pace the window moves.
+            for (name, pace) in [("run", RUN), ("climb", CLIMB)] {
+                let stride = manifest(dog)[name]["stride_css_px"].as_f64().unwrap();
+                assert!((anim(dog, name).unwrap().seconds - stride / pace).abs() < 1e-9, "{name}");
+            }
+            // Letting itself down is the pull up backwards; the loaf is the cat's (the dog scratches).
+            assert_eq!(first_of(dog, "let_down"), "pull_up");
+            assert_eq!(first_of(dog, "loaf"), if dog { "scratch" } else { "knead" });
+            assert_eq!(first_of(dog, pose(Act::Ride, "idle", None)), "wobble");
+        }
+        assert_eq!(pose(Act::LetDown, "idle", None), "let_down");
+
+        // A point of the picture on a place on the screen: the picture is 96 wide in a 104 wide
+        // window, and mirrored when the pet faces left.
+        assert_eq!(window_x(1000, 74.0, false, 1.0), 1000 - 78);
+        assert_eq!(window_x(1000, 74.0, true, 1.0), 1000 - 26);
+        assert_eq!(window_x(1000, 74.0, false, 2.0), 1000 - 156);
+        let g = Holds { wall: 74.0, hang: (74.0, 22.0), top: (30.0, 77.0), ground: 77.0 };
+        let left = Wall { id: "w".into(), edge: 500, top: 300, left_side: true };
+        let right = Wall { edge: 900, left_side: false, ..left.clone() };
+        assert!(!left.facing_left() && right.facing_left(), "it faces the window");
+        assert_eq!(left.climbing(&g, 1.0), 422);
+        assert_eq!(left.hanging(&g, 96, 1.0), (422, 300 - 96 + 55), "the ledge 55 over its feet");
+        assert_eq!(left.on_top(&g, 96, 1.0), (466, 204), "feet on the top");
+        assert_eq!(right.climbing(&g, 1.0), 900 - 26);
+        assert!(left.on_top(&g, 96, 1.0).0 + 52 > 500 && right.on_top(&g, 96, 1.0).0 + 52 < 900, "its middle is over the window");
+        assert_eq!((along((0, 100), (40, 20), 0.0), along((0, 100), (40, 20), 0.5), along((0, 100), (40, 20), 2.0)), ((0, 100), (20, 60), (40, 20)));
+
+        // Window tops: "a" whole; "b" with its left end under another window; one too high.
+        let tops = vec![
+            Surface::of("a", 400, 900, 500, 1000),
+            Surface { id: "b".into(), left: 1200, right: 1500, y: 480, whole: (1000, 1500), bottom: 800 },
+            Surface::of("high", 2000, 2400, 100, 1000),
+        ];
+        // From the ground (feet at 1000): the near side of "a", whose side comes down to it.
+        let wall = wall_near(&tops, 200, 1000, 520, (70, 560), 0.9).unwrap();
+        assert_eq!((wall.id.as_str(), wall.edge, wall.top, wall.left_side), ("a", 400, 500, true));
+        assert!(!wall_near(&tops, 1000, 1000, 520, (70, 560), 0.0).unwrap().left_side, "its right side from the right");
+        assert_eq!(wall_near(&tops, 200, 560, 520, (70, 560), 0.0), None, "the top is not far enough over it");
+        assert_eq!(wall_near(&tops, 2200, 1000, 520, (70, 560), 0.0), None, "too high to climb");
+        // On "b", only its right end is its own side.
+        let on_b = Perch { id: "b".into(), left: 1200, right: 1500, feet: 480 };
+        assert_eq!(side_of(&tops, &on_b, true, 70), None);
+        let side = side_of(&tops, &on_b, false, 70).unwrap();
+        assert_eq!((side.edge, side.top, side.left_side), (1500, 480, false));
+        assert_eq!(side_of(&tops, &on_b, false, 400), None, "no drop to speak of");
+        // From the right end of "a", "b" is across a gap; nothing is across its left end.
+        let on_a = Perch { id: "a".into(), left: 400, right: 900, feet: 500 };
+        assert_eq!(across(&tops, &on_a, false, (12, 300), 130, 52).unwrap().id, "b");
+        assert_eq!(across(&tops, &on_a, false, (12, 200), 130, 52), None, "too wide");
+        assert_eq!(across(&tops, &on_a, false, (12, 300), 10, 52), None, "too much higher");
+        assert_eq!(across(&tops, &on_a, true, (12, 300), 130, 52), None);
+
+        // Zoomies run on the way it faces, to the end of its floor at most, if there is room.
+        assert_eq!(zoom_to(500, 0, 2000, false, 400), Some(900));
+        assert_eq!(zoom_to(500, 0, 2000, true, 400), Some(100));
+        assert_eq!(zoom_to(1900, 0, 2000, false, 400), Some(2000));
+        assert_eq!(zoom_to(1950, 0, 2000, false, 400), None);
+
+        // The new tricks, and the little extras a pet does unasked.
+        assert_eq!((TRICKS[12].label(false), TRICKS[12].label(true)), ("Make biscuits", "Scratch an itch"));
+        assert_eq!((TRICKS[13].label(false), TRICKS[13].act), ("Zoomies", Act::Run));
+        assert_eq!(trick_seconds(&TRICKS[12], 3.0, 0.0), 9.0);
+        assert_eq!((aside(Act::Idle, 0.15), aside(Act::Walk, 0.21), aside(Act::Idle, 0.5), aside(Act::Sit, 0.15)), (Some("paw"), Some("roll"), None, Some("groom")));
+        assert!(nap_due(NAP_AFTER, Act::Loaf, false, false) && !nap_due(NAP_AFTER, Act::Climb, false, false));
     }
 
     #[test]
@@ -1351,8 +1900,8 @@ mod tests {
         assert_eq!(arc((0, 500), (200, 300), 1.0, 70.0), (200, 300));
         assert!(arc((0, 500), (200, 300), 0.5, 70.0).1 < 300, "over the top");
         let tops = vec![
-            crate::pet_tops::Surface { id: "a".into(), left: 100, right: 600, y: 400 },
-            crate::pet_tops::Surface { id: "b".into(), left: 300, right: 900, y: 200 },
+            crate::pet_tops::Surface::of("a", 100, 600, 400, 800),
+            crate::pet_tops::Surface::of("b", 300, 900, 200, 600),
         ];
         assert_eq!(below(&tops, 350, 100).unwrap().id, "b", "the first top under it");
         assert_eq!(below(&tops, 150, 300).unwrap().id, "a");

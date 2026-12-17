@@ -11,6 +11,8 @@
 //! - Elsewhere (another Linux desktop): no window tops, only the bottom of the screen.
 //!
 //! A surface is a window's top edge where nothing above it in the stacking order covers it.
+//! It also carries the window's own left, right and bottom (stage 38.4), so a pet can tell a
+//! window's side from where another window merely covers its top.
 
 use std::sync::Mutex;
 
@@ -23,6 +25,18 @@ pub struct Surface {
     pub right: i32,
     /// The edge's height on the screen (the pet's feet go here).
     pub y: i32,
+    /// The whole window (stage 38.4, for its sides): its own left and right, and its bottom.
+    /// The stretch ends at a side of the window where `left` or `right` is the window's own.
+    pub whole: (i32, i32),
+    pub bottom: i32,
+}
+
+impl Surface {
+    /// A window top with nothing over it: the stretch is the whole top edge.
+    #[cfg(test)]
+    pub fn of(id: &str, left: i32, right: i32, y: i32, bottom: i32) -> Self {
+        Self { id: id.to_string(), left, right, y, whole: (left, right), bottom }
+    }
 }
 
 /// A window's frame, bottom of the stacking order first, as a backend reports it.
@@ -107,7 +121,7 @@ pub fn open_tops(frames: &[Frame]) -> Vec<Surface> {
         }
         for (left, right) in pieces {
             if right - left >= 60 {
-                out.push(Surface { id: frame.id.clone(), left, right, y: frame.y });
+                out.push(Surface { id: frame.id.clone(), left, right, y: frame.y, whole: (frame.x, frame.x + frame.w), bottom: frame.y + frame.h });
             }
         }
     }
@@ -321,10 +335,11 @@ mod tests {
         // An editor, and a smaller window over its top edge's middle.
         let tops = open_tops(&[frame("editor", 100, 300, 800, 400), frame("dialog", 400, 250, 200, 200)]);
         assert_eq!(tops, [
-            Surface { id: "editor".into(), left: 100, right: 400, y: 300 },
-            Surface { id: "editor".into(), left: 600, right: 900, y: 300 },
-            Surface { id: "dialog".into(), left: 400, right: 600, y: 250 },
+            Surface { id: "editor".into(), left: 100, right: 400, y: 300, whole: (100, 900), bottom: 700 },
+            Surface { id: "editor".into(), left: 600, right: 900, y: 300, whole: (100, 900), bottom: 700 },
+            Surface::of("dialog", 400, 600, 250, 450),
         ]);
+        // (the editor's own sides are the first stretch's left and the second's right)
         // A window lower down doesn't cover it; tiny windows and the top of the screen don't count.
         assert_eq!(open_tops(&[frame("a", 0, 200, 300, 300), frame("b", 0, 400, 300, 300)]).len(), 2);
         assert!(open_tops(&[frame("tiny", 0, 200, 40, 300), frame("top", 0, 10, 500, 300)]).is_empty());
@@ -353,6 +368,6 @@ mod tests {
     #[test]
     fn frames_are_scaled_to_the_pet_screen() {
         keep(vec![frame("w", 100, 300, 400, 300)], 1000.0);
-        assert_eq!(surfaces(2000.0), [Surface { id: "w".into(), left: 200, right: 1000, y: 600 }]);
+        assert_eq!(surfaces(2000.0), [Surface::of("w", 200, 1000, 600, 1200)]);
     }
 }
