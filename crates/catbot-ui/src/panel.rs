@@ -227,6 +227,7 @@ fn Details(bot: Bot, on_page: EventHandler<Page>) -> Element {
                 crate::model_menu::ModelRow { bot: bot.clone() }
                 crate::model_menu::Thinking { key: "{bot.engine}-{bot.model}", bot: bot.clone() }
                 if bot.channel.is_none() {
+                    crate::engines::ChatMemory { bot: bot.clone(), saving: saving(), change }
                     div { class: "px-2 pb-2",
                         crate::engines::Backups { bot: bot.clone(), saving: saving(), change }
                         if let Some(err) = problem() {

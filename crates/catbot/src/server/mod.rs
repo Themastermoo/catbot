@@ -1157,6 +1157,10 @@ pub(super) fn patch_bot_as(app: &Arc<App>, mut bot: Bot, body: Value, undo: bool
     if let Some(on) = body.get("carryOn") {
         carry_on::set(app, &bot.id, on).map_err(bad)?;
     }
+    // How much of a chat it keeps in mind on Ollama (stage 37.15): null for what Settings says.
+    if let Some(size) = body.get("chatMemory") {
+        local_ai::set_own_size(app, &bot.id, size).map_err(bad)?;
+    }
     if let Some(list) = body.get("skills") {
         app.try_store(|store| skills::set(store, &bot.id, list).map_err(Into::into)).map_err(bad)?;
     }

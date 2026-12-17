@@ -74,6 +74,8 @@ pub struct Bot {
     pub backups: Vec<(String, String)>,
     /// Whether it carries on by itself when a usage limit lifts (stage 36.21).
     pub carry_on: bool,
+    /// How many tokens of a chat it keeps in mind on Ollama (stage 37.15); None: as in Settings.
+    pub chat_memory: Option<u64>,
     /// Set when this "bot" is a channel: a group chat of several bots.
     pub channel: Option<ChannelInfo>,
     /// What it may do without asking: "ask", "edits", "auto" or "full".
@@ -223,6 +225,7 @@ impl Bot {
             model: wire["modelSelection"]["model"].as_str().unwrap_or_default().to_string(),
             channel: ChannelInfo::from_wire(&wire["channel"]),
             carry_on: wire["carryOn"] == true,
+            chat_memory: wire["chatMemory"].as_u64(),
             backups: wire["backups"]
                 .as_array()
                 .map(|list| {

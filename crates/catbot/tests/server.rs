@@ -6871,9 +6871,38 @@ async fn an_ollama_bot_gets_a_copy_of_its_model_with_room_for_a_longer_chat() {
     let (_, back) = s.call("POST", "/api/local-ai/ollama/room", Some(json!({ "size": null }))).await;
     assert!(back["room"]["size"].is_null());
 
-    // Removing the model removes Catbot's copy too.
+    // A bot's own size (stage 37.15) wins over Settings and gets a copy of its own; another bot
+    // on the same model keeps the shared copy.
+    assert_eq!(bot["bot"]["chatMemory"], Value::Null, "as in Settings unless set");
+    assert_eq!(s.call("PATCH", &path, Some(json!({ "chatMemory": 1234 }))).await.0, 400);
+    let (status, own) = s.call("PATCH", &path, Some(json!({ "chatMemory": 32768 }))).await;
+    assert_eq!((status, own["bot"]["chatMemory"].as_u64()), (200, Some(32768)), "{own}");
+    s.call("POST", &format!("{path}/messages"), Some(json!({ "text": "With my own" }))).await;
+    until(&mut events, "turn.completed", |f| runtime(f, "turn.completed")).await;
+    assert_eq!(seen.asked.lock().unwrap().last().unwrap(), "catbot/qwen3-8b-32k");
+    assert_eq!(*seen.created.lock().unwrap().last().unwrap(), json!({ "model": "catbot/qwen3-8b-32k", "from": "qwen3:8b", "parameters": { "num_ctx": 32768 }, "stream": false }));
+    let (_, other) = s.call("POST", "/api/bots", Some(json!({ "name": "R" }))).await;
+    let other_path = format!("/api/bots/{}", other["bot"]["id"].as_str().unwrap());
+    s.call("PATCH", &other_path, Some(json!({ "modelSelection": { "instanceId": "ollama", "model": "qwen3:8b" } }))).await;
+    s.call("POST", &format!("{other_path}/messages"), Some(json!({ "text": "Hello" }))).await;
+    until(&mut events, "turn.completed", |f| runtime(f, "turn.completed")).await;
+    assert_eq!(seen.asked.lock().unwrap().last().unwrap(), "catbot/qwen3-8b");
+    // More than the model was made for is cut to that (40960 here); null goes back to Settings.
+    s.call("PATCH", &path, Some(json!({ "chatMemory": 131072 }))).await;
+    s.call("POST", &format!("{path}/messages"), Some(json!({ "text": "Bigger" }))).await;
+    until(&mut events, "turn.completed", |f| runtime(f, "turn.completed")).await;
+    assert_eq!(seen.created.lock().unwrap().last().unwrap()["parameters"]["num_ctx"], 40960);
+    let (_, back) = s.call("PATCH", &path, Some(json!({ "chatMemory": null }))).await;
+    assert_eq!(back["bot"]["chatMemory"], Value::Null);
+    s.call("POST", &format!("{path}/messages"), Some(json!({ "text": "Shared again" }))).await;
+    until(&mut events, "turn.completed", |f| runtime(f, "turn.completed")).await;
+    assert_eq!(seen.asked.lock().unwrap().last().unwrap(), "catbot/qwen3-8b");
+
+    // Removing the model removes Catbot's copies too.
     assert_eq!(s.call("POST", "/api/local-ai/ollama/remove", Some(json!({ "model": "qwen3:8b" }))).await.0, 200);
-    assert_eq!(*seen.removed.lock().unwrap(), vec!["qwen3:8b", "catbot/qwen3-8b"]);
+    let removed = seen.removed.lock().unwrap().clone();
+    assert_eq!(removed[..2], ["qwen3:8b", "catbot/qwen3-8b"], "{removed:?}");
+    assert!(removed.contains(&"catbot/qwen3-8b-32k".to_string()), "{removed:?}");
 }
 
 #[tokio::test]

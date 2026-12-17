@@ -945,6 +945,38 @@ fn str_of(value: &Value, key: &str) -> String {
 
 /// A bot's fallback AIs: who takes over, in order, when its own AI can't answer (a limit, or an
 /// error that stopped the turn), in Details under its model (stage 37.6).
+/// How much of a chat this bot keeps in mind (stage 37.15, Moo's ask on 2026-12-17): its own
+/// size, or what Settings says. Only for a bot on Ollama, whose models Catbot sizes.
+#[component]
+pub fn ChatMemory(bot: Bot, saving: bool, change: Callback<Value>) -> Element {
+    if bot.engine != "ollama" {
+        return rsx! {};
+    }
+    const SIZES: [u64; 5] = [8192, 16384, 32768, 65536, 131072];
+    let own = bot.chat_memory;
+    rsx! {
+        div { class: "px-2 pb-2", "data-chat-memory": true,
+            div { class: "flex items-center gap-2",
+                span { class: "min-w-0 flex-1 text-[13px] text-ink", "Memory per chat" }
+                select { class: "rounded-lg bg-raised px-2 py-1 text-[13px] text-ink ring-1 ring-ink/10 focus:outline-none", "aria-label": "Memory per chat", disabled: saving,
+                    onchange: move |e| change.call(serde_json::json!({ "chatMemory": e.value().parse::<u64>().ok() })),
+                    option { value: "settings", selected: own.is_none(), "As in Settings" }
+                    for size in SIZES {
+                        option { key: "{size}", value: "{size}", selected: own == Some(size), "{size / 1024}k" }
+                    }
+                }
+            }
+            p { class: "mt-1 text-[12px] text-ink-tertiary",
+                if own.is_some() {
+                    "{bot.name} keeps this much of a chat in mind, whatever Settings says (never more than its model was made for). It counts from its next message. Two bots on one model with different sizes make Ollama load the model again when they take turns."
+                } else {
+                    "{bot.name} keeps as much of a chat in mind as Settings › AI › On this computer says. Pick a size here to give it its own."
+                }
+            }
+        }
+    }
+}
+
 #[component]
 pub fn Backups(bot: Bot, saving: bool, change: Callback<Value>) -> Element {
     let rev = use_context::<crate::live::Revisions>();

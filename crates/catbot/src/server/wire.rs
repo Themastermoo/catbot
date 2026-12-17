@@ -186,6 +186,9 @@ pub fn bot(store: &Store, bot: &Bot, activity: Activity<'_>, messages: Option<us
         "backups": super::backups::wire(store, &bot.id),
         // Catbot's own: whether it carries on by itself when a usage limit lifts (stage 36.21).
         "carryOn": store.setting(&format!("carry-on:{}", bot.id)).ok().flatten().is_some_and(|v| v == true),
+        // Catbot's own: how many tokens of a chat it keeps in mind on Ollama (stage 37.15); null
+        // for what Settings says.
+        "chatMemory": store.setting(&super::local_ai::own_key(&bot.id)).ok().flatten().and_then(|v| v.as_u64()),
         "createdAt": created,
         "avatarUrl": null,
         "autoApprove": false,

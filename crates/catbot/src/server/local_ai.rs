@@ -487,6 +487,36 @@ fn chosen_size(app: &App) -> Option<u64> {
     app.with_store(|store| store.setting(ROOM)).flatten().and_then(|v| v.as_u64())
 }
 
+// A bot's own size (stage 37.15, Moo's ask on 2026-12-17): `chat-memory:<bot id>` in the
+// settings, one of `SIZES`; unset, the bot gets what Settings says. It counts for the bot's
+// turns on Ollama (LM Studio sizes its own models).
+
+/// Where a bot's own size is kept.
+pub fn own_key(bot_id: &str) -> String {
+    format!("chat-memory:{bot_id}")
+}
+
+/// The size set for this bot, if one is.
+pub fn own_size(app: &App, bot_id: &str) -> Option<u64> {
+    app.with_store(|store| store.setting(&own_key(bot_id))).flatten().and_then(|v| v.as_u64()).filter(|n| SIZES.contains(n))
+}
+
+/// Keeps a bot's own size (from a PATCH's `chatMemory`): one of `SIZES`, or null for what
+/// Settings says.
+pub fn set_own_size(app: &App, bot_id: &str, size: &Value) -> Result<(), String> {
+    let size = match size {
+        Value::Null => Value::Null,
+        n if n.as_u64().is_some_and(|n| SIZES.contains(&n)) => n.clone(),
+        _ => return Err("chatMemory is null (as in Settings) or one of 8192, 16384, 32768, 65536, 131072 tokens".to_string()),
+    };
+    app.try_store(|store| store.set_setting(&own_key(bot_id), &size)).map_err(|e| e.to_string())
+}
+
+/// The name of the copy a bot with its own size gets: the model's copy, and the size.
+pub fn own_copy_name(model: &str, size: u64) -> String {
+    format!("{}-{}k", copy_name(model), size / 1024)
+}
+
 /// The size a model gets: the one chosen (no more than it was made for), else Auto's.
 pub fn size_for(chosen: Option<u64>, auto: u64, facts: Facts) -> u64 {
     match chosen {
@@ -500,7 +530,8 @@ pub fn copy_name(model: &str) -> String {
     format!("{}{}", engines::ROOMY, model.replace([':', '/'], "-"))
 }
 
-/// Copies already made since Catbot started: (Ollama's address, model, its digest, size).
+/// Copies already made since Catbot started: (Ollama's address, the copy, the model's digest,
+/// size).
 static MADE: Mutex<Vec<(String, String, String, u64)>> = Mutex::new(Vec::new());
 
 /// Auto's check (stage 37.2): for each (Ollama's address, model), its digest and the smallest size
@@ -541,7 +572,7 @@ async fn check_spill(http: &reqwest::Client, base: &str, model: &str, copy: &str
         return;
     }
     // The size it holds: as Ollama says, else as Catbot last made it.
-    let made = MADE.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|(b, m, _, _)| b == base && m == model).map(|k| k.3);
+    let made = MADE.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|(b, c, _, _)| b == base && c == copy).map(|k| k.3);
     let Some(holds) = found["context_length"].as_u64().or(made) else { return };
     let mut all = SPILLED.lock().unwrap_or_else(|e| e.into_inner());
     all.retain(|(b, m, d, _)| !(b == base && m == model && d != digest));
@@ -556,8 +587,10 @@ async fn check_spill(http: &reqwest::Client, base: &str, model: &str, copy: &str
 /// copy of the model to send it to with how many tokens it holds, making (or remaking) the copy
 /// when the size or the model has changed since. No copy, and the model is sent as it is, where
 /// Ollama can't say what it is, it isn't bigger than Ollama's own, or the copy can't be made. An
-/// error only when chosen cards need Catbot's Ollama and it won't start.
-pub async fn room(app: Arc<App>, model: String) -> Result<crate::api::Roomy, String> {
+/// error only when chosen cards need Catbot's Ollama and it won't start. `own` is the size set
+/// for the bot whose turn it is, if one is: it wins over the size in Settings, and gets a copy
+/// of its own, so two bots on one model can hold different amounts.
+pub async fn room(app: Arc<App>, model: String, own: Option<u64>) -> Result<crate::api::Roomy, String> {
     let system = base(&app, "ollama");
     let cards = super::ollama_cards::chosen(&app);
     let chat = match &cards {
@@ -565,14 +598,14 @@ pub async fn room(app: Arc<App>, model: String) -> Result<crate::api::Roomy, Str
         None => system.clone(),
     };
     let url = cards.is_some().then(|| format!("{chat}/v1"));
-    let copy = copy_for(&app, &system, &chat, &model, cards.as_deref()).await;
+    let copy = copy_for(&app, &system, &chat, &model, cards.as_deref(), own).await;
     Ok(crate::api::Roomy { copy, url })
 }
 
 /// The copy of the model with more room, and its size. Listing and making copies go to the
 /// system's Ollama (`system`), which can write the models; the check for a spill goes to the
 /// Ollama that runs the turn (`chat`).
-async fn copy_for(app: &App, system: &str, chat: &str, model: &str, cards: Option<&[String]>) -> Option<(String, u64)> {
+async fn copy_for(app: &App, system: &str, chat: &str, model: &str, cards: Option<&[String]>, own: Option<u64>) -> Option<(String, u64)> {
     let http = crate::http::client();
     let quick = Duration::from_secs(5);
     let tags: Value = http.get(format!("{system}/api/tags")).timeout(quick).send().await.ok()?.json().await.ok()?;
@@ -592,17 +625,22 @@ async fn copy_for(app: &App, system: &str, chat: &str, model: &str, cards: Optio
         Some(cards) => Some(super::ollama_cards::chosen_gb(cards, super::ollama_cards::cards())),
         None => cached_memory().await.0,
     };
-    let copy = copy_name(model);
-    let chosen = chosen_size(app);
+    let chosen = own.or_else(|| chosen_size(app));
     if chosen.is_none() {
-        check_spill(http, chat, model, &copy, &digest).await;
+        check_spill(http, chat, model, &copy_name(model), &digest).await;
     }
     let auto = below_spill(auto_room(listed["size"].as_u64().unwrap_or(0), facts, gpu), spilled(chat, model));
     let size = size_for(chosen, auto, facts);
     if size <= OLLAMA_GIVES {
         return None;
     }
-    let key = (chat.to_string(), model.to_string(), digest, size);
+    // A bot's own size has a copy to itself (named for the size); the rest share the model's.
+    // (named for the size asked for, which the model may hold less than)
+    let copy = match own {
+        Some(asked) => own_copy_name(model, asked),
+        None => copy_name(model),
+    };
+    let key = (chat.to_string(), copy.clone(), digest, size);
     if MADE.lock().unwrap_or_else(|e| e.into_inner()).contains(&key) {
         return Some((copy, size));
     }
@@ -720,13 +758,11 @@ pub async fn route(app: &Arc<App>, method: &axum::http::Method, rest: &[&str], q
                 let said: Value = answer.json().await.unwrap_or(Value::Null);
                 return Err((StatusCode::BAD_GATEWAY, said["error"].as_str().unwrap_or("Ollama couldn't remove it").to_string()));
             }
-            // Catbot's copy of it goes too; it only shares the model's files.
-            let _ = crate::http::client()
-                .delete(format!("{}/api/delete", base(app, "ollama")))
-                .timeout(Duration::from_secs(30))
-                .json(&json!({ "model": copy_name(&model) }))
-                .send()
-                .await;
+            // Catbot's copies of it go too (the shared one, and any made for a bot's own size);
+            // they only share the model's files.
+            for copy in std::iter::once(copy_name(&model)).chain(SIZES.iter().map(|size| own_copy_name(&model, *size))) {
+                let _ = crate::http::client().delete(format!("{}/api/delete", base(app, "ollama"))).timeout(Duration::from_secs(30)).json(&json!({ "model": copy })).send().await;
+            }
             app.hub.send(json!({ "kind": "local-ai" }));
             app.hub.send(json!({ "kind": "engines" }));
             Ok((StatusCode::OK, shown(app).await))

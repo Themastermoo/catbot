@@ -965,7 +965,9 @@ fn start_api(app: &Arc<App>, bot: &Bot, thread: &str, codex: Option<std::path::P
     let workspace = crate::tools::Workspace::for_bot(bot, app.memory.clone(), codex, tools.map(|t| (t.access.clone(), t.tools.clone())));
     let effort = bot.effort.clone().filter(|e| engines::effort_levels(engine, &model).is_some_and(|l| l.contains(&e.as_str())));
     // An Ollama model goes as Catbot's copy with room for a longer chat (stage 37.1).
-    let room = (engine.id == "ollama").then(|| Box::pin(super::local_ai::room(app.clone(), model.clone())) as api::Room);
+    // The bot's own size, if it has one, wins over the size in Settings (stage 37.15).
+    let own = super::local_ai::own_size(app, &bot.id);
+    let room = (engine.id == "ollama").then(|| Box::pin(super::local_ai::room(app.clone(), model.clone(), own)) as api::Room);
     let patience = super::local_ai::patience(app);
     Ok(api::start(api::ApiTurn { engine, access, model, system, history, history_ids, patience, pictures, workspace, effort }, room))
 }
