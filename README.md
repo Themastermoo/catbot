@@ -38,8 +38,7 @@ home Linux box runs the agents (`claude`, `codex`), and any paired device
 
 ```
 ~/Projects/
-├── Catbot/            this repo
-└── openmausbot-ref/   read-only clone of the original, for reference and fallback
+└── Catbot/            this repo
 ```
 
 Runtime data (database, transcripts, keys) lives outside this repo, never in it.
@@ -58,8 +57,7 @@ cargo run -- serve        # then open http://127.0.0.1:8788
 `catbot serve` serves the interface for every address outside `/api`: the one installed beside
 it (`ui/`, or `/usr/lib/catbot/ui` from the Linux packages), else this repo's
 `target/dx/catbot-ui/release/web/public` (`--ui` or `CATBOT_UI` to change). Routes it doesn't
-answer get a 404; `--upstream http://127.0.0.1:8799` sends them to OpenMausBot's reference
-server instead, as in the early stages.
+answer get a 404; `--upstream http://127.0.0.1:8799` passes them to another server instead.
 
 ## Away from home (paired devices)
 
@@ -73,7 +71,7 @@ code for one:
 - The phone trades it at the remote door (`POST /api/pair` `{ code, name }`) for its own key,
   and sends that as `Authorization: Bearer <key>` from then on. Catbot keeps only a hash of it.
 - With its key a device can do what the home screen can with Catbot's bots (chats, messages,
-  approvals, settings, live events). It can't reach OpenMausBot's reference server, the
+  approvals, settings, live events). It can't reach an `--upstream` server, the
   interface's files, or the device list.
 - `GET /api/devices` at home lists paired devices; `DELETE /api/devices/<id>` unpairs one, which
   stops its key at once and ends any live stream it has open.
@@ -173,7 +171,7 @@ first, since only one can use port 8788.
 
 Things a Catbot bot can't do yet answer with a clear error, and Catbot prints a line saying
 which route was asked for: that's the to-do list. Catbot listens on 127.0.0.1 only, with no
-sign-in, like the reference server's development mode. Don't expose it to your network yet.
+sign-in. Don't expose it to your network yet.
 
 ## Bots
 
@@ -328,7 +326,7 @@ brought-in bot asks before it acts, on Catbot's default AI. Its skills go into t
 library switched off, its scheduled routines come in as paused triggers (moved to this
 computer's clock), and what it remembered, what it knew about you, its routines that start on
 an event and the apps it used go into its memory note to set up again. An export with fields
-that look like keys or passwords isn't read at all. It's the same file MausBot reads.
+that look like keys or passwords isn't read at all.
 `CATBOT_DOWNLOADS` points Catbot at another Downloads folder.
 
 ## Talking to Claude through Catbot
@@ -352,7 +350,7 @@ are refused. How it works is described at the top of `crates/catbot/src/approval
 
 ## Recording the interface's traffic
 
-`catbot record` sits between the interface and the reference server, passes every
+`catbot record` sits between an interface and the server it talks to, passes every
 request through unchanged, and writes what it saw to `~/Projects/catbot-traffic/`
 (`catbot serve --record` does the same for what Catbot passes on)
 (one JSON Lines file per run, outside this repo). Values under names like `key`,
@@ -360,16 +358,10 @@ request through unchanged, and writes what it saw to `~/Projects/catbot-traffic/
 still be private: treat the recordings as private.
 
 ```sh
-# tab 1: the reference server, as usual
-cd ~/Projects/openmausbot-ref && pnpm dev:server
-
-# tab 2: the recorder (listens on 8788, forwards to 8799; the reference server also uses 8800)
+# the recorder: listens on 8788 and forwards to the server on 8799
 cd ~/Projects/Catbot && cargo run -- record
 
-# tab 3: the interface, pointed at the recorder instead of the server
-cd ~/Projects/openmausbot-ref && OMB_PORT=8788 pnpm dev
-
-# later: the distinct routes the interface used
+# point the interface at 8788 instead of the server and use it; later, the distinct routes it used
 cd ~/Projects/Catbot && cargo run -- routes
 ```
 
