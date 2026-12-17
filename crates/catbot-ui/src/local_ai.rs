@@ -104,6 +104,95 @@ pub fn OnThisComputer() -> Element {
     }
 }
 
+/// What a choice of cards looks like after ticking or unticking one: `None` is "Let Ollama
+/// choose".
+pub fn toggled(chosen: Option<&[String]>, id: &str, on: bool) -> Vec<String> {
+    let mut now: Vec<String> = chosen.map(<[String]>::to_vec).unwrap_or_default();
+    now.retain(|c| c != id);
+    if on {
+        now.push(id.to_string());
+    }
+    now
+}
+
+/// Which graphics cards Ollama runs on (stage 37.14): "Let Ollama choose", or the cards ticked,
+/// for which Catbot runs its own Ollama.
+#[component]
+fn GraphicsCards(cards: Value) -> Element {
+    let mut problem = use_signal(|| None::<String>);
+    let found: Vec<Value> = cards["found"].as_array().cloned().unwrap_or_default();
+    let chosen: Option<Vec<String>> = cards["chosen"].as_array().map(|ids| ids.iter().filter_map(|v| v.as_str().map(str::to_string)).collect());
+    let running = cards["running"].as_u64();
+    let failed = cards["problem"].as_str().map(str::to_string);
+    let mut save = move |choice: Option<Vec<String>>| {
+        problem.set(None);
+        spawn(async move {
+            if let Err(err) = api::post("/api/local-ai/ollama/cards", &json!({ "cards": choice })).await {
+                problem.set(Some(err));
+            }
+        });
+    };
+    let letting = chosen.is_none();
+    let state = match (&chosen, running) {
+        (None, _) => "Ollama uses the cards it picks when it starts.".to_string(),
+        (Some(c), _) if c.is_empty() => "No card: Catbot's Ollama runs on the computer's memory only.".to_string(),
+        (Some(_), Some(port)) => format!("Catbot runs its own Ollama on these cards (port {port})."),
+        (Some(_), None) => "Catbot starts its own Ollama on these cards for the next message.".to_string(),
+    };
+    rsx! {
+        div { class: "mt-3", "data-ollama-cards": true,
+            h4 { class: "text-[12px] font-semibold text-ink-secondary", "Graphics cards" }
+            label { class: "mt-1 flex items-center gap-2 text-[13px] text-ink",
+                input { r#type: "radio", name: "ollama-cards", checked: letting, "data-cards-let": true,
+                    onchange: move |_| save(None) }
+                "Let Ollama choose"
+            }
+            label { class: "flex items-center gap-2 text-[13px] text-ink",
+                input { r#type: "radio", name: "ollama-cards", checked: !letting, "data-cards-pick": true,
+                    onchange: {
+                        let all: Vec<String> = found.iter().filter_map(|c| c["id"].as_str().map(str::to_string)).collect();
+                        move |_| save(Some(all.clone()))
+                    } }
+                "Use these cards"
+            }
+            if !letting {
+                for card in found.iter() {
+                    {
+                        let id = card["id"].as_str().unwrap_or_default().to_string();
+                        let name = card["name"].as_str().unwrap_or_default().to_string();
+                        let gb = card["gb"].as_f64().unwrap_or_default();
+                        let vendor = card["vendor"].as_str().unwrap_or_default().to_string();
+                        let on = chosen.as_ref().is_some_and(|c| c.contains(&id));
+                        let now = chosen.clone();
+                        rsx! {
+                            label { key: "{id}", class: "ml-6 flex items-center gap-2 text-[13px] text-ink",
+                                input { r#type: "checkbox", checked: on, "data-card": "{id}",
+                                    onchange: move |e| save(Some(toggled(now.as_deref(), &id, e.checked()))) }
+                                span { class: "min-w-0 flex-1 truncate", "{name}" }
+                                span { class: "text-[12px] text-ink-tertiary", "{vendor} · {gb:.0} GB" }
+                            }
+                        }
+                    }
+                }
+                if found.is_empty() {
+                    p { class: "ml-6 text-[12px] text-ink-tertiary", "Catbot found no graphics cards it can tell Ollama about." }
+                }
+            }
+            p { class: "mt-1 text-[12px] text-ink-tertiary", "{state}" }
+            p { class: "text-[12px] text-ink-tertiary",
+                "With cards picked, Catbot runs its own Ollama on just those (no password needed) and uses the models you already have. "
+                "Several cards of one brand share a model; what doesn't fit goes in the computer's memory. Other programs that use Ollama keep the system's."
+            }
+            if let Some(err) = failed.filter(|_| !letting) {
+                p { role: "alert", class: "mt-1 text-[12px] text-danger", "{err}" }
+            }
+            if let Some(err) = problem() {
+                p { role: "alert", class: "mt-1 text-[12px] text-danger", "{err}" }
+            }
+        }
+    }
+}
+
 /// The slider's words for a stop: minutes, or no limit past the last.
 pub fn quiet_words(steps: &[u64], at: usize) -> String {
     match steps.get(at) {
@@ -440,6 +529,7 @@ fn Models(one: Value, all: Value) -> Element {
                     "Auto gives each model as much as fits on your biggest graphics card beside it, and less if Ollama has to put part of it in the computer's memory; past that, it runs slower."
                 }
             }
+            GraphicsCards { cards: all["cards"].clone() }
             h4 { class: "mt-3 text-[12px] font-semibold text-ink-secondary", "Get a model" }
             if !memory.is_empty() {
                 p { class: "text-[12px] text-ink-tertiary", "{memory}" }
@@ -556,6 +646,14 @@ pub fn NewBotLocal(chosen: Signal<Option<(String, String)>>) -> Element {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ticking_a_card_adds_it_and_unticking_takes_it_away() {
+        let picked = vec!["amd:0".to_string(), "nvidia:GPU-1".to_string()];
+        assert_eq!(toggled(Some(&picked), "amd:0", false), ["nvidia:GPU-1"]);
+        assert_eq!(toggled(Some(&picked), "amd:0", true), ["nvidia:GPU-1", "amd:0"]);
+        assert_eq!(toggled(None, "amd:0", true), ["amd:0"]);
+    }
 
     #[test]
     fn the_wait_reads_in_minutes_hours_or_no_limit() {
