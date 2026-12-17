@@ -17,6 +17,8 @@
 //! - `POST /api/local-ai/ollama/remove {model}`: removes one.
 //! - `POST /api/local-ai/ollama/room {size}`: how many tokens of chat each model holds; `null`
 //!   is Auto.
+//! - `POST /api/local-ai/ollama/cards {cards}`: which graphics cards Ollama runs on; `null` lets
+//!   Ollama choose (stage 37.14, `ollama_cards.rs`).
 //! - `POST /api/local-ai/patience {quiet, tries}`: how many minutes a model may send nothing, and
 //!   how many times in a row a failed step is tried again; `null` is no limit (stage 37.12).
 //!
@@ -96,7 +98,7 @@ fn add(app: &App, id: &str) -> Result<(), (StatusCode, String)> {
 }
 
 /// The program, if it's on this computer (`CATBOT_OLLAMA_PROGRAM` stands in for it in tests).
-fn program(id: &str) -> Option<std::path::PathBuf> {
+pub(super) fn program(id: &str) -> Option<std::path::PathBuf> {
     if id == "ollama"
         && let Some(given) = std::env::var_os("CATBOT_OLLAMA_PROGRAM")
     {
@@ -550,48 +552,62 @@ async fn check_spill(http: &reqwest::Client, base: &str, model: &str, copy: &str
     eprintln!("catbot: Ollama put part of {copy} ({holds} tokens) in the computer's memory; Auto steps down");
 }
 
-/// The copy of an Ollama model to send a turn to, and how many tokens it holds, making (or
-/// remaking) it when the size or the model has changed since. `None`, and the model is sent as
-/// it is, where Ollama can't say what it is, it isn't bigger than Ollama's own, or the copy
-/// can't be made.
-pub async fn room(app: Arc<App>, model: String) -> Option<(String, u64)> {
-    let base = base(&app, "ollama");
+/// Where an Ollama turn goes: Catbot's own Ollama when cards were chosen (stage 37.14), and the
+/// copy of the model to send it to with how many tokens it holds, making (or remaking) the copy
+/// when the size or the model has changed since. No copy, and the model is sent as it is, where
+/// Ollama can't say what it is, it isn't bigger than Ollama's own, or the copy can't be made. An
+/// error only when chosen cards need Catbot's Ollama and it won't start.
+pub async fn room(app: Arc<App>, model: String) -> Result<crate::api::Roomy, String> {
+    let system = base(&app, "ollama");
+    let cards = super::ollama_cards::chosen(&app);
+    let chat = match &cards {
+        Some(cards) => super::ollama_cards::ensure(cards, &system).await?,
+        None => system.clone(),
+    };
+    let url = cards.is_some().then(|| format!("{chat}/v1"));
+    let copy = copy_for(&app, &system, &chat, &model, cards.as_deref()).await;
+    Ok(crate::api::Roomy { copy, url })
+}
+
+/// The copy of the model with more room, and its size. Listing and making copies go to the
+/// system's Ollama (`system`), which can write the models; the check for a spill goes to the
+/// Ollama that runs the turn (`chat`).
+async fn copy_for(app: &App, system: &str, chat: &str, model: &str, cards: Option<&[String]>) -> Option<(String, u64)> {
     let http = crate::http::client();
     let quick = Duration::from_secs(5);
-    let tags: Value = http.get(format!("{base}/api/tags")).timeout(quick).send().await.ok()?.json().await.ok()?;
+    let tags: Value = http.get(format!("{system}/api/tags")).timeout(quick).send().await.ok()?.json().await.ok()?;
     let listed = tags["models"].as_array()?.iter().find(|m| {
         let name = m["name"].as_str().unwrap_or_default();
-        name == model || name.strip_suffix(":latest") == Some(model.as_str())
+        name == model || name.strip_suffix(":latest") == Some(model)
     })?;
     let digest = listed["digest"].as_str().unwrap_or_default().to_string();
-    let answer = http.post(format!("{base}/api/show")).timeout(quick).json(&json!({ "model": model })).send().await.ok()?;
+    let answer = http.post(format!("{system}/api/show")).timeout(quick).json(&json!({ "model": model })).send().await.ok()?;
     if !answer.status().is_success() {
         return None;
     }
     let shown: Value = answer.json().await.ok()?;
     let facts = facts(&shown);
-    let (gpu, _) = cached_memory().await;
-    let copy = copy_name(&model);
-    let chosen = chosen_size(&app);
+    // With cards chosen, Auto sizes for those cards together.
+    let gpu = match cards {
+        Some(cards) => Some(super::ollama_cards::chosen_gb(cards, super::ollama_cards::cards())),
+        None => cached_memory().await.0,
+    };
+    let copy = copy_name(model);
+    let chosen = chosen_size(app);
     if chosen.is_none() {
-        check_spill(http, &base, &model, &copy, &digest).await;
+        check_spill(http, chat, model, &copy, &digest).await;
     }
-    let auto = below_spill(auto_room(listed["size"].as_u64().unwrap_or(0), facts, gpu), spilled(&base, &model));
+    let auto = below_spill(auto_room(listed["size"].as_u64().unwrap_or(0), facts, gpu), spilled(chat, model));
     let size = size_for(chosen, auto, facts);
     if size <= OLLAMA_GIVES {
         return None;
     }
-    let key = (base.clone(), model.clone(), digest, size);
+    let key = (chat.to_string(), model.to_string(), digest, size);
     if MADE.lock().unwrap_or_else(|e| e.into_inner()).contains(&key) {
         return Some((copy, size));
     }
-    let made = http
-        .post(format!("{base}/api/create"))
-        .timeout(Duration::from_secs(120))
-        .json(&json!({ "model": copy, "from": model, "parameters": { "num_ctx": size }, "stream": false }))
-        .send()
-        .await
-        .ok()?;
+    let body = json!({ "model": copy, "from": model, "parameters": { "num_ctx": size }, "stream": false });
+    let made = http.post(format!("{system}/api/create")).timeout(Duration::from_secs(120)).json(&body).send().await.ok()?;
     if !made.status().is_success() {
         eprintln!("catbot: Ollama couldn't make {copy} from {model}; sending {model} as it is");
         return None;
@@ -633,6 +649,12 @@ async fn shown(app: &App) -> Value {
         "lmstudio": one("lmstudio", lmstudio),
         "memory": { "gpu": gpu, "ram": ram },
         "room": { "size": setting, "sizes": SIZES },
+        "cards": {
+            "found": super::ollama_cards::cards().iter().map(super::ollama_cards::Card::shown).collect::<Vec<_>>(),
+            "chosen": super::ollama_cards::chosen(app),
+            "running": super::ollama_cards::running().await,
+            "problem": super::ollama_cards::problem(),
+        },
         "patience": {
             "quiet": patience(app).quiet.map(|q| q.as_secs() / 60),
             "tries": patience(app).tries,
@@ -655,7 +677,7 @@ pub async fn route(app: &Arc<App>, method: &axum::http::Method, rest: &[&str], q
     use axum::http::Method;
     match (method, rest) {
         (&Method::GET, []) => Ok((StatusCode::OK, shown(app).await)),
-        (_, [_, "start" | "use"] | ["ollama", "pull" | "remove" | "room"] | ["patience"]) if !at_home => Err((StatusCode::FORBIDDEN, "AI on this computer is managed at home".into())),
+        (_, [_, "start" | "use"] | ["ollama", "pull" | "remove" | "room" | "cards"] | ["patience"]) if !at_home => Err((StatusCode::FORBIDDEN, "AI on this computer is managed at home".into())),
         (&Method::POST, [id, "use"]) => {
             engine(id)?;
             add(app, id)?;
@@ -718,6 +740,21 @@ pub async fn route(app: &Arc<App>, method: &axum::http::Method, rest: &[&str], q
                 },
             };
             app.try_store(|store| store.set_setting(ROOM, &size)).map_err(fail)?;
+            app.hub.send(json!({ "kind": "local-ai" }));
+            Ok((StatusCode::OK, shown(app).await))
+        }
+        (&Method::POST, ["ollama", "cards"]) => {
+            let chosen = super::ollama_cards::check(&body["cards"], super::ollama_cards::cards()).map_err(bad)?;
+            app.try_store(|store| store.set_setting(super::ollama_cards::SETTING, &json!(chosen))).map_err(fail)?;
+            // Catbot's Ollama stops, and starts again with the new cards (or not at all).
+            super::ollama_cards::stop().await;
+            if let Some(chosen) = chosen {
+                let (app, system) = (app.clone(), base(app, "ollama"));
+                tokio::spawn(async move {
+                    let _ = super::ollama_cards::ensure(&chosen, &system).await;
+                    app.hub.send(json!({ "kind": "local-ai" }));
+                });
+            }
             app.hub.send(json!({ "kind": "local-ai" }));
             Ok((StatusCode::OK, shown(app).await))
         }

@@ -87,7 +87,16 @@ pub struct ApiTurn {
 /// Where a turn's model is sent under another name: a copy with room for a longer chat (an Ollama
 /// model, stage 37.1), and how many tokens it holds, found before the turn's first message.
 /// `None` from it sends the model as it is.
-pub type Room = std::pin::Pin<Box<dyn std::future::Future<Output = Option<(String, u64)>> + Send>>;
+pub type Room = std::pin::Pin<Box<dyn std::future::Future<Output = Result<Roomy, String>> + Send>>;
+
+/// Where an Ollama turn goes (stages 37.1, 37.14): the copy of the model with more room and how
+/// many tokens it holds, and the address of Catbot's own Ollama when cards were chosen.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct Roomy {
+    pub copy: Option<(String, u64)>,
+    /// Catbot's own Ollama, with `/v1`.
+    pub url: Option<String>,
+}
 
 /// What a bot on a chat API is told about working, after its own instructions.
 pub fn tool_guide(folder: &std::path::Path) -> String {
@@ -112,9 +121,23 @@ async fn run(mut turn: ApiTurn, room: Option<Room>, tx: mpsc::Sender<Event>, ans
     let started = std::time::Instant::now();
     let _ = tx.send(Event::Started { session_id: String::new(), model: Some(turn.model.clone()) }).await;
     let mut used = Used::default();
-    if let Some(room) = room
-        && let Some((copy, window)) = room.await
-    {
+    let placed = match room {
+        Some(room) => room.await,
+        None => Ok(Roomy::default()),
+    };
+    let placed = match placed {
+        Ok(placed) => placed,
+        Err(why) => {
+            let _ = tx.send(Event::Error { message: why.clone() }).await;
+            let outcome = Outcome { ok: false, result: Some(why), duration_ms: Some(started.elapsed().as_millis() as u64), ..Outcome::default() };
+            let _ = tx.send(Event::Finished(outcome)).await;
+            return;
+        }
+    };
+    if let Some(url) = placed.url {
+        turn.access.url = url;
+    }
+    if let Some((copy, window)) = placed.copy {
         turn.model = copy;
         used.window = Some(window);
         let _ = tx.send(Event::Context { tokens: None, window: Some(window) }).await;

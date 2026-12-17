@@ -48,6 +48,7 @@ pub mod expansions;
 pub mod images;
 pub mod inbox;
 pub mod local_ai;
+pub mod ollama_cards;
 pub mod page_hosts;
 pub mod pets;
 pub mod profiles;

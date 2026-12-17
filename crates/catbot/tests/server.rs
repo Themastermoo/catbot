@@ -6960,6 +6960,20 @@ async fn studio_bot(s: &Setup, studio: std::net::SocketAddr) -> (String, String)
 }
 
 #[tokio::test]
+async fn ollamas_cards_are_a_setting_that_starts_with_ollama_choosing() {
+    let s = setup().await;
+    let (_, all) = s.call("GET", "/api/local-ai", None).await;
+    assert_eq!(all["cards"]["chosen"], Value::Null, "Ollama chooses at first");
+    assert!(all["cards"]["found"].is_array());
+    assert_eq!(all["cards"]["running"], Value::Null, "and Catbot runs no Ollama of its own");
+    let (status, said) = s.call("POST", "/api/local-ai/ollama/cards", Some(json!({ "cards": ["nvidia:GPU-not-here"] }))).await;
+    assert_eq!(status, 400, "{said}");
+    assert_eq!(s.call("POST", "/api/local-ai/ollama/cards", Some(json!({ "cards": "all" }))).await.0, 400);
+    let (status, all) = s.call("POST", "/api/local-ai/ollama/cards", Some(json!({ "cards": null }))).await;
+    assert_eq!((status, all["cards"]["chosen"].clone()), (200, Value::Null));
+}
+
+#[tokio::test]
 async fn patience_for_ai_on_this_computer_is_a_setting_with_no_limits_at_first() {
     let s = setup().await;
     let (_, all) = s.call("GET", "/api/local-ai", None).await;
